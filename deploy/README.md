@@ -148,6 +148,9 @@ and redeploy. An empty base URL turns it off ("not configured"); the `assistant`
   minutes. A job killed by scale-in or a deploy is resumed on the next read of that upload
   (`jobs.stale_action`: no progress for 30 min → resume; older than 24 h → failed, re-drop). On shutdown the
   backend dates its unfinished uploads back so they resume at once (`pipeline.release_running`).
+- **Idle cost.** Every wake-up bills the backend's 2 vCPU + 4 GiB for ~15 idle minutes before scale-in, so only
+  people should wake it: the frontend doesn't ping it on boot (bots on the homepage start frontend instances), and
+  the edge Worker answers non-`/api/` paths on `api.` itself (scanners). `/login` and the app call it as they open.
 - **Upload compression.** Up to 3 PDFs compress at once (`compress.PDF_WORKERS`, 768 MB cap each), which is
   why the backend has 4 GiB. Lower the workers before lowering `--memory`.
 - **One backend instance.** Rate limiters and per-firm job slots are in memory. Raising `--max-instances` multiplies

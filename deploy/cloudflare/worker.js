@@ -20,6 +20,11 @@ export default {
     const origin = ORIGINS[publicHost];
     if (!origin || !env.ORIGIN_SECRET) return new Response("Not found", { status: 404 });
 
+    const isApi = publicHost.startsWith("api.");
+    // The backend serves nothing outside /api/. Answering scanners (/.env, /.git/config...) here keeps them from
+    // waking the backend, which bills a full instance for ~15 idle minutes after every wake-up.
+    if (isApi && !url.pathname.startsWith("/api/")) return new Response("Not found", { status: 404 });
+
     url.protocol = "https:";
     url.hostname = origin;
     url.port = "";
@@ -29,7 +34,6 @@ export default {
     headers.set("x-aa-client-ip", request.headers.get("cf-connecting-ip") ?? "");
     headers.set("x-forwarded-host", publicHost);
 
-    const isApi = publicHost.startsWith("api.");
     const response = await fetch(url, {
       method: request.method,
       headers,

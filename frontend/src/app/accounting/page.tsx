@@ -454,6 +454,7 @@ export default function AccountingPage() {
               selected={selected}
               onSelect={(ref) => {
                 setDeepContact(null);
+                setDeepThread(null);
                 setSelected(ref);
               }}
               canManage={canManage}

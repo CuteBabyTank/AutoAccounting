@@ -18,9 +18,9 @@ export function holdText(reason: string | null | undefined): string {
   return (reason && HOLD_TEXT[reason]) || "These files are on hold.";
 }
 
-export function canAddHeldFiles(message: MailMessage, isManager: boolean, filed: boolean): boolean {
+export function canAddHeldFiles(message: MailMessage, isManager: boolean, filed: boolean, uploadOn = true): boolean {
   return (
-    isManager && filed && message.direction === "in" && message.ingest_state === "held" &&
+    isManager && uploadOn && filed && message.direction === "in" && message.ingest_state === "held" &&
     ADDABLE.has(message.hold_reason ?? "") && message.attachments.some((a) => a.state === "held")
   );
 }

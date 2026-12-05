@@ -12,6 +12,9 @@ let poll: ReturnType<typeof setInterval> | null = null;
 export const WORK_TARGET_EVENT = "aa:work-target";
 
 /** The firm Inbox listens for this (detail = a query string: thread) to open a conversation without a reload. */
+/** Fired after a conversation is read, so the tree's unread count refreshes. */
+export const MAIL_READ_EVENT = "aa:mail-read";
+
 export const MAIL_TARGET_EVENT = "aa:mail-target";
 
 /** The value for a data-focus attribute (keeps the names in one place). */

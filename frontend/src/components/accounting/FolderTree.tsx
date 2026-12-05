@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { Archive, Bank, Buildings, CaretDown, CaretRight, Plus } from "@phosphor-icons/react";
 import Hint from "@/components/guide/Hint";
 import { useFeatures } from "@/lib/features";
+import { MAIL_READ_EVENT } from "@/lib/focus";
 import { mailApi } from "@/lib/mail-api";
 import type { FolderRef, TreeAnnual, TreeBankAccount, TreeCompany } from "@/types/accounting";
 import { confirmDialog } from "@/components/ui/Dialogs";
@@ -37,6 +38,12 @@ export default function FolderTree({ tree, selected, onSelect, canManage, onAddC
   const [unreadMail, setUnreadMail] = useState<{ id: string; n: number } | null>(null);
   const mailOn = on("mail");
   const selectedKey = selected ? `${selected.companyId}:${selected.view ?? ""}` : "";
+  const [mailTick, setMailTick] = useState(0);
+  useEffect(() => {
+    const bump = () => setMailTick((n) => n + 1);
+    window.addEventListener(MAIL_READ_EVENT, bump);
+    return () => window.removeEventListener(MAIL_READ_EVENT, bump);
+  }, []);
   useEffect(() => {
     if (!mailOn || !openCompany) return;
     let cancelled = false;
@@ -47,7 +54,7 @@ export default function FolderTree({ tree, selected, onSelect, canManage, onAddC
     return () => {
       cancelled = true;
     };
-  }, [mailOn, openCompany, selectedKey]);
+  }, [mailOn, openCompany, selectedKey, mailTick]);
 
   // Whatever gets selected (a click, a search result, a notification) opens its company and year.
   useEffect(() => {
@@ -134,7 +141,7 @@ export default function FolderTree({ tree, selected, onSelect, canManage, onAddC
     );
   };
 
-  const leaf = (ref: FolderRef, label: string, count: number | null, review: number, status?: TreeAnnual) => (
+  const leaf = (ref: FolderRef, label: string, count: number | null, review: number, status?: TreeAnnual, unread = 0) => (
     <button
       onClick={() => onSelect(ref)}
       className={`${ROW} ${isSelected(ref) ? "bg-[var(--accent-subtle)] font-semibold text-[var(--text-primary)]" : "text-[var(--text-primary)]"}`}
@@ -145,6 +152,9 @@ export default function FolderTree({ tree, selected, onSelect, canManage, onAddC
         <span className="rounded-full bg-[var(--badge-yellow-bg)] px-1.5 text-[11px] font-medium text-[var(--badge-yellow-text)]">
           {review}
         </span>
+      )}
+      {unread > 0 && (
+        <span className="rounded-full bg-[var(--accent-subtle)] px-1.5 text-[11px] font-medium text-[var(--accent)]" aria-label={`${unread} unread`}>{unread}</span>
       )}
       {status?.filed && (
         <span className="rounded-full bg-[var(--badge-green-bg)] px-1.5 text-[11px] font-medium text-[var(--badge-green-text)]">Filed</span>
@@ -195,7 +205,7 @@ export default function FolderTree({ tree, selected, onSelect, canManage, onAddC
         <ul className="ml-4 border-l border-[var(--border)] pl-2">
           <li>{leaf({ companyId: c.id, year: null, quarter: null, view: "overview" }, "Overview", null, 0)}</li>
           {mailOn && (
-            <li>{leaf({ companyId: c.id, year: null, quarter: null, view: "messages" }, "Messages", null, unreadMail?.id === c.id ? unreadMail.n : 0)}</li>
+            <li>{leaf({ companyId: c.id, year: null, quarter: null, view: "messages" }, "Messages", null, 0, undefined, unreadMail?.id === c.id ? unreadMail.n : 0)}</li>
           )}
           {c.years.length === 0 && c.undated_count === 0 && (
             <li className="px-2 py-1 text-xs text-[var(--text-secondary)]">No documents yet</li>

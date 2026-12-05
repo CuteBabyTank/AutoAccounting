@@ -4,6 +4,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { apiErrorMessage } from "@/lib/accounting-format";
 import { accountingApi } from "@/lib/accounting-api";
 import { useAuth } from "@/lib/auth";
+import { useFeatures } from "@/lib/features";
+import { MAIL_READ_EVENT } from "@/lib/focus";
 import { mailApi } from "@/lib/mail-api";
 import { canAddHeldFiles, fileCountLabel, holdText, replySubject, replyTo } from "@/lib/mail-format";
 import { when } from "@/components/mail/ThreadList";
@@ -48,8 +50,8 @@ function Chips({ message, companyId, canAdd, busy, onAdd }: {
   );
 }
 
-function Bubble({ m, companyId, canManage, busy, onAdd }: {
-  m: MailMessage; companyId: string | null; canManage: boolean; busy: boolean; onAdd: () => void;
+function Bubble({ m, companyId, canManage, uploadOn, busy, onAdd }: {
+  m: MailMessage; companyId: string | null; canManage: boolean; uploadOn: boolean; busy: boolean; onAdd: () => void;
 }) {
   const filed = companyId !== null;
   const [earlier, setEarlier] = useState(false);
@@ -76,7 +78,7 @@ function Bubble({ m, companyId, canManage, busy, onAdd }: {
             {earlier && <p className="mt-1 whitespace-pre-wrap break-words border-l-2 border-[var(--border)] pl-2 text-xs text-[var(--text-secondary)]">{m.quoted_text}</p>}
           </>
         )}
-        <Chips message={m} companyId={companyId} canAdd={canAddHeldFiles(m, canManage, filed)} busy={busy} onAdd={onAdd} />
+        <Chips message={m} companyId={companyId} canAdd={canAddHeldFiles(m, canManage, filed, uploadOn)} busy={busy} onAdd={onAdd} />
       </div>
     </div>
   );
@@ -84,11 +86,15 @@ function Bubble({ m, companyId, canManage, busy, onAdd }: {
 
 interface Props {
   threadId: string;
+  /** The company whose Messages view this is; a thread filed under another client is refused. Omit in the Inbox. */
+  companyId?: string;
   /** Called after anything that changes the list (reply, close / reopen, filing). */
   onChanged: () => void;
 }
 
-export default function ThreadView({ threadId, onChanged }: Props) {
+export default function ThreadView({ threadId, companyId: viewCompany, onChanged }: Props) {
+  const { on } = useFeatures();
+  const uploadOn = on("upload");
   const { user } = useAuth();
   const canManage = user?.role === "admin" || user?.role === "enterprise" || user?.role === "manager";
   const [thread, setThread] = useState<ThreadOut | null>(null);
@@ -101,11 +107,15 @@ export default function ThreadView({ threadId, onChanged }: Props) {
   const live = useRef(true);
   const bottom = useRef<HTMLDivElement>(null);
   const seen = useRef(0);
+  // Bumps on every write; a read that started before the latest write is stale and dropped.
+  const stamp = useRef(0);
 
   const load = useCallback(async () => {
+    const started = stamp.current;
     try {
       const t = await mailApi.thread(threadId);
-      if (!live.current) return;
+      window.dispatchEvent(new Event(MAIL_READ_EVENT));
+      if (!live.current || started !== stamp.current) return;
       setThread(t);
       setError("");
     } catch (e) {
@@ -141,6 +151,9 @@ export default function ThreadView({ threadId, onChanged }: Props) {
 
   if (!thread) return error ? <p className="py-4 text-sm text-[var(--alert-error-text)]">{error}</p> : <p className="py-4 text-sm text-[var(--text-secondary)]">Loading…</p>;
 
+  if (viewCompany && thread.company_id && thread.company_id !== viewCompany) {
+    return <p className="py-4 text-sm text-[var(--text-secondary)]">This conversation belongs to another client.</p>;
+  }
   const filed = thread.company_id !== null;
   const companyId = thread.company_id;
 
@@ -163,6 +176,7 @@ export default function ThreadView({ threadId, onChanged }: Props) {
       const out = await mailApi.send(companyId, {
         to: replyTo(thread.messages), cc: [], subject: replySubject(thread.subject), body: reply, thread_id: thread.id, refs: [],
       });
+      stamp.current++;
       setThread(out);
       if (out.messages[out.messages.length - 1]?.status === "failed") {
         setError("Not sent, try again");
@@ -182,9 +196,12 @@ export default function ThreadView({ threadId, onChanged }: Props) {
 
   const addFiles = (messageId: string) =>
     run(`add:${messageId}`, async () => {
-      await mailApi.addFiles(messageId);
+      const r = await mailApi.addFiles(messageId);
+      stamp.current++;
       await load();
       onChanged();
+      const bad = [...(r.skipped ?? []), ...(r.lost ?? [])];
+      if (bad.length > 0) setNote(`Couldn't add: ${bad.join(", ")}`);
     }, "Couldn't add the files");
 
   const file = () =>
@@ -215,7 +232,7 @@ export default function ThreadView({ threadId, onChanged }: Props) {
       )}
       <div className="flex flex-col gap-2">
         {thread.messages.map((m) => (
-          <Bubble key={m.id} m={m} companyId={companyId} canManage={canManage} busy={busy === `add:${m.id}`} onAdd={() => addFiles(m.id)} />
+          <Bubble key={m.id} m={m} companyId={companyId} canManage={canManage} uploadOn={uploadOn} busy={busy === `add:${m.id}`} onAdd={() => addFiles(m.id)} />
         ))}
         <div ref={bottom} />
       </div>

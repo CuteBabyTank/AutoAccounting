@@ -33,7 +33,7 @@ export default function MessagesPanel({ companyId, initialThreadId = null }: Pro
       />
       <div data-focus={threadId ? `thread:${threadId}` : undefined} className="min-w-0">
         {threadId ? (
-          <ThreadView key={threadId} threadId={threadId} onChanged={() => setRefresh((n) => n + 1)} />
+          <ThreadView key={threadId} threadId={threadId} companyId={companyId} onChanged={() => setRefresh((n) => n + 1)} />
         ) : (
           <p className="py-6 text-sm text-[var(--text-secondary)]">Pick a conversation to read it.</p>
         )}

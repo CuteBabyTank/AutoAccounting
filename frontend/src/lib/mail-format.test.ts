@@ -21,6 +21,7 @@ describe("mail format", () => {
     expect(canAddHeldFiles(m, true, true)).toBe(true);
     expect(canAddHeldFiles(m, false, true)).toBe(false);
     expect(canAddHeldFiles(m, true, false)).toBe(false);
+    expect(canAddHeldFiles(m, true, true, false)).toBe(false);
     expect(canAddHeldFiles({ ...m, hold_reason: "archived" }, true, true)).toBe(false);
     expect(canAddHeldFiles({ ...m, hold_reason: "unmatched" }, true, true)).toBe(false);
     expect(canAddHeldFiles({ ...m, ingest_state: "read" }, true, true)).toBe(false);

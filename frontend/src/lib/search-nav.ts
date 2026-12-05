@@ -17,13 +17,15 @@ export const TYPE_LABELS: Record<SearchType, string> = {
 };
 
 const VIEWS = new Set<NonNullable<FolderRef["view"]>>([
-  "books", "atc", "employees", "audit", "bank", "customers", "suppliers", "overview", "reports", "reclassify", "import",
+  "books", "atc", "employees", "audit", "bank", "customers", "suppliers", "overview", "reports", "reclassify", "import", "messages",
 ]);
 
 export interface Target {
   ref: FolderRef | null;
   docId: string | null;
   contactId: string | null;
+  /** view "messages": the conversation to open. */
+  threadId?: string | null;
 }
 
 function intIn(value: string | null, re: RegExp, lo: number, hi: number): number | null {
@@ -57,6 +59,7 @@ export function parseTarget(params: URLSearchParams): Target {
       : { ref: { companyId, year: null, quarter: null, view: "overview" }, docId, contactId: null };
   }
   if (view) {
+    if (view === "messages") return { ref: { companyId, year: null, quarter: null, view }, docId, contactId: null, threadId: safeId(params.get("thread")) };
     const keepContact = view === "customers" || view === "suppliers" ? contactId : null;
     return { ref: { companyId, year: null, quarter: null, view }, docId, contactId: keepContact };
   }

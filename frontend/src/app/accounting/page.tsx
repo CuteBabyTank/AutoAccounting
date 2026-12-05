@@ -35,6 +35,7 @@ import { DOCUMENTS_TOUR } from "@/components/guide/tours";
 import { DOCUMENTS_SPOTS } from "@/components/guide/tours/spots";
 import { accountingApi } from "@/lib/accounting-api";
 import { OPEN_COMPANY_EVENT, safeId } from "@/lib/work-api";
+import MessagesPanel from "@/components/mail/MessagesPanel";
 import { OPEN_TARGET_EVENT, parseTarget } from "@/lib/search-nav";
 import { teamApi } from "@/lib/api";
 import { useGuide } from "@/lib/guides";
@@ -86,6 +87,7 @@ const VIEW_FEATURES: Partial<Record<NonNullable<FolderRef["view"]>, [FeatureKey,
   import: ["imports", "Import"],
   atc: ["atc", "The ATC databank"],
   audit: ["audit", "The audit log"],
+  messages: ["mail", "Messages"],
 };
 const BUSY: Upload["status"][] = ["detecting", "confirming", "extracting"];
 
@@ -115,6 +117,7 @@ export default function AccountingPage() {
   const [periodRefresh, setPeriodRefresh] = useState(0);
   const [memberCount, setMemberCount] = useState<number | null>(null);
   const [deepContact, setDeepContact] = useState<string | null>(null);
+  const [deepThread, setDeepThread] = useState<{ companyId: string; id: string } | null>(null);
   const guide = useGuide("documents");
 
   // Deep links from the work board, notifications and search: /accounting?company=<id>&view=…&doc=<id>
@@ -124,6 +127,7 @@ export default function AccountingPage() {
       const t = parseTarget(params);
       if (t.ref) setSelected(t.ref);
       setDeepContact(t.contactId);
+      setDeepThread(t.ref && t.threadId ? { companyId: t.ref.companyId, id: t.threadId } : null);
       if (t.docId) {
         accountingApi
           .getDocument(t.docId)
@@ -665,6 +669,13 @@ export default function AccountingPage() {
                 companyId={selected.companyId}
                 companyName={tree.find((c) => c.id === selected.companyId)?.registered_name ?? ""}
                 companies={companies}
+              />
+            )}
+            {selected?.view === "messages" && (
+              <MessagesPanel
+                key={`${selected.companyId}-${deepThread?.id ?? ""}`}
+                companyId={selected.companyId}
+                initialThreadId={deepThread?.companyId === selected.companyId ? deepThread.id : null}
               />
             )}
             {selected?.view === "audit" && (

@@ -28,6 +28,8 @@ export const ENTITY_LABELS: Record<string, string> = {
   recurring_entry: "Recurring entry",
   checklist_template: "Checklist template",
   import_batch: "Import",
+  mail_thread: "Email conversation",
+  mail_message: "Email",
   team_member: "Team member",
   platform_account: "Platform account",
   platform_settings: "Platform settings",
@@ -89,6 +91,12 @@ const ACTION_LABELS: Record<string, string> = {
   written_off: "Written off",
   post_due: "Due entries posted",
   apply: "Checklist applied",
+  send: "Email sent",
+  receive: "Email received",
+  status: "Conversation closed or reopened",
+  add_files: "Held email files added",
+  file: "Filed under a company",
+  mail_handle: "Firm email address changed",
 };
 
 const FIELD_LABELS: Record<string, string> = {

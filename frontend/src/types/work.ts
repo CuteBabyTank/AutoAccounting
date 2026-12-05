@@ -21,6 +21,8 @@ export interface FirmSettings {
   assistant_writes: "off" | "managers" | "everyone";
   /** The firm's sending address; null when email isn't set up. */
   mail_address: string | null;
+  /** The part before @autoaccounting.ph; null when email isn't set up. */
+  mail_handle: string | null;
 }
 
 export interface WorkCard {

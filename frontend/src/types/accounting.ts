@@ -252,7 +252,7 @@ export interface FolderRef {
   companyId: string;
   year: number | null;
   quarter: number | null;
-  view?: "books" | "atc" | "employees" | "audit" | "bank" | "customers" | "suppliers" | "overview" | "reports" | "reclassify" | "import";
+  view?: "books" | "atc" | "employees" | "audit" | "bank" | "customers" | "suppliers" | "overview" | "reports" | "reclassify" | "import" | "messages";
   /** view "bank": the bank account code ("" = unassigned statements) and month (YYYY-MM). */
   bankAccount?: string;
   month?: string;

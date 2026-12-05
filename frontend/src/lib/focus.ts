@@ -11,12 +11,16 @@ let poll: ReturnType<typeof setInterval> | null = null;
 /** The work board listens for this (detail = a query string: tab, company) to switch view without a reload. */
 export const WORK_TARGET_EVENT = "aa:work-target";
 
+/** The firm Inbox listens for this (detail = a query string: thread) to open a conversation without a reload. */
+export const MAIL_TARGET_EVENT = "aa:mail-target";
+
 /** The value for a data-focus attribute (keeps the names in one place). */
 export const focusName = {
   card: (key: string) => `card:${key}`,
   task: (id: string) => `task:${id}`,
   health: (check: "review" | "bank" | "cwt", companyId: string) => `health:${check}:${companyId}`,
   recurring: (companyId: string) => `recurring:${companyId}`,
+  thread: (id: string) => `thread:${id}`,
 };
 
 function shown(el: Element): boolean {

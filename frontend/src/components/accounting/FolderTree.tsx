@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { Archive, Bank, Buildings, CaretDown, CaretRight, Plus } from "@phosphor-icons/react";
 import Hint from "@/components/guide/Hint";
 import { useFeatures } from "@/lib/features";
+import { mailApi } from "@/lib/mail-api";
 import type { FolderRef, TreeAnnual, TreeBankAccount, TreeCompany } from "@/types/accounting";
 import { confirmDialog } from "@/components/ui/Dialogs";
 
@@ -32,6 +33,21 @@ export default function FolderTree({ tree, selected, onSelect, canManage, onAddC
   // The year a person opened per company (null = all folded); none yet = the current fiscal year.
   const [openYear, setOpenYear] = useState<Record<string, number | null>>({});
   const { on } = useFeatures();
+  // Unread conversations for the open company (one small request, refreshed as the selection changes).
+  const [unreadMail, setUnreadMail] = useState<{ id: string; n: number } | null>(null);
+  const mailOn = on("mail");
+  const selectedKey = selected ? `${selected.companyId}:${selected.view ?? ""}` : "";
+  useEffect(() => {
+    if (!mailOn || !openCompany) return;
+    let cancelled = false;
+    mailApi
+      .threads({ company_id: openCompany, box: "unread", limit: 1 })
+      .then((r) => !cancelled && setUnreadMail({ id: openCompany, n: r.total }))
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [mailOn, openCompany, selectedKey]);
 
   // Whatever gets selected (a click, a search result, a notification) opens its company and year.
   useEffect(() => {
@@ -178,6 +194,9 @@ export default function FolderTree({ tree, selected, onSelect, canManage, onAddC
       {openCompany === c.id && (
         <ul className="ml-4 border-l border-[var(--border)] pl-2">
           <li>{leaf({ companyId: c.id, year: null, quarter: null, view: "overview" }, "Overview", null, 0)}</li>
+          {mailOn && (
+            <li>{leaf({ companyId: c.id, year: null, quarter: null, view: "messages" }, "Messages", null, unreadMail?.id === c.id ? unreadMail.n : 0)}</li>
+          )}
           {c.years.length === 0 && c.undated_count === 0 && (
             <li className="px-2 py-1 text-xs text-[var(--text-secondary)]">No documents yet</li>
           )}

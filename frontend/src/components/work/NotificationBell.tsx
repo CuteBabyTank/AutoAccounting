@@ -5,7 +5,7 @@ import { createPortal } from "react-dom";
 import { usePathname, useRouter } from "next/navigation";
 import { Bell, X } from "@phosphor-icons/react";
 import { safeId, workApi } from "@/lib/work-api";
-import { WORK_TARGET_EVENT, flashFocus, focusName } from "@/lib/focus";
+import { MAIL_TARGET_EVENT, WORK_TARGET_EVENT, flashFocus, focusName } from "@/lib/focus";
 import { OPEN_TARGET_EVENT } from "@/lib/search-nav";
 import type { AppNotification, Notifications } from "@/types/work";
 
@@ -115,7 +115,11 @@ export default function NotificationBell({ variant, fadeStyle, onOpenChange }: P
         return { path: "/accounting/billing", query: "", focus: null };
       case "mail_reply": {
         const thread = safeId(n.key.split(":")[1]);
-        return company ? { path: "/accounting", query: q({ company, view: "messages", thread }), focus: null } : null;
+        if (!thread) return null;
+        // A thread no client is filed under yet lives in the firm Inbox.
+        return company
+          ? { path: "/accounting", query: q({ company, view: "messages", thread }), focus: focusName.thread(thread) }
+          : { path: "/accounting/inbox", query: q({ thread }), focus: focusName.thread(thread) };
       }
       default:
         return company ? { path: "/accounting", query: q({ company, view: "overview" }), focus: null } : null;
@@ -130,7 +134,7 @@ export default function NotificationBell({ variant, fadeStyle, onOpenChange }: P
     const href = t.query ? `${t.path}?${t.query}` : t.path;
     if (pathname === t.path) {
       window.history.replaceState(null, "", href);
-      window.dispatchEvent(new CustomEvent(t.path === "/accounting" ? OPEN_TARGET_EVENT : WORK_TARGET_EVENT, { detail: t.query }));
+      window.dispatchEvent(new CustomEvent(t.path === "/accounting" ? OPEN_TARGET_EVENT : t.path === "/accounting/inbox" ? MAIL_TARGET_EVENT : WORK_TARGET_EVENT, { detail: t.query }));
     } else {
       router.push(href);
     }

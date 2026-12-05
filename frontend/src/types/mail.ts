@@ -18,7 +18,7 @@ export interface MailAttachment {
   name: string;
   size: number;
   type: string;
-  state: "read" | "held" | "skipped" | "added";
+  state: "read" | "held" | "skipped" | "added" | "sent" | "reading";
   reason?: string;
   path?: string;
   file_id?: string;

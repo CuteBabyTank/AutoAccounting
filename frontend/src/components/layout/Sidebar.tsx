@@ -21,6 +21,7 @@ import {
   SidebarSimple,
   Camera,
   Scan,
+  Envelope,
 } from "@phosphor-icons/react";
 import { useAuth } from "@/lib/auth";
 import { useTheme } from "next-themes";
@@ -62,6 +63,7 @@ const NAV_SECTIONS: { label: string; items: NavItem[] }[] = [
       { id: "work", label: "Work", icon: Kanban, href: "/accounting/work", roles: FIRM, feature: "work" },
       { id: "companies", label: "Companies", icon: Buildings, href: "/accounting/companies", roles: FIRM, feature: "companies" },
       { id: "extract", label: "Extract", icon: Scan, href: "/accounting/extract", roles: FIRM, feature: "extract" },
+      { id: "inbox", label: "Inbox", icon: Envelope, href: "/accounting/inbox", roles: FIRM, feature: "mail" },
     ],
   },
 ];

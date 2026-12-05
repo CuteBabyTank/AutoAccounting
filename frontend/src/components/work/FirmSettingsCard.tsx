@@ -6,9 +6,12 @@ import { firmSettings, workApi } from "@/lib/work-api";
 import { apiErrorMessage } from "@/lib/accounting-format";
 import type { FirmSettings } from "@/types/work";
 import { INPUT } from "@/components/work/ui";
+import MailHandleCard from "@/components/mail/MailHandleCard";
+import { useFeatures } from "@/lib/features";
 
 /** Team page: firm-wide work settings. Everyone sees them; managers can change automatic assignment. */
 export default function FirmSettingsCard() {
+  const { on } = useFeatures();
   const [settings, setSettings] = useState<FirmSettings | null>(null);
   const [days, setDays] = useState("7");
   const [name, setName] = useState("");
@@ -111,6 +114,7 @@ export default function FirmSettingsCard() {
           can be undone or restored for 7 days. It can never touch companies, people, settings, filing or closing.
         </Hint>
       </div>
+      {on("mail") && <MailHandleCard settings={settings} isOwner={settings.can_edit} onSaved={(s) => { setSettings(s); firmSettings(true).catch(() => undefined); }} />}
       {!settings.can_edit && <p className="mt-2 text-xs text-[var(--text-secondary)]">Only the firm owner can change filing approval, deadline reminders and Casper&apos;s changes.</p>}
       {error && <p className="mt-2 text-sm text-[var(--alert-error-text)]">{error}</p>}
     </div>

@@ -205,10 +205,12 @@ async def test_rate_limit_holds_files(world, monkeypatch):
     assert msg.hold_reason == "rate"
 
 
-@pytest.mark.parametrize("change", ["mail_off", "inactive", "platform_disabled", "suspended"])
+@pytest.mark.parametrize("change", ["mail_off", "upload_off", "inactive", "platform_disabled", "suspended"])
 async def test_mail_off_or_suspended_holds_files(world, change):
     if change == "mail_off":
         world.switches = {"mail": False}
+    elif change == "upload_off":
+        world.switches = {"mail": True, "upload": False}
     elif change == "inactive":
         world.owner.is_active = False
     elif change == "platform_disabled":
@@ -289,15 +291,44 @@ async def test_rejected_file_is_skipped_and_the_rest_read(world):
     assert states["receipt.pdf"] == "skipped" and states["scan.pdf"] == "read" and msg.ingest_state == "read"
 
 
-async def test_interrupted_reading_is_finished_by_the_retry(world):
-    msg = AAMailMessage(id=uuid.uuid4(), enterprise_id=FIRM, thread_id=THREAD, ingest_state="reading",
-                        attachments=[{"name": "receipt.pdf", "size": len(PDF), "type": "application/pdf",
-                                      "state": "reading"}])
+def _reading_message(world, raw: bytes) -> AAMailMessage:
+    """A message stored by an earlier delivery whose filing died part way (its .eml is on disk)."""
+    message_id = uuid.uuid4()
+    eml = world.root / "mail" / str(FIRM) / str(THREAD) / f"{message_id}.eml"
+    eml.parent.mkdir(parents=True)
+    eml.write_bytes(raw)
+    msg = AAMailMessage(id=message_id, enterprise_id=FIRM, thread_id=THREAD, ingest_state="reading",
+                        eml_path=str(eml), attachments=[{"name": "receipt.pdf", "size": len(PDF),
+                                                         "type": "application/pdf", "state": "reading"}])
     world.db.added.append(msg)
     world.existing = msg
+    return msg
+
+
+async def test_interrupted_reading_is_finished_by_the_retry(world):
+    msg = _reading_message(world, raw_mail(attach=ATTACHED[:1]))
     await inbound.inbound_email(request(raw_mail(attach=ATTACHED[:1])))
     world.ingest.assert_awaited_once()
     assert msg.ingest_state == "read" and len(world.db.messages()) == 1
+
+
+async def test_duplicate_reading_uses_stored_eml(world):
+    msg = _reading_message(world, raw_mail(attach=ATTACHED[:1]))
+    swapped = (("receipt.pdf", "application/pdf", b"%PDF-1.4\n" + b"9" * 40_000),)
+    await inbound.inbound_email(request(raw_mail(attach=swapped)))  # same Message-ID, other file
+    world.ingest.assert_awaited_once()
+    (filed,) = world.ingest.await_args.kwargs["files"]
+    assert await filed.read() == PDF  # the stored message's attachment, not the re-posted one
+    assert msg.ingest_state == "read"
+
+
+async def test_duplicate_reading_with_unreadable_eml_is_held(world):
+    msg = _reading_message(world, raw_mail(attach=ATTACHED[:1]))
+    msg.eml_path = "/etc/passwd"  # outside the accounting root: never read
+    await inbound.inbound_email(request(raw_mail(attach=ATTACHED[:1])))
+    world.ingest.assert_not_awaited()
+    assert msg.ingest_state == "held" and msg.hold_reason == "error"
+    assert msg.attachments[0]["state"] == "held"
 
 
 def test_upload_names_get_an_extension_and_stay_distinct():

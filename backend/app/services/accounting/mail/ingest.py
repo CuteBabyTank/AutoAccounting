@@ -31,7 +31,7 @@ from app.services import features, usage_service
 from app.services.accounting import audit, pipeline, upload_ingest
 from app.services.accounting.mail import compose
 from app.services.accounting.mail.handles import RESERVED, firm_for_handle
-from app.services.accounting.mail.parse import ParsedMail, ParsedPart, classify_part, safe_filename
+from app.services.accounting.mail.parse import ParsedMail, ParsedPart, classify_part, parse, safe_filename
 from app.services.accounting.mail.routing import (
     Route, ThreadHit, _our_message_id, route, sender_ok, split_local,
 )
@@ -238,13 +238,14 @@ async def thread_senders(db: AsyncSession, firm_id: uuid.UUID, thread_id: uuid.U
 
 
 async def firm_mail_off(db: AsyncSession, owner: User) -> bool:
-    """Mail is switched off for the firm (platform switch or firm override, as ``feature_gate`` reads it) or its
-    owner is inactive. The message is still kept; only automatic reading stops."""
+    """Mail or uploads are switched off for the firm (platform switch or firm override, as ``feature_gate`` reads
+    it) or its owner is inactive. The message is still kept; only automatic reading stops."""
     if owner_inactive(owner):
         return True
     if owner.role == UserRole.ADMIN:  # feature_gate lets the platform admin through
         return False
-    return not (await features.firm_effective_for(db, owner)).get("mail", True)
+    firm_on = await features.firm_effective_for(db, owner)
+    return not (firm_on.get("mail", True) and firm_on.get("upload", True))
 
 
 # --- Receiving --------------------------------------------------------------------------------------------
@@ -278,7 +279,12 @@ async def receive(raw: bytes, parsed: ParsedMail, envelope_to: str) -> Route:
         if found is not None:
             logger.info("mail_inbound outcome=duplicate firm=%s message=%s", firm_id, found.id)
             if found.ingest_state == READING:
-                await _file_attachments(db, firm_id, owner, found.id, parsed)
+                # Finish from the stored copy only: a re-post with the same Message-ID could carry other files.
+                stored_copy = await _stored_parse(found.eml_path)
+                if stored_copy is None:
+                    await _hold(db, firm_id, found.id, "error", ParsedMail())
+                else:
+                    await _file_attachments(db, firm_id, owner, found.id, stored_copy)
             return Route(firm_id, found.thread_id, decided.company_id, decided.outcome)
         stored = await _store(db, firm_id, owner, decided, parsed, raw, hdr)
         if stored is None:  # the same email is being filed by a concurrent delivery
@@ -288,6 +294,17 @@ async def receive(raw: bytes, parsed: ParsedMail, envelope_to: str) -> Route:
         if reading:
             await _file_attachments(db, firm_id, owner, message_id, parsed)
         return Route(firm_id, thread_id, decided.company_id, decided.outcome)
+
+
+async def _stored_parse(eml_path: str | None) -> ParsedMail | None:
+    """Re-read and parse a message's own ``.eml`` (inside the accounting root only); None when it can't be read."""
+    if not eml_path or not is_stored_path_safe(eml_path):
+        return None
+    try:
+        raw = await asyncio.to_thread(Path(eml_path).read_bytes)
+    except OSError:
+        return None
+    return await asyncio.to_thread(parse, raw)
 
 
 async def _store(db: AsyncSession, firm_id: uuid.UUID, owner: User, decided: Route, parsed: ParsedMail,
@@ -447,6 +464,9 @@ async def _hold(db: AsyncSession, firm_id: uuid.UUID, message_id: uuid.UUID, rea
         path = _safe(msg_dir / f"{index}_{safe_filename(part.filename)}")
         out[index].update(state="held", path=_relative(path))
         files.append((path, part.data))
+    for entry in out:  # files that couldn't be re-read stay only in the .eml
+        if entry.get("state") == READING:
+            entry["state"] = "held"
     await asyncio.to_thread(_write, None, b"", files)
     msg.attachments = out
     msg.ingest_state, msg.hold_reason = "held", reason

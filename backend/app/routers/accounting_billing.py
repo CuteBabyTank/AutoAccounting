@@ -26,7 +26,7 @@ from app.models.user import User
 from app.routers.accounting_scope import MANAGER_ROLES, company_or_404, scope_for
 from app.services import email_service
 from app.services.accounting import audit
-from app.services.accounting.billing import qr, statements
+from app.services.accounting.billing import qr, statements, tick
 from app.services.accounting.compute import billing_schedule as sched
 from app.services.accounting.mail import compose, outbox
 from app.services.accounting.mail.handles import ensure_handle
@@ -152,6 +152,7 @@ async def list_statements(status_filter: Literal["draft", "sent", "proof_receive
                           limit: int = Query(25, ge=1, le=_PAGE_MAX),
                           user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     ent = guard(user)
+    await tick.lazy(db, ent)
     today = statements.today()
     base = [AABillingStatement.enterprise_id == ent]
     if company_id is not None:
@@ -421,6 +422,7 @@ def _check_anchor(anchor: date, today: date) -> None:
 async def list_schedules(company_id: uuid.UUID | None = None, user: User = Depends(get_current_user),
                          db: AsyncSession = Depends(get_db)):
     ent = guard(user)
+    await tick.lazy(db, ent)
     where = [AABillingSchedule.enterprise_id == ent]
     if company_id is not None:
         await company_or_404(db, ent, company_id)

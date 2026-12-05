@@ -161,8 +161,8 @@ _BLOCKED_UA_SUBSTRINGS = (
     "libwww-perl",
     "mechanize",
 )
-# The Cloudflare Worker posting client email replies (routers/inbound.py, secret-checked there).
-_ALLOWED_UA_PREFIXES = ("aa-edge-mail/",)
+# The Cloudflare Worker posting client email replies and its daily cron (routers/inbound.py, secret-checked there).
+_ALLOWED_UA_PREFIXES = ("aa-edge-mail/", "aa-edge-cron/")
 
 
 def _bot_ua(ua: str) -> bool:
@@ -318,6 +318,7 @@ app.include_router(admin.router, prefix="/api/admin", tags=["admin"])
 app.include_router(features.router, prefix="/api/features", tags=["features"])
 # Client email replies from the Cloudflare Worker: secret-authenticated, no feature gate (routing decides the firm).
 app.include_router(inbound.router, prefix="/api/inbound", tags=["inbound"])
+app.include_router(inbound.internal_router, prefix="/api/internal", tags=["internal"])
 app.include_router(accounting.router, prefix="/api/accounting", tags=["accounting"],
                    dependencies=[Depends(feature_gate)])
 

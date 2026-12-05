@@ -454,6 +454,17 @@ async def _unread_mail(db: AsyncSession, user: User, ent: uuid.UUID) -> list[dic
             for th, name, mid in rows if mid is not None]
 
 
+async def _billing_counts(db: AsyncSession, user: User, ent: uuid.UUID) -> dict | None:
+    """Draft statements and drafts whose send failed, for owners / managers with the billing area (else None)."""
+    from app.models.accounting import AABillingStatement as S
+    from app.services import features
+    if user.role not in MANAGER_ROLES or not (await features.effective_for(db, user)).get("billing", False):
+        return None
+    ready, failed = (await db.execute(select(
+        func.count(), func.count().filter(S.send_error != "")).where(S.enterprise_id == ent, S.status == "draft"))).one()
+    return {"ready": ready, "failed": failed}
+
+
 async def _notifications(db: AsyncSession, user: User, ent: uuid.UUID):
     from app.models.accounting import AANotificationState
     from app.services.accounting.compute.notifications import build
@@ -474,7 +485,8 @@ async def _notifications(db: AsyncSession, user: User, ent: uuid.UUID):
     fyes = {str(c.id): c.fiscal_year_end_month for c in companies}
     recurring = await _recurring_due(db, ent, names, fyes, today)
     items = build(user_id=str(user.id), cards=cards, summaries=summaries, cwt=cwt, tasks=tasks, today=today, days=days,
-                  recurring=recurring, mail=await _unread_mail(db, user, ent))
+                  recurring=recurring, mail=await _unread_mail(db, user, ent),
+                  billing=await _billing_counts(db, user, ent))
     states = {s.key: s for s in (await db.execute(select(AANotificationState).where(
         AANotificationState.enterprise_id == ent, AANotificationState.user_id == user.id)
         .execution_options(populate_existing=True))).scalars()}

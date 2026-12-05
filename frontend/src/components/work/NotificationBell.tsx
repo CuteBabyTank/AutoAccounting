@@ -19,6 +19,8 @@ const KIND_LABEL: Record<AppNotification["kind"], string> = {
   task_assigned: "Task",
   task_due: "Task",
   mail_reply: "Email",
+  billing_ready: "Billing",
+  billing_failed: "Billing",
 };
 
 interface Props {
@@ -108,6 +110,9 @@ export default function NotificationBell({ variant, fadeStyle, onOpenChange }: P
         return n.fiscal_year
           ? { path: "/accounting", query: q({ company, view: "books", year: n.fiscal_year }), focus: focusName.recurring(company) }
           : { path: "/accounting", query: q({ company, view: "overview" }), focus: null };
+      case "billing_ready":
+      case "billing_failed":
+        return { path: "/accounting/billing", query: "", focus: null };
       case "mail_reply": {
         const thread = safeId(n.key.split(":")[1]);
         return company ? { path: "/accounting", query: q({ company, view: "messages", thread }), focus: null } : null;

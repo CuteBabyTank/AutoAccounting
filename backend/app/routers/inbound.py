@@ -15,6 +15,7 @@ from app.services.accounting.mail import ingest as mail_ingest
 from app.services.accounting.mail.parse import parse
 
 router = APIRouter()
+internal_router = APIRouter()
 
 
 def secret_ok(authorization: str) -> bool:
@@ -38,3 +39,14 @@ async def inbound_email(request: Request):
     parsed = await asyncio.to_thread(parse, raw)
     decided = await mail_ingest.receive(raw, parsed, request.headers.get("x-aa-envelope-to", ""))
     return {"ok": True, "outcome": decided.outcome}
+
+
+@internal_router.post("/billing-tick")
+async def billing_tick(request: Request):
+    """The daily cron (Cloudflare Worker, same secret): make what every firm's billing schedules owe."""
+    if not settings.inbound_secret:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Scheduled jobs are not set up")
+    if not secret_ok(request.headers.get("authorization", "")):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Unauthorized")
+    from app.services.accounting.billing import tick
+    return await tick.run_all()

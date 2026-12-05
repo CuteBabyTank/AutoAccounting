@@ -38,6 +38,7 @@ export default {
         "content-type": "message/rfc822",
       },
     });
+    if (response.status === 413) return message.setReject("Message too large");
     if (!response.ok) throw new Error("backend " + response.status);
   },
 
@@ -52,7 +53,10 @@ export default {
           "user-agent": "aa-edge-cron/1",
         },
       }).then((response) => {
-        if (!response.ok) throw new Error("backend " + response.status);
+        if (!response.ok) {
+          console.error("billing-tick failed", response.status);
+          throw new Error("backend " + response.status);
+        }
       }),
     );
   },

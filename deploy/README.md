@@ -137,8 +137,9 @@ nameservers back and recreate Cloud Run domain mappings.
 
 Inbound client replies and the daily billing run both come through the `aa-edge` Worker (`email()` and `scheduled()`
 in `deploy/cloudflare/worker.js`), authenticated to the backend by one shared secret, `INBOUND_SECRET`
-(`Authorization: Inbound <secret>`, on top of `X-AA-Origin`). Nothing here was deployed by the code change; do these
-once, in order:
+(`Authorization: Inbound <secret>`, on top of `X-AA-Origin`). Nothing here was deployed by the code change. **Create
+`AA_INBOUND_SECRET` before pushing to prod; the deploy fails without it** (`setup-gcp.sh` now creates it, or use
+step 1). Do these once, in order:
 
 1. **Secret.** Create it in Secret Manager and give the Worker the same value (`cloudbuild.yaml` already maps
    `AA_INBOUND_SECRET` to the backend's `INBOUND_SECRET`; without the secret both routes answer 503):

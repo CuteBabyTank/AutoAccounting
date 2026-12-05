@@ -65,13 +65,14 @@ def eml(*, sender: str, to: str, subject: str, message_id: str, in_reply_to: str
     return msg.as_bytes()
 
 
-async def make_firm(label: str, marker: str) -> dict:
+async def make_firm(label: str, marker: str, made: list[uuid.UUID]) -> dict:
     """An enterprise user + mail handle + client company + thread (with one outgoing message) + sent statement."""
     handle = f"iso-{label}-{marker}"
     client_email = f"client-{label}-{marker}@example.invalid"
     async with async_session() as db:
         owner = User(id=uuid.uuid4(), email=f"mail-iso-{label}-{marker}@example.invalid", role=UserRole.ENTERPRISE,
                      organization_name=f"Iso {label.upper()} {marker}")
+        made.append(owner.id)  # before the commit, so the cleanup in main's finally always covers it
         db.add(owner)
         await db.commit()
         firm = owner.id
@@ -151,10 +152,8 @@ async def main(base: str):
         print(f"PASS {label} -> {got}", flush=True)
 
     try:
-        a = await make_firm("a", marker)
-        made.append(a["firm"])
-        b = await make_firm("b", marker)
-        made.append(b["firm"])
+        a = await make_firm("a", marker, made)
+        b = await make_firm("b", marker, made)
         await add_qr(b["firm"], b["method"])
         stranger = f"stranger-{marker}@example.invalid"
 

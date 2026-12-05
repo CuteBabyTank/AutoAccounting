@@ -83,9 +83,11 @@ def world(monkeypatch, tmp_path):
     company = SimpleNamespace(id=COMPANY, email="client@acme.ph", archived_at=None)
     thread = SimpleNamespace(id=THREAD, company_id=COMPANY, status="open", created_by=STAFF,
                              last_message_at=datetime(2026, 1, 1, tzinfo=timezone.utc), last_direction="out")
-    owner = SimpleNamespace(id=FIRM, role=UserRole.ENTERPRISE)
+    owner = SimpleNamespace(id=FIRM, role=UserRole.ENTERPRISE, is_active=True, platform_disabled_at=None,
+                            suspended_with_firm=False)
     state = SimpleNamespace(db=db, company=company, thread=thread, existing=None, trusted=set(),
-                            refusal=None, ingest=AsyncMock(return_value=(uuid.uuid4(), 1)))
+                            refusal=None, ingest=AsyncMock(return_value=(uuid.uuid4(), 1)), owner=owner,
+                            switches={"mail": True})
 
     @asynccontextmanager
     async def session():
@@ -111,6 +113,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(mail_ingest, "lock_message", lock_message)
     monkeypatch.setattr(mail_ingest.usage_service, "upload_budget_refusal", AsyncMock(side_effect=lambda *a: state.refusal))
     monkeypatch.setattr(upload_ingest, "ingest_files", state.ingest)
+    monkeypatch.setattr(mail_ingest.features, "firm_effective_for", AsyncMock(side_effect=lambda *a: state.switches))
     monkeypatch.setattr(mail_ingest, "inbound_firm_limiter", RateLimiter(max_attempts=200, window_seconds=3600))
     state.root = tmp_path
     return state
@@ -200,6 +203,26 @@ async def test_rate_limit_holds_files(world, monkeypatch):
     await inbound.inbound_email(request(raw_mail(attach=ATTACHED)))
     (msg,) = world.db.messages()
     assert msg.hold_reason == "rate"
+
+
+@pytest.mark.parametrize("change", ["mail_off", "inactive", "platform_disabled", "suspended"])
+async def test_mail_off_or_suspended_holds_files(world, change):
+    if change == "mail_off":
+        world.switches = {"mail": False}
+    elif change == "inactive":
+        world.owner.is_active = False
+    elif change == "platform_disabled":
+        world.owner.platform_disabled_at = datetime.now(timezone.utc)
+    else:
+        world.owner.suspended_with_firm = True
+    out = await inbound.inbound_email(request(raw_mail(attach=ATTACHED)))
+    assert out == {"ok": True, "outcome": "thread"}  # still kept: client mail is never lost
+    (msg,) = world.db.messages()
+    assert msg.ingest_state == "held" and msg.hold_reason == "off"
+    pdf = next(a for a in msg.attachments if a["name"] == "receipt.pdf")
+    assert pdf["state"] == "held" and (world.root / pdf["path"]).read_bytes() == PDF
+    world.ingest.assert_not_awaited()
+    pipeline.start_extraction.assert_not_called()
 
 
 async def test_verified_reply_reads_files(world):

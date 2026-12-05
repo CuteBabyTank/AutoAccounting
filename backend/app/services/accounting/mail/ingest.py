@@ -27,7 +27,7 @@ from app.config import settings
 from app.database import async_session
 from app.models.accounting import AACompany, AAMailMessage, AAMailThread
 from app.models.user import User, UserRole
-from app.services import usage_service
+from app.services import features, usage_service
 from app.services.accounting import audit, pipeline, upload_ingest
 from app.services.accounting.mail import compose
 from app.services.accounting.mail.handles import RESERVED, firm_for_handle
@@ -41,7 +41,7 @@ from app.services.accounting.storage import (
 
 logger = logging.getLogger(__name__)
 
-HOLD_REASONS = ("sender", "budget", "archived", "unmatched", "rate", "error")
+HOLD_REASONS = ("off", "sender", "budget", "archived", "unmatched", "rate", "error")
 READING = "reading"  # files are being filed; a retried delivery finishes the job
 _MAX_REFS = 50  # Message-IDs looked up per email (In-Reply-To + the newest References)
 _MAX_ADDRS = 50
@@ -85,8 +85,11 @@ def upload_names(readable: list[tuple[int, ParsedPart]]) -> list[str]:
     return names
 
 
-def hold_reason_for(*, has_company: bool, sender_is_ok: bool, archived: bool, rate_ok: bool) -> str | None:
+def hold_reason_for(*, firm_off: bool, has_company: bool, sender_is_ok: bool, archived: bool,
+                    rate_ok: bool) -> str | None:
     """Why files can't be read automatically (the budget is checked last, separately); None = read them."""
+    if firm_off:
+        return "off"
     if not has_company:
         return "unmatched"
     if not sender_is_ok:
@@ -121,6 +124,12 @@ def known_senders(rows) -> set[str]:
         elif direction == "in" and ok and from_addr:
             out.add(from_addr.strip().lower())
     return out
+
+
+def owner_inactive(owner: User) -> bool:
+    """The firm owner is deactivated, platform-disabled or suspended with the firm."""
+    return (not getattr(owner, "is_active", True) or getattr(owner, "platform_disabled_at", None) is not None
+            or bool(getattr(owner, "suspended_with_firm", False)))
 
 
 def _relative(path: Path) -> str:
@@ -228,6 +237,16 @@ async def thread_senders(db: AsyncSession, firm_id: uuid.UUID, thread_id: uuid.U
     return known_senders(rows)
 
 
+async def firm_mail_off(db: AsyncSession, owner: User) -> bool:
+    """Mail is switched off for the firm (platform switch or firm override, as ``feature_gate`` reads it) or its
+    owner is inactive. The message is still kept; only automatic reading stops."""
+    if owner_inactive(owner):
+        return True
+    if owner.role == UserRole.ADMIN:  # feature_gate lets the platform admin through
+        return False
+    return not (await features.firm_effective_for(db, owner)).get("mail", True)
+
+
 # --- Receiving --------------------------------------------------------------------------------------------
 
 async def receive(raw: bytes, parsed: ParsedMail, envelope_to: str) -> Route:
@@ -293,7 +312,8 @@ async def _store(db: AsyncSession, firm_id: uuid.UUID, owner: User, decided: Rou
     entries, readable = plan_parts(parsed.parts)
     reason = None
     if readable:
-        reason = hold_reason_for(has_company=company is not None, sender_is_ok=ok,
+        reason = hold_reason_for(firm_off=await firm_mail_off(db, owner), has_company=company is not None,
+                                 sender_is_ok=ok,
                                  archived=company is not None and company.archived_at is not None, rate_ok=rate_ok)
         if reason is None and owner.role != UserRole.ADMIN \
                 and await usage_service.upload_budget_refusal(db, owner) is not None:
@@ -352,6 +372,9 @@ async def _file_attachments(db: AsyncSession, firm_id: uuid.UUID, owner: User, m
     entries, readable = plan_parts(parsed.parts)
     if [e["name"] for e in entries] != [e.get("name") for e in (msg.attachments or [])]:
         await _hold(db, firm_id, message_id, "error", parsed)
+        return
+    if await firm_mail_off(db, owner):  # switched off / suspended since the message was stored
+        await _hold(db, firm_id, message_id, "off", parsed)
         return
     thread = await load_thread(db, firm_id, msg.thread_id)
     company = await load_company(db, firm_id, thread.company_id if thread else None)

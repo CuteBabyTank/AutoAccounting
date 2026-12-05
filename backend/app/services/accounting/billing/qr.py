@@ -7,11 +7,12 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 from app.config import settings
+from app.services.accounting.compress import image_decode_slot
 from app.services.accounting.storage import is_stored_path_safe
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_SIDE = 2000
-MAX_PIXELS = 40_000_000   # refuse decompression bombs before decoding
+MAX_PIXELS = 12_000_000   # refuse big images before decoding (the parent's big-decode limit)
 
 
 def reencode(data: bytes) -> bytes:
@@ -24,13 +25,14 @@ def reencode(data: bytes) -> bytes:
                 raise ValueError("Upload the QR code as a PNG or JPG image.")
             if img.width * img.height > MAX_PIXELS:
                 raise ValueError("The QR image is too large.")
-            img = ImageOps.exif_transpose(img)
-            img = img.convert("RGBA" if img.mode in ("RGBA", "LA", "P") else "RGB")
-            if max(img.size) > MAX_SIDE:
-                img.thumbnail((MAX_SIDE, MAX_SIDE), Image.Resampling.LANCZOS)
-            out = io.BytesIO()
-            img.save(out, "PNG", optimize=True)
-            return out.getvalue()
+            with image_decode_slot(img.width * img.height):
+                img = ImageOps.exif_transpose(img)
+                img = img.convert("RGBA" if img.mode in ("RGBA", "LA", "P") else "RGB")
+                if max(img.size) > MAX_SIDE:
+                    img.thumbnail((MAX_SIDE, MAX_SIDE), Image.Resampling.LANCZOS)
+                out = io.BytesIO()
+                img.save(out, "PNG", optimize=True)
+                return out.getvalue()
     except ValueError:
         raise
     except Exception as exc:  # truncated / corrupt files, Pillow's DecompressionBombError

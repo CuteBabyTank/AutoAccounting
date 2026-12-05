@@ -46,6 +46,7 @@ ENTITY_AREA: dict[str, str] = {
     "extract_format": "extract", "extract_run": "extract",
     "mail_thread": "mail", "mail_message": "mail",
     "billing_schedule": "billing", "billing_statement": "billing", "payment_method": "billing",
+    "billing_settings": "billing",
 }
 
 

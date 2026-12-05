@@ -346,3 +346,91 @@ def test_qr_path_is_ids_only(tmp_path, monkeypatch):
     assert qr.relative_path(FIRM, mid) == f"billing/{FIRM}/methods/{mid}.png"
     assert qr.full_path("billing/../../x.png") is None
     assert qr.full_path(f"billing/{FIRM}/methods/{mid}.png") == tmp_path / "billing" / str(FIRM) / "methods" / f"{mid}.png"
+
+
+# --- review fixes ---------------------------------------------------------------------------------------------
+
+def test_pdf_keeps_full_wording_for_a_long_firm_name():
+    name = ("Santos Reyes Dela Cruz Mendoza Villanueva Bautista Gonzales Aquino Ramos Castillo "
+            "Accounting & Tax Advisory Services Co.")[:120]
+    assert len(name) == 120
+    data = billing_pdf.render_statement(_stmt(), {**_firm(), "name": name}, _company(), [])
+    flat = " ".join(fitz.open(stream=data, filetype="pdf").get_page_text(0).split())
+    sentence = f"{name} will issue its BIR official receipt / invoice separately."
+    assert flat.count(" ".join(sentence.split())) == 2       # header and footer, nothing cut off
+    assert flat.count(NOT_OFFICIAL) == 2
+
+
+def test_wrap_never_truncates():
+    words = "a" * 300 + " bb cc"
+    lines = billing_pdf.wrap(words, 100, size=8)
+    assert "".join(lines).replace(" ", "") == words.replace(" ", "")
+    assert all(fitz.get_text_length(line, fontname="helv", fontsize=8) <= 100 for line in lines)
+
+
+def test_qr_refuses_over_pixel_cap(monkeypatch):
+    from PIL import Image
+
+    from app.services.accounting.billing import qr
+    monkeypatch.setattr(qr, "MAX_PIXELS", 100)
+    buf = io.BytesIO()
+    Image.new("RGB", (20, 20), "white").save(buf, "PNG")
+    with pytest.raises(ValueError, match="too large"):
+        qr.reencode(buf.getvalue())
+
+
+def test_qr_decode_uses_big_image_slot(monkeypatch):
+    from contextlib import contextmanager
+
+    from PIL import Image
+
+    from app.services.accounting.billing import qr
+    seen = []
+
+    @contextmanager
+    def slot(pixels):
+        seen.append(pixels)
+        yield
+
+    monkeypatch.setattr(qr, "image_decode_slot", slot)
+    buf = io.BytesIO()
+    Image.new("RGB", (30, 20), "white").save(buf, "PNG")
+    qr.reencode(buf.getvalue())
+    assert seen == [600]
+
+
+def test_send_ready_survives_unexpected_errors(monkeypatch):
+    from app.routers import accounting_billing as b
+    ids = [uuid.uuid4() for _ in range(3)]
+    sent_stmt = SimpleNamespace(status="sent")
+
+    async def send_one(db, ent, sid, user):
+        if sid == ids[0]:
+            raise RuntimeError("boom")
+        if sid == ids[1]:
+            raise HTTPException(409, "no email")
+        return sent_stmt
+
+    class DB:
+        commits = rollbacks = 0
+
+        async def execute(self, *_):
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: ids))
+
+        async def commit(self):
+            DB.commits += 1
+
+        async def rollback(self):
+            DB.rollbacks += 1
+
+    monkeypatch.setattr(b, "_mail_ready", AsyncMock())
+    monkeypatch.setattr(b, "_send_one", send_one)
+    owner = SimpleNamespace(id=FIRM, role=UserRole.ENTERPRISE, enterprise_id=None)
+    assert asyncio.run(b.send_ready(owner, DB())) == {"sent": 1, "failed": 2}
+    assert DB.rollbacks == 2
+
+
+def test_billing_settings_audit_entity():
+    from app.routers import accounting_audit
+    assert "billing_settings" in audit.ENTITIES
+    assert accounting_audit.ENTITY_AREA["billing_settings"] == "billing"

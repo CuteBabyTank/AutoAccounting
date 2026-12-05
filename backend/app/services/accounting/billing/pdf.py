@@ -15,8 +15,7 @@ from app.services.accounting.books_pdf import BOLD, FONT, _fit
 PAGE = fitz.paper_rect("a4")
 MARGIN = 48
 WIDTH = PAGE.width - 2 * MARGIN
-FOOTER_Y = PAGE.height - 40
-BOTTOM = FOOTER_Y - 24
+FOOTER_LINE = 10        # footer line height; the footer grows upward with the firm name's wrapped lines
 QR_SIDE = 110
 CURRENCY = "PHP "   # Helvetica (the built-in font) has no peso sign glyph
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
@@ -35,6 +34,31 @@ def _date(d: date) -> str:
     return f"{_MONTHS[d.month - 1]} {d.day}, {d.year}"
 
 
+def wrap(text: str, width: float, font: str = FONT, size: float = 9.5) -> list[str]:
+    """Word-wrap ``text`` to lines no wider than ``width`` (a word too long for a line is split). Never truncates."""
+    lines: list[str] = []
+    current = ""
+    for word in text.split():
+        while fitz.get_text_length(word, fontname=font, fontsize=size) > width and len(word) > 1:
+            cut = len(word)
+            while cut > 1 and fitz.get_text_length(word[:cut], fontname=font, fontsize=size) > width:
+                cut -= 1
+            if current:
+                lines.append(current)
+                current = ""
+            lines.append(word[:cut])
+            word = word[cut:]
+        candidate = f"{current} {word}" if current else word
+        if current and fitz.get_text_length(candidate, fontname=font, fontsize=size) > width:
+            lines.append(current)
+            current = word
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    return lines
+
+
 def not_official(firm_name: str) -> tuple[str, str]:
     """The required wording, as two lines so neither sentence wraps."""
     return ("This is not an official receipt or sales invoice.",
@@ -47,18 +71,23 @@ class _Writer:
         self.firm_name = firm_name
         self.page = None
         self.y = 0.0
+        first, second = not_official(firm_name)
+        self.footer = [first, *wrap(second, WIDTH, FONT, 7.5)]
+        self.footer_y = PAGE.height - 30 - FOOTER_LINE * (len(self.footer) - 1)
+        self.bottom = self.footer_y - 24
         self.new_page()
 
     def new_page(self) -> None:
         self.page = self.doc.new_page(width=PAGE.width, height=PAGE.height)
-        first, second = not_official(self.firm_name)
-        self.page.draw_line((MARGIN, FOOTER_Y - 12), (PAGE.width - MARGIN, FOOTER_Y - 12), color=GREY, width=0.4)
-        self.text(MARGIN, FOOTER_Y, first, size=7.5, color=GREY)
-        self.text(MARGIN, FOOTER_Y + 10, _fit(second, WIDTH, FONT, 7.5), size=7.5, color=GREY)
+        y = self.footer_y
+        self.page.draw_line((MARGIN, y - 12), (PAGE.width - MARGIN, y - 12), color=GREY, width=0.4)
+        for line in self.footer:
+            self.text(MARGIN, y, line, size=7.5, color=GREY)
+            y += FOOTER_LINE
         self.y = MARGIN
 
     def room(self, height: float) -> None:
-        if self.y + height > BOTTOM:
+        if self.y + height > self.bottom:
             self.new_page()
 
     def text(self, x: float, y: float, value: str, *, bold: bool = False, size: float = 9.5, color=(0, 0, 0)):
@@ -98,8 +127,10 @@ def render_statement(stmt, firm: dict, company: dict, methods: list[dict]) -> by
     w.y = max(y_left, y_right) + 6
     first, second = not_official(firm_name)
     w.text(MARGIN, w.y, first, bold=True, size=8.5)
-    w.fitted(MARGIN, w.y + 11, second, WIDTH, bold=True, size=8.5)
-    w.y += 34
+    for line in wrap(second, WIDTH, BOLD, 8.5):
+        w.y += 11
+        w.text(MARGIN, w.y, line, bold=True, size=8.5)
+    w.y += 23
 
     # Bill to.
     w.text(MARGIN, w.y, "BILL TO", bold=True, size=8, color=GREY)
@@ -125,7 +156,7 @@ def render_statement(stmt, firm: dict, company: dict, methods: list[dict]) -> by
 
     table_head()
     for line in stmt.lines or []:
-        if w.y + 16 > BOTTOM:
+        if w.y + 16 > w.bottom:
             w.new_page()
             table_head()
         w.fitted(MARGIN, w.y, line.get("description", ""), WIDTH - 130)

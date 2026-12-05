@@ -36,6 +36,7 @@ ENTITIES = frozenset({
     "import_batch", "team_member", "platform_account", "platform_settings",
     "extract_format", "extract_run",
     "mail_thread", "mail_message", "billing_schedule", "billing_statement", "payment_method",
+    "billing_settings",
 })
 REASON_MAX = 500
 _CENTS = Decimal("0.01")

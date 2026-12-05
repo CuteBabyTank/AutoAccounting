@@ -258,11 +258,13 @@ async def send_ready(user: User = Depends(get_current_user), db: AsyncSession = 
     for sid in ids:
         try:
             stmt = await _send_one(db, ent, sid, user)
-        except HTTPException:
+            await db.commit()
+        except Exception as exc:   # one bad statement never stops the rest
             await db.rollback()
+            if not isinstance(exc, HTTPException):
+                logger.warning("billing_send_ready_error statement=%s error=%s", sid, type(exc).__name__)
             failed += 1
             continue
-        await db.commit()
         if stmt.status == "sent":
             sent += 1
         else:
@@ -546,8 +548,8 @@ async def put_settings(body: BillingSettingsIn, user: User = Depends(get_current
         row.statement_prefix = body.statement_prefix
     if body.default_due_days is not None:
         row.default_due_days = body.default_due_days
-    audit.record(db, ent=ent, company_id=None, user=user, entity="firm_settings", entity_id=ent, action="update",
-                 before=before, after=audit.snapshot(row, _SETTINGS_FIELDS), label="Billing settings")
+    audit.record(db, ent=ent, company_id=None, user=user, entity="billing_settings", entity_id=ent,
+                 action="update", before=before, after=audit.snapshot(row, _SETTINGS_FIELDS), label="Billing settings")
     await db.commit()
     return await _settings_out(db, ent, row)
 

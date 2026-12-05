@@ -133,6 +133,48 @@ Workers Free allows 100k requests a day; if the dashboard shows traffic near it,
 To bypass Cloudflare in an emergency: unset the services' `ORIGIN_SECRET` (redeploy without it), then put Porkbun's
 nameservers back and recreate Cloud Run domain mappings.
 
+## Client email and billing (Email Routing, cron, SES)
+
+Inbound client replies and the daily billing run both come through the `aa-edge` Worker (`email()` and `scheduled()`
+in `deploy/cloudflare/worker.js`), authenticated to the backend by one shared secret, `INBOUND_SECRET`
+(`Authorization: Inbound <secret>`, on top of `X-AA-Origin`). Nothing here was deployed by the code change; do these
+once, in order:
+
+1. **Secret.** Create it in Secret Manager and give the Worker the same value (`cloudbuild.yaml` already maps
+   `AA_INBOUND_SECRET` to the backend's `INBOUND_SECRET`; without the secret both routes answer 503):
+   ```bash
+   openssl rand -base64 36 | tr -d '\n' | gcloud secrets create AA_INBOUND_SECRET --project $PROJECT_ID \
+     --replication-policy automatic --data-file=-
+   gcloud secrets add-iam-policy-binding AA_INBOUND_SECRET --project $PROJECT_ID \
+     --member "serviceAccount:aa-backend@$PROJECT_ID.iam.gserviceaccount.com" --role roles/secretmanager.secretAccessor
+   gcloud secrets versions access latest --secret AA_INBOUND_SECRET --project $PROJECT_ID \
+     | (cd deploy/cloudflare && npx wrangler secret put INBOUND_SECRET)
+   ```
+2. **Deploy the backend** (push to `prod`), **then the Worker**: `cd deploy/cloudflare && npx wrangler deploy`. The
+   `[triggers] crons = ["0 0 * * *"]` entry in `wrangler.toml` registers the daily tick (00:00 UTC = 08:00 Manila).
+3. **Email Routing.** Cloudflare dashboard → autoaccounting.ph → Email → Email Routing → Enable (it adds the MX and SPF
+   records itself). Routing rules → **Catch-all address → Send to a Worker → `aa-edge`**, action enabled. Keep the
+   existing SES DKIM records; if SPF is edited by hand it must include both `_spf.mx.cloudflare.net` and
+   `amazonses.com`.
+4. **DMARC.** Add a TXT record `_dmarc.autoaccounting.ph` = `v=DMARC1; p=none; rua=mailto:<owner fills in>`. The
+   backend holds a reply's attachments when the receiving side's `Authentication-Results` doesn't say `dmarc=pass`,
+   so senders without DMARC alignment are shown but their files wait for a staff click.
+5. **SES production access** in `ap-southeast-2` (SES console → Account dashboard → Request production access).
+   Until it is granted SES only mails verified addresses, so "Email client" and statement sends to real clients
+   fail (the message is stored as failed and the statement stays a draft).
+6. **Check the authserv-id.** The backend trusts only the `Authentication-Results` header whose authserv-id equals
+   `MAIL_AUTHSERV_ID` (default `mx.cloudflare.net`, not verified against Cloudflare's documentation). Send a test
+   email from a Gmail address to `<a firm handle>@autoaccounting.ph`, open the stored `.eml` under
+   `/data/mail/<firm id>/<thread id>/` and read the top `Authentication-Results:` line. If its first token differs from
+   `mx.cloudflare.net`, set `MAIL_AUTHSERV_ID` on the backend to it (`deploy/config.sh` / cloudbuild env) and redeploy;
+   the same test shows whether `dmarc=pass` appears, which decides whether first replies from a client get their
+   attachments filed automatically or held.
+7. **Smoke test.** Send the test email to `<handle>+<code>@autoaccounting.ph` of a real thread: it should appear in the
+   thread within seconds (a cold backend adds a few; Email Routing retries on a 5xx). Tail the Worker with
+   `npx wrangler tail`. The cron can be run by hand from the Worker's page (Triggers → Cron → Test).
+
+Pay Now links use the first `FRONTEND_URL` origin as their host.
+
 ## Assistant (hosted Qwen)
 
 On DashScope (`ASSISTANT_LLM_BASE_URL` / `ASSISTANT_LLM_MODEL` in `deploy/config.sh`, key in

@@ -13,7 +13,50 @@ const ORIGINS = {
   "api.autoaccounting.ph": "aa-backend-415242727441.asia-southeast1.run.app",
 };
 
+// The backend answers every email it has decided about with 200 (drops included); only real failures are errors.
+// Throwing from email() makes Email Routing report a temporary failure, so the sending server retries later.
+const MAX_MAIL_BYTES = 25 * 1024 * 1024;
+const API = "https://" + ORIGINS["api.autoaccounting.ph"];
+
 export default {
+  // Cloudflare Email Routing (catch-all *@autoaccounting.ph -> this Worker): hand the raw message to the backend.
+  async email(message, env) {
+    if (message.rawSize > MAX_MAIL_BYTES) return message.setReject("Message too large");
+    // Buffered, not streamed: the size is capped above, so the copy is at most 25 MB, and the body then goes out
+    // with a known length (a streamed body is sent chunked and needs duplex: "half"). Not run against a live
+    // Worker here; see the deploy README's test-email step.
+    const raw = await new Response(message.raw).arrayBuffer();
+    const response = await fetch(API + "/api/inbound/email", {
+      method: "POST",
+      body: raw,
+      headers: {
+        authorization: "Inbound " + env.INBOUND_SECRET,
+        "x-aa-origin": env.ORIGIN_SECRET,
+        "x-aa-envelope-to": message.to,
+        "x-aa-envelope-from": message.from,
+        "user-agent": "aa-edge-mail/1",
+        "content-type": "message/rfc822",
+      },
+    });
+    if (!response.ok) throw new Error("backend " + response.status);
+  },
+
+  // Cron Trigger (wrangler.toml, 0 0 * * * = 08:00 Manila): the daily billing-schedule run.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(
+      fetch(API + "/api/internal/billing-tick", {
+        method: "POST",
+        headers: {
+          authorization: "Inbound " + env.INBOUND_SECRET,
+          "x-aa-origin": env.ORIGIN_SECRET,
+          "user-agent": "aa-edge-cron/1",
+        },
+      }).then((response) => {
+        if (!response.ok) throw new Error("backend " + response.status);
+      }),
+    );
+  },
+
   async fetch(request, env) {
     const url = new URL(request.url);
     const publicHost = url.hostname;

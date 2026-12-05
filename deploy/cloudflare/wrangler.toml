@@ -2,6 +2,8 @@
 # Secret (same value as Secret Manager AA_ORIGIN_SECRET):
 #   gcloud secrets versions access latest --secret AA_ORIGIN_SECRET --project autoaccounting-ph \
 #     | npx wrangler secret put ORIGIN_SECRET
+#   openssl rand -base64 36 | tr -d '\n' | tee /dev/stderr | npx wrangler secret put INBOUND_SECRET
+#   (then store the same value as Secret Manager AA_INBOUND_SECRET; the backend reads it as INBOUND_SECRET)
 name = "aa-edge"
 main = "worker.js"
 compatibility_date = "2026-10-01"
@@ -12,3 +14,7 @@ routes = [
   { pattern = "www.autoaccounting.ph/*", zone_name = "autoaccounting.ph" },
   { pattern = "api.autoaccounting.ph/*", zone_name = "autoaccounting.ph" },
 ]
+
+# Daily billing run (UTC midnight = 08:00 Manila): the Worker's scheduled() calls /api/internal/billing-tick.
+[triggers]
+crons = ["0 0 * * *"]

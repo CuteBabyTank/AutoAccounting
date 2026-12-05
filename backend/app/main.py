@@ -116,6 +116,9 @@ _BODY_ROUTE_LIMITS = (
     ("POST", r"/api/accounting/companies/[^/]+/employees/[0-9]+/2316/preview", False, 4 * 1024 * 1024),
     ("POST", r"/api/accounting/outputs/[^/]+/2307s", False, 25 * 1024 * 1024),
     ("POST", r"/api/accounting/companies/[^/]+/employees/[0-9]+/2316\.zip", False, 25 * 1024 * 1024),
+    # Billing payment methods carry an optional QR image (5 MiB).
+    ("POST", r"/api/accounting/billing/payment-methods", True, 5 * 1024 * 1024 + 64 * 1024),
+    ("PATCH", r"/api/accounting/billing/payment-methods/[^/]+", True, 5 * 1024 * 1024 + 64 * 1024),
     # A client's email reply (raw MIME, up to the Worker's 25 MiB): needs ``Authorization: Inbound <secret>``.
     ("POST", r"/api/inbound/email", False, 26 * 1024 * 1024),
     # Pay Now payment proof: an anonymous page (the statement's token is the credential), so no token is needed.

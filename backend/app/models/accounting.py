@@ -1303,3 +1303,16 @@ class AAPaymentMethod(Base):
     qr_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     position: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     created_at: Mapped[datetime] = _created()
+
+
+class AAPayToken(Base):
+    """Global Pay Now token -> statement directory (no RLS, like aa_mail_handles): the public page finds the firm
+    from the token before anyone is bound, then reads the statement under that firm."""
+
+    __tablename__ = "aa_pay_tokens"
+
+    token: Mapped[str] = mapped_column(Text, primary_key=True)
+    enterprise_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    statement_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now)

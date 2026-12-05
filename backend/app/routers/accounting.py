@@ -25,7 +25,8 @@ from app.models.accounting import (
 )
 from app.models.user import User, UserRole
 from app.routers import (
-    accounting_annual, accounting_assistant, accounting_atc, accounting_audit, accounting_bank, accounting_books,
+    accounting_annual, accounting_assistant, accounting_atc, accounting_audit, accounting_bank, accounting_billing,
+    accounting_books,
     accounting_checklists,
     accounting_contacts,
     accounting_employees, accounting_extract, accounting_imports, accounting_mail,
@@ -1510,6 +1511,7 @@ router.include_router(accounting_search.router)
 router.include_router(accounting_assistant.router)
 router.include_router(accounting_extract.router)
 router.include_router(accounting_mail.router)
+router.include_router(accounting_billing.router)
 # Annual routes first: "/periods/{company}/{year}/annual" would otherwise match the quarter route's {quarter}.
 router.include_router(accounting_annual.router)
 router.include_router(accounting_periods.router)

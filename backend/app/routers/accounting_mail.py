@@ -14,7 +14,6 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.security import mail_firm_limiter, mail_send_limiter
 from app.config import settings
 from app.dependencies import get_current_user, get_db
 from app.models.accounting import AACompany, AADocument, AAMailMessage, AAMailRead, AAMailThread
@@ -22,16 +21,15 @@ from app.models.user import User
 from app.routers.accounting_scope import company_or_404, scope_for
 from app.services import email_service, features
 from app.services.accounting import assignment, audit, pipeline, upload_ingest
-from app.services.accounting.mail import compose, ingest
-from app.services.accounting.mail.handles import address, ensure_handle
+from app.services.accounting.mail import compose, ingest, outbox
 from app.services.accounting.mail.parse import ParsedPart
 from app.services.accounting.storage import UploadRejected, is_stored_path_safe, mail_thread_dir, upload_dir
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-LIMIT_MESSAGE = "You've reached the email limit for now. Try again later."
-EMAIL_OFF = "Email isn't set up yet."
+LIMIT_MESSAGE = outbox.LIMIT_MESSAGE
+EMAIL_OFF = outbox.EMAIL_OFF
 _PAGE_MAX = 50
 
 
@@ -61,13 +59,6 @@ def _local(user: User | None) -> str:
     if user is None:
         return ""
     return user.nickname or (user.email or "").split("@")[0]
-
-
-def _firm_display(owner: User | None) -> str:
-    if owner is None:
-        return "Your accountant"
-    name = (owner.organization_name or "").strip() or (owner.email or "").split("@")[0]
-    return " ".join(name.replace('"', "").split()) or "Your accountant"
 
 
 def _preview(text: str) -> str:
@@ -179,80 +170,22 @@ async def send_mail(company_id: uuid.UUID, body: MailSendIn, user: User = Depend
     if not email_service.ready():
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, EMAIL_OFF)
     company = await company_or_404(db, ent, company_id)
-    to = compose.valid_address(body.to or "") if (body.to or "").strip() else compose.valid_address(company.email)
-    if to is None:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                            "Add an email address for this client." if not (body.to or "").strip()
-                            and not company.email else "That email address doesn't look right.")
-    cc = []
-    for raw_cc in body.cc:
-        addr = compose.valid_address(raw_cc)
-        if addr is None:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "One of the Cc addresses doesn't look right.")
-        if addr != to and addr not in cc:
-            cc.append(addr)
-    if "\r" in body.subject or "\n" in body.subject:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "The subject must be one line.")
-    labels = await _ref_labels(db, ent, company_id, body.refs)
-    thread = None
-    if body.thread_id is not None:
-        thread = await _thread_or_404(db, ent, body.thread_id)
-        if thread.company_id != company_id:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
-    handle = await ensure_handle(db, ent)
-    owner = (await db.execute(select(User).where(User.id == ent))).scalar_one_or_none()
-    now = datetime.now(timezone.utc)
-    thread_id = thread.id if thread is not None else uuid.uuid4()
-    code = thread.reply_code if thread is not None else compose.new_reply_code()
-    references: list[str] = []
-    if thread is not None:
-        prior = (await db.execute(select(AAMailMessage.message_id_hdr).where(
-            AAMailMessage.enterprise_id == ent, AAMailMessage.thread_id == thread.id,
-            AAMailMessage.status == "sent", AAMailMessage.message_id_hdr.is_not(None)
-        ).order_by(AAMailMessage.created_at))).scalars().all()
-        references = [h for h in prior if h][-20:]
-    message_id = uuid.uuid4().hex
-    text = body.body + (f"\n\nAbout:\n{compose.ref_lines(labels)}" if labels else "")
     try:
-        raw = compose.build_message(
-            firm_name=_firm_display(owner), handle=handle, code=code, to=to, cc=cc,
-            subject=body.subject, body=text, message_id=message_id,
-            in_reply_to=references[-1] if references else None, references=references)
-    except ValueError:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "That message can't be sent as written.") from None
-    # Limits count recipients, not messages; both must have room before either is used.
-    n = 1 + len(cc)
-    if (mail_send_limiter.remaining(str(user.id)) < n or mail_firm_limiter.remaining(str(ent)) < n
-            or not mail_send_limiter.check_and_record_n(str(user.id), n)):
-        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, LIMIT_MESSAGE)
-    if not mail_firm_limiter.check_and_record_n(str(ent), n):
-        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, LIMIT_MESSAGE)
-    if thread is None:
-        thread = AAMailThread(
-            id=thread_id, enterprise_id=ent, company_id=company_id, kind="message", subject=body.subject,
-            reply_code=code, status="open", created_by=user.id, last_message_at=now, last_direction="out")
-        db.add(thread)
-        await db.flush()
-    hdr = f"<{message_id}@{settings.mail_domain}>"
-    msg = AAMailMessage(
-        enterprise_id=ent, thread_id=thread.id, direction="out", status="sent",
-        from_addr=address(handle), to_addrs=[to], cc_addrs=cc, subject=body.subject, body_text=text,
-        message_id_hdr=hdr, in_reply_to=references[-1] if references else None, sent_by=user.id, refs=labels)
-    try:
-        await email_service.send_raw(raw, to=[to, *cc])
-    except (email_service.EmailSendError, RuntimeError) as exc:
-        msg.status = "failed"
-        msg.error_code = str(exc).rsplit("code=", 1)[-1][:40] if "code=" in str(exc) else "send_failed"
-        logger.warning("mail_send_failed thread=%s code=%s", thread.id, msg.error_code)
-    db.add(msg)
-    if msg.status == "sent":
-        thread.last_message_at, thread.last_direction = now, "out"
-        if thread.status == "closed":
-            thread.status = "open"
-    await db.flush()
-    audit.record(db, ent=ent, company_id=company_id, user=user, entity="mail_message", entity_id=msg.id,
-                 action="send", before=None, after={"thread": str(thread.id), "to_count": 1 + len(cc)},
-                 label="Email to client")
+        to, cc = outbox.recipients(body.to, body.cc, company.email)
+        if "\r" in body.subject or "\n" in body.subject:
+            raise outbox.OutboxError(400, "The subject must be one line.")
+        labels = await _ref_labels(db, ent, company_id, body.refs)
+        thread = None
+        if body.thread_id is not None:
+            thread = await _thread_or_404(db, ent, body.thread_id)
+            if thread.company_id != company_id:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+        text = body.body + (f"\n\nAbout:\n{compose.ref_lines(labels)}" if labels else "")
+        thread, _ = await outbox.send_to_company(
+            db, ent=ent, company=company, user=user, to=to, cc=cc, subject=body.subject, body=text,
+            thread=thread, refs=labels)
+    except outbox.OutboxError as exc:
+        raise HTTPException(exc.status, exc.message) from None
     await db.commit()
     return await _thread_out(db, user, ent, thread, unread=False)
 

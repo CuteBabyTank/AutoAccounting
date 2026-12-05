@@ -1,0 +1,8 @@
+From: client@example.com
+To: mabuhay-cpas+abcde23456@autoaccounting.ph
+Subject: Hello
+Message-ID: <HTML1@example.com>
+MIME-Version: 1.0
+Content-Type: text/html; charset="UTF-8"
+
+<html><head><style>p{color:red}</style></head><body><p>Hi team,</p><p>See the files.<br>Thanks &amp; regards<br>Juan</p></body></html>

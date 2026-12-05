@@ -56,8 +56,16 @@ def address(handle: str, code: str | None = None) -> str:
 
 async def firm_for_handle(db: AsyncSession, handle: str) -> uuid.UUID | None:
     """The firm a handle (current or alias) belongs to. Plain SELECT: the directory has no RLS."""
-    return (await db.execute(select(AAMailHandle.enterprise_id).where(AAMailHandle.handle == handle))
+    key = (handle or "").strip().lower()
+    return (await db.execute(select(AAMailHandle.enterprise_id).where(AAMailHandle.handle == key))
             ).scalar_one_or_none()
+
+
+def claim_action(owner: uuid.UUID | None, ent: uuid.UUID) -> str:
+    """What to do with a wanted handle: insert it, reactivate the firm's own retired one, or refuse."""
+    if owner is None:
+        return "insert"
+    return "reactivate" if owner == ent else "taken"
 
 
 async def _claim(db: AsyncSession, ent: uuid.UUID, handle: str, *, is_alias: bool = False) -> bool:
@@ -110,11 +118,13 @@ async def change_handle(db: AsyncSession, ent: uuid.UUID, new: str, user: User |
         return new
     aliases = list(row.mail_handle_aliases or [])
     before = {"mail_handle": row.mail_handle}
-    if new in aliases:
-        aliases.remove(new)
+    action = claim_action(await firm_for_handle(db, new), ent)
+    if action == "reactivate":
+        if new in aliases:
+            aliases.remove(new)
         await db.execute(update(AAMailHandle).where(AAMailHandle.handle == new, AAMailHandle.enterprise_id == ent)
                          .values(is_alias=False))
-    elif not await _claim(db, ent, new):
+    elif action == "taken" or not await _claim(db, ent, new):
         raise ValueError("That address is taken.")
     if row.mail_handle:
         aliases.append(row.mail_handle)

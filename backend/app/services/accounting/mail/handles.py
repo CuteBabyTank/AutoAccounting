@@ -5,13 +5,13 @@ import unicodedata
 import uuid
 from collections.abc import Iterator
 
-from sqlalchemy import select, text
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.models.accounting import AAFirmSettings
+from app.models.accounting import AAFirmSettings, AAMailHandle
 from app.models.user import User
 from app.services.accounting import audit
 from app.services.accounting.assignment import lock_firm
@@ -44,15 +44,31 @@ def candidate_handles(base: str) -> Iterator[str]:
         yield f"{base[:40 - len(str(n)) - 1].rstrip('-')}-{n}"
 
 
+def trim_aliases(aliases: list[str]) -> list[str]:
+    """The newest MAX_ALIASES retired handles, for display. Never implies deleting a directory row."""
+    return list(aliases)[-MAX_ALIASES:]
+
+
 def address(handle: str, code: str | None = None) -> str:
     local = f"{handle}+{code}" if code else handle
     return f"{local}@{settings.mail_domain}"
 
 
-async def _taken_by_other(db: AsyncSession, ent: uuid.UUID, handle: str) -> bool:
-    """Handles are unique across firms, but RLS hides other firms' rows: ask the SECURITY DEFINER lookup."""
-    owner = (await db.execute(text("SELECT aa_firm_by_mail_handle(:h)"), {"h": handle})).scalar_one_or_none()
-    return owner is not None and owner != ent
+async def firm_for_handle(db: AsyncSession, handle: str) -> uuid.UUID | None:
+    """The firm a handle (current or alias) belongs to. Plain SELECT: the directory has no RLS."""
+    return (await db.execute(select(AAMailHandle.enterprise_id).where(AAMailHandle.handle == handle))
+            ).scalar_one_or_none()
+
+
+async def _claim(db: AsyncSession, ent: uuid.UUID, handle: str, *, is_alias: bool = False) -> bool:
+    """Insert into the directory in a savepoint; False when someone already holds it."""
+    try:
+        async with db.begin_nested():
+            db.add(AAMailHandle(handle=handle, enterprise_id=ent, is_alias=is_alias))
+            await db.flush()
+    except IntegrityError:
+        return False
+    return True
 
 
 async def _settings_row(db: AsyncSession, ent: uuid.UUID) -> AAFirmSettings:
@@ -74,15 +90,10 @@ async def ensure_handle(db: AsyncSession, ent: uuid.UUID) -> str:
     base = (slugify(owner.organization_name or "") if owner else "") \
         or (slugify((owner.email or "").split("@")[0]) if owner else "") or "firm"
     for candidate in candidate_handles(base):
-        if handle_problem(candidate) or await _taken_by_other(db, ent, candidate):
+        if handle_problem(candidate) or not await _claim(db, ent, candidate):
             continue
-        try:
-            async with db.begin_nested():
-                row.mail_handle = candidate
-                await db.flush()
-        except IntegrityError:
-            row.mail_handle = None
-            continue
+        row.mail_handle = candidate
+        await db.flush()
         return candidate
     raise ValueError("Could not make an address for this firm.")
 
@@ -97,20 +108,23 @@ async def change_handle(db: AsyncSession, ent: uuid.UUID, new: str, user: User |
     row = await _settings_row(db, ent)
     if row.mail_handle == new:
         return new
-    if await _taken_by_other(db, ent, new):
+    aliases = list(row.mail_handle_aliases or [])
+    before = {"mail_handle": row.mail_handle}
+    if new in aliases:
+        aliases.remove(new)
+        await db.execute(update(AAMailHandle).where(AAMailHandle.handle == new, AAMailHandle.enterprise_id == ent)
+                         .values(is_alias=False))
+    elif not await _claim(db, ent, new):
         raise ValueError("That address is taken.")
-    aliases = [a for a in (row.mail_handle_aliases or []) if a != new]
     if row.mail_handle:
         aliases.append(row.mail_handle)
-    before = {"mail_handle": row.mail_handle}
-    try:
-        async with db.begin_nested():
-            row.mail_handle = new
-            row.mail_handle_aliases = aliases[-MAX_ALIASES:]
-            await db.flush()
-    except IntegrityError:
-        await db.refresh(row)
-        raise ValueError("That address is taken.") from None
+        await db.execute(update(AAMailHandle).where(AAMailHandle.handle == row.mail_handle,
+                                                    AAMailHandle.enterprise_id == ent).values(is_alias=True))
+    # Trimming only shortens the display list; the directory keeps every retired handle for routing.
+    aliases = trim_aliases(aliases)
+    row.mail_handle = new
+    row.mail_handle_aliases = aliases
+    await db.flush()
     if user is not None:
         audit.record(db, ent=ent, company_id=None, user=user, entity="firm_settings", entity_id=ent,
                      action="mail_handle", label="Firm mail address", before=before, after={"mail_handle": new})

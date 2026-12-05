@@ -759,6 +759,17 @@ class AATask(Base):
     updated_at: Mapped[datetime] = _updated()
 
 
+class AAMailHandle(Base):
+    """Global handle -> firm directory (no RLS, like users): lets inbound mail find a firm before anyone is bound."""
+    __tablename__ = "aa_mail_handles"
+
+    handle: Mapped[str] = mapped_column(String(40), primary_key=True)
+    enterprise_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    is_alias: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text("false"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now)
+
+
 class AAFirmSettings(Base):
     """Firm-wide settings the firm owner sets (one row per firm; defaults when missing)."""
 

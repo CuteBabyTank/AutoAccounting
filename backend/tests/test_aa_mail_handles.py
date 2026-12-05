@@ -1,5 +1,4 @@
-from app.services.accounting import rls
-from app.services.accounting.mail.handles import address, candidate_handles, handle_problem, slugify
+from app.services.accounting.mail.handles import address, trim_aliases, candidate_handles, handle_problem, slugify
 
 
 def test_slugify():
@@ -23,6 +22,6 @@ def test_candidates_and_address():
     assert address("acme") == "acme@autoaccounting.ph"
 
 
-def test_lookup_function_is_defined_at_startup():
-    sql = [s for s in rls.rls_statements() if "aa_firm_by_mail_handle" in s]
-    assert len(sql) == 1 and "SECURITY DEFINER" in sql[0] and "search_path" in sql[0]
+def test_trim_aliases_keeps_newest_five():
+    assert trim_aliases(["a1", "a2", "a3"]) == ["a1", "a2", "a3"]
+    assert trim_aliases([f"h{i}" for i in range(8)]) == ["h3", "h4", "h5", "h6", "h7"]

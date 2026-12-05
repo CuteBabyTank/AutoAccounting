@@ -46,3 +46,8 @@ def test_config_defaults():
     assert type(settings).model_fields["inbound_secret"].default == ""
     assert type(settings).model_fields["mail_domain"].default == "autoaccounting.ph"
     assert settings.public_app_url == settings.allowed_origins[0]
+
+
+def test_mail_handle_directory_is_global():
+    assert "aa_mail_handles" not in rls._FIRM_TABLES
+    assert [c.name for c in m.AAMailHandle.__table__.primary_key.columns] == ["handle"]

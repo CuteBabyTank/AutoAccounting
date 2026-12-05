@@ -1,5 +1,6 @@
 import asyncio
 import uuid
+from unittest.mock import AsyncMock
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +13,8 @@ from app.services import email_service, features
 
 _ID = str(uuid.uuid4())
 PATHS = [f"/api/accounting/companies/{_ID}/mail", "/api/accounting/mail/threads",
-         f"/api/accounting/mail/threads/{_ID}", f"/api/accounting/mail/threads/{_ID}/status"]
+         f"/api/accounting/mail/threads/{_ID}", f"/api/accounting/mail/threads/{_ID}/status", f"/api/accounting/mail/threads/{_ID}/company",
+         f"/api/accounting/mail/messages/{_ID}/add-files"]
 
 
 @pytest.mark.parametrize("path", PATHS)
@@ -47,3 +49,158 @@ def test_limiter_counts_recipients_all_or_nothing():
     assert lim.remaining("k") == 2
     assert lim.check_and_record_n("k", 2)
     assert lim.remaining("k") == 0
+
+
+# --- Held files and filing an unmatched conversation ------------------------------------------------------
+
+FIRM = uuid.uuid4()
+USER = SimpleNamespace(id=uuid.uuid4(), role=UserRole.ENTERPRISE, enterprise_id=None, access=None)
+
+
+class FakeResult:
+    def __init__(self, value):
+        self.value = value
+
+    def scalar_one_or_none(self):
+        return self.value
+
+    def scalars(self):
+        return SimpleNamespace(all=lambda: self.value)
+
+
+class FakeDB:
+    def __init__(self, *results):
+        self.results = list(results)
+        self.commits = 0
+        self.rollbacks = 0
+
+    async def execute(self, stmt):
+        return FakeResult(self.results.pop(0))
+
+    def add(self, row):
+        pass
+
+    async def commit(self):
+        self.commits += 1
+
+    async def rollback(self):
+        self.rollbacks += 1
+
+
+@pytest.fixture
+def mail(monkeypatch, tmp_path):
+    from app.config import settings
+    from app.services.accounting import audit
+    from app.services.accounting.mail import ingest
+    monkeypatch.setattr(settings, "accounting_dir", str(tmp_path))
+    monkeypatch.setattr(accounting_mail, "scope_for", lambda u: FIRM)
+    monkeypatch.setattr(features, "require_area", AsyncMock())
+    monkeypatch.setattr(ingest, "firm_mail_off", AsyncMock(return_value=False))
+    monkeypatch.setattr(audit, "record", lambda *a, **k: None)
+    monkeypatch.setattr(accounting_mail.pipeline, "start_extraction", lambda *a: None)
+    owner = SimpleNamespace(id=FIRM, role=UserRole.ENTERPRISE)
+    company = SimpleNamespace(id=uuid.uuid4(), archived_at=None)
+    thread = SimpleNamespace(id=uuid.uuid4(), company_id=company.id)
+    held = {"name": "a.pdf", "type": "application/pdf", "state": "held", "path": "mail/x/a.pdf"}
+    msg = SimpleNamespace(id=uuid.uuid4(), direction="in", ingest_state="held", hold_reason="unmatched",
+                          thread_id=thread.id, attachments=[held], upload_id=None)
+    (tmp_path / "mail" / "x").mkdir(parents=True)
+    (tmp_path / "mail" / "x" / "a.pdf").write_bytes(b"%PDF-1.4")
+    state = SimpleNamespace(owner=owner, company=company, thread=thread, msg=msg, ingest=AsyncMock())
+    monkeypatch.setattr(ingest, "lock_message", AsyncMock(side_effect=lambda *a: state.msg))
+    monkeypatch.setattr(ingest, "load_thread", AsyncMock(side_effect=lambda *a: state.thread))
+    monkeypatch.setattr(ingest, "load_company", AsyncMock(side_effect=lambda *a: state.company))
+    monkeypatch.setattr(ingest, "ingest_skipping_bad", state.ingest)
+    state.ingest.return_value = (uuid.uuid4(), 1, {})
+    return state
+
+
+def _add_files(mail):
+    return asyncio.run(accounting_mail.add_files(mail.msg.id, USER, FakeDB(mail.owner)))
+
+
+def test_add_files_requires_company(mail):
+    mail.thread.company_id = None
+    with pytest.raises(HTTPException) as e:
+        _add_files(mail)
+    assert e.value.status_code == 409 and e.value.detail == "File this conversation under a company first."
+    mail.ingest.assert_not_awaited()
+
+
+def test_add_files_only_when_held(mail):
+    mail.msg.ingest_state = "read"
+    with pytest.raises(HTTPException) as e:
+        _add_files(mail)
+    assert e.value.status_code == 409
+    mail.ingest.assert_not_awaited()
+
+
+def test_add_files_archived_company_is_409(mail):
+    from datetime import datetime, timezone
+    mail.company.archived_at = datetime.now(timezone.utc)
+    with pytest.raises(HTTPException) as e:
+        _add_files(mail)
+    assert e.value.status_code == 409
+
+
+def test_add_files_budget_refusal_is_409_with_message(mail):
+    from app.services.accounting import upload_ingest
+    mail.ingest.side_effect = upload_ingest.BudgetExceeded("Out of budget.")
+    with pytest.raises(HTTPException) as e:
+        _add_files(mail)
+    assert e.value.status_code == 409 and e.value.detail == "Out of budget."
+    assert mail.msg.ingest_state == "held"
+
+
+def test_add_files_files_held_parts_and_lists_lost(mail):
+    mail.msg.attachments.append({"name": "lost.pdf", "type": "application/pdf", "state": "held"})
+    out = _add_files(mail)
+    kwargs = mail.ingest.await_args.kwargs
+    assert kwargs["uploaded_by"] == USER.id and kwargs["actor"] is USER and kwargs["datas"] == [b"%PDF-1.4"]
+    assert out["lost"] == ["lost.pdf"] and out["added"] == 1
+    assert mail.msg.ingest_state == "added" and mail.msg.attachments[0]["state"] == "added"
+    assert mail.msg.attachments[1]["state"] == "held" and mail.msg.upload_id is not None
+
+
+def test_add_files_refused_when_mail_switched_off(mail, monkeypatch):
+    from app.services.accounting.mail import ingest
+    monkeypatch.setattr(ingest, "firm_mail_off", AsyncMock(return_value=True))
+    with pytest.raises(HTTPException) as e:
+        _add_files(mail)
+    assert e.value.status_code == 503
+
+
+def test_file_unmatched_thread_once(mail, monkeypatch):
+    from app.services.accounting.mail import ingest
+    thread = SimpleNamespace(id=uuid.uuid4(), company_id=None)
+    monkeypatch.setattr(ingest, "lock_thread", AsyncMock(return_value=thread))
+    monkeypatch.setattr(accounting_mail, "_thread_or_404", AsyncMock(return_value=thread))
+    monkeypatch.setattr(accounting_mail.assignment, "lock_firm", AsyncMock())
+    held = [{"state": "held", "path": "mail/x/a.pdf"}, {"state": "held"}, {"state": "skipped"}]
+    body = accounting_mail.FileThreadIn(company_id=mail.company.id)
+
+    def call():
+        return asyncio.run(accounting_mail.file_thread(thread.id, body, USER, FakeDB(mail.company, [held])))
+
+    assert call() == {"held_files": 1}
+    assert thread.company_id == mail.company.id
+    with pytest.raises(HTTPException) as e:
+        call()
+    assert e.value.status_code == 409 and e.value.detail == "This conversation is already filed under a company."
+
+
+def test_file_thread_archived_or_foreign_company(mail, monkeypatch):
+    from datetime import datetime, timezone
+    from app.services.accounting.mail import ingest
+    thread = SimpleNamespace(id=uuid.uuid4(), company_id=None)
+    monkeypatch.setattr(ingest, "lock_thread", AsyncMock(return_value=thread))
+    monkeypatch.setattr(accounting_mail, "_thread_or_404", AsyncMock(return_value=thread))
+    monkeypatch.setattr(accounting_mail.assignment, "lock_firm", AsyncMock())
+    body = accounting_mail.FileThreadIn(company_id=uuid.uuid4())
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(accounting_mail.file_thread(thread.id, body, USER, FakeDB(None)))
+    assert e.value.status_code == 404
+    mail.company.archived_at = datetime.now(timezone.utc)
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(accounting_mail.file_thread(thread.id, body, USER, FakeDB(mail.company)))
+    assert e.value.status_code == 409 and thread.company_id is None

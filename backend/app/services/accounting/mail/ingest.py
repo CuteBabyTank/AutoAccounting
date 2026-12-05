@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 
 HOLD_REASONS = ("off", "sender", "budget", "archived", "unmatched", "rate", "error")
 READING = "reading"  # files are being filed; a retried delivery finishes the job
+TOO_MANY = "Too many files in one email. Ask the client to send the rest separately."
 _MAX_REFS = 50  # Message-IDs looked up per email (In-Reply-To + the newest References)
 _MAX_ADDRS = 50
 _EXT_FOR_TYPE = {"application/pdf": ".pdf", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png"}
@@ -62,6 +63,8 @@ def plan_parts(parts: list[ParsedPart]) -> tuple[list[dict], list[tuple[int, Par
                  "type": (part.content_type or "")[:100]}
         if kind == "skip":
             entry.update(state="skipped", reason=reason)
+        elif len(readable) >= settings.max_batch_size:
+            entry.update(state="skipped", reason=TOO_MANY)
         else:
             readable.append((len(entries), part))
         entries.append(entry)
@@ -370,6 +373,10 @@ async def _store(db: AsyncSession, firm_id: uuid.UUID, owner: User, decided: Rou
         await db.commit()
     except IntegrityError:
         await db.rollback()
+        # Only a duplicate if the other delivery's message is really there; else let the sender retry.
+        if await existing_message(db, firm_id, hdr) is None:
+            await asyncio.to_thread(_remove, eml, msg_dir)
+            raise
         await asyncio.to_thread(_remove, eml, msg_dir)
         return None
     except BaseException:
@@ -398,27 +405,13 @@ async def _file_attachments(db: AsyncSession, firm_id: uuid.UUID, owner: User, m
     if company is None:
         await _hold(db, firm_id, message_id, "unmatched", parsed)
         return
-    uploaded_by = thread.created_by or firm_id
-    names = upload_names(readable)
-    pending = list(range(len(readable)))
-    rejected: dict[int, str] = {}
+    uploaded_by = thread.created_by if thread and await is_firm_member(db, firm_id, thread.created_by) \
+        else firm_id
     upload_id, fresh = None, 0
     try:
-        while pending:
-            files = [UploadFile(file=BytesIO(readable[i][1].data), filename=names[i]) for i in pending]
-            try:
-                upload_id, fresh = await upload_ingest.ingest_files(
-                    db, ent=firm_id, company=company, uploaded_by=uploaded_by, files=files,
-                    shrunk=[False] * len(files), source="email",
-                    enterprise=None if owner.role == UserRole.ADMIN else owner, actor=None)
-                break
-            except UploadRejected as exc:
-                # One unreadable file (encrypted, broken, too many pages) is skipped; the others are still read.
-                bad = next((i for i in pending if str(exc).startswith(f"'{names[i][:255]}'")), None)
-                if bad is None:
-                    raise
-                rejected[bad] = str(exc)[:300]
-                pending.remove(bad)
+        upload_id, fresh, rejected = await ingest_skipping_bad(
+            db, firm_id=firm_id, company=company, uploaded_by=uploaded_by, owner=owner, actor=None,
+            names=upload_names(readable), datas=[p.data for _, p in readable])
         out = [dict(e) for e in msg.attachments]
         for n, (index, _) in enumerate(readable):
             if n in rejected:
@@ -444,6 +437,41 @@ async def _file_attachments(db: AsyncSession, firm_id: uuid.UUID, owner: User, m
         return
     if upload_id is not None and fresh:
         pipeline.start_extraction(upload_id, str(uploaded_by), firm_id)
+
+
+async def is_firm_member(db: AsyncSession, firm_id: uuid.UUID, user_id: uuid.UUID | None) -> bool:
+    """The firm owner, or someone whose firm is still this one (a thread's creator may have left)."""
+    if user_id is None:
+        return False
+    if user_id == firm_id:
+        return True
+    row = (await db.execute(select(User.enterprise_id).where(User.id == user_id))).first()
+    return row is not None and row[0] == firm_id
+
+
+async def ingest_skipping_bad(db: AsyncSession, *, firm_id: uuid.UUID, company: AACompany, uploaded_by: uuid.UUID,
+                              owner: User, actor: User | None, names: list[str],
+                              datas: list[bytes]) -> tuple[uuid.UUID | None, int, dict[int, str]]:
+    """File ``datas`` as one upload. A file the reader refuses (encrypted, broken, too many pages) is skipped and
+    the rest are still filed; returns ``(upload_id, fresh, {index: reason for the skipped})``. Never commits."""
+    pending = list(range(len(datas)))
+    rejected: dict[int, str] = {}
+    upload_id, fresh = None, 0
+    while pending:
+        files = [UploadFile(file=BytesIO(datas[i]), filename=names[i]) for i in pending]
+        try:
+            upload_id, fresh = await upload_ingest.ingest_files(
+                db, ent=firm_id, company=company, uploaded_by=uploaded_by, files=files,
+                shrunk=[False] * len(files), source="email",
+                enterprise=None if owner.role == UserRole.ADMIN else owner, actor=actor)
+            break
+        except UploadRejected as exc:
+            bad = next((i for i in pending if str(exc).startswith(f"'{names[i][:255]}'")), None)
+            if bad is None:
+                raise
+            rejected[bad] = str(exc)[:300]
+            pending.remove(bad)
+    return upload_id, fresh, rejected
 
 
 async def _hold(db: AsyncSession, firm_id: uuid.UUID, message_id: uuid.UUID, reason: str,

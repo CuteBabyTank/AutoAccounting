@@ -1,7 +1,10 @@
 """Client email: send to a company, list threads, read one, close / reopen it."""
 
+import asyncio
 import logging
+import shutil
 import uuid
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -17,10 +20,12 @@ from app.dependencies import get_current_user, get_db
 from app.models.accounting import AACompany, AADocument, AAMailMessage, AAMailRead, AAMailThread
 from app.models.user import User
 from app.routers.accounting_scope import company_or_404, scope_for
-from app.services import email_service
-from app.services.accounting import audit
-from app.services.accounting.mail import compose
+from app.services import email_service, features
+from app.services.accounting import assignment, audit, pipeline, upload_ingest
+from app.services.accounting.mail import compose, ingest
 from app.services.accounting.mail.handles import address, ensure_handle
+from app.services.accounting.mail.parse import ParsedPart
+from app.services.accounting.storage import UploadRejected, is_stored_path_safe, upload_dir
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -42,6 +47,10 @@ class MailSendIn(BaseModel):
     body: str = Field(min_length=1, max_length=20000)
     thread_id: uuid.UUID | None = None
     refs: list[MailRef] = Field(default_factory=list, max_length=10)
+
+
+class FileThreadIn(BaseModel):
+    company_id: uuid.UUID
 
 
 class StatusIn(BaseModel):
@@ -304,3 +313,118 @@ async def set_status(thread_id: uuid.UUID, body: StatusIn, user: User = Depends(
                  label="Conversation status")
     await db.commit()
     return {"id": thread.id, "status": thread.status}
+
+
+def _held_with_path(entries: list[dict] | None) -> list[int]:
+    """Indexes of attachments that are held and still have a saved file (inside the accounting root)."""
+    return [i for i, e in enumerate(entries or [])
+            if e.get("state") == "held" and e.get("path") and is_stored_path_safe(
+                str(Path(settings.accounting_root) / str(e["path"])))]
+
+
+def _read_held(paths: list[Path]) -> list[bytes]:
+    return [p.read_bytes() for p in paths]
+
+
+@router.post("/mail/threads/{thread_id}/company")
+async def file_thread(thread_id: uuid.UUID, body: FileThreadIn, user: User = Depends(get_current_user),
+                      db: AsyncSession = Depends(get_db)):
+    """File an unmatched conversation under one of the firm's live companies (once)."""
+    ent = scope_for(user)
+    await _thread_or_404(db, ent, thread_id)
+    thread = await ingest.lock_thread(db, ent, thread_id)  # mail row first, then the firm, then the company
+    if thread is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
+    if thread.company_id is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "This conversation is already filed under a company.")
+    await assignment.lock_firm(db, ent)
+    company = (await db.execute(select(AACompany).where(
+        AACompany.id == body.company_id, AACompany.enterprise_id == ent,
+    ).with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
+    if company is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Company not found")
+    if company.archived_at is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "That company is archived. Restore it first.")
+    thread.company_id = company.id
+    msgs = (await db.execute(select(AAMailMessage.attachments).where(
+        AAMailMessage.enterprise_id == ent, AAMailMessage.thread_id == thread.id,
+        AAMailMessage.ingest_state == "held"))).scalars().all()
+    held = sum(len(_held_with_path(a)) for a in msgs)
+    audit.record(db, ent=ent, company_id=company.id, user=user, entity="mail_thread", entity_id=thread.id,
+                 action="file", before={"company_id": None}, after={"company_id": str(company.id)},
+                 label="Conversation filed under a company")
+    await db.commit()
+    return {"held_files": held}
+
+
+@router.post("/mail/messages/{message_id}/add-files")
+async def add_files(message_id: uuid.UUID, user: User = Depends(get_current_user),
+                    db: AsyncSession = Depends(get_db)):
+    """Send a message's held attachments to the document reader, as the caller's upload."""
+    ent = scope_for(user)
+    await features.require_area(db, user, "upload")
+    owner = (await db.execute(select(User).where(User.id == ent))).scalar_one_or_none()
+    if owner is None or await ingest.firm_mail_off(db, owner):
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Email and uploads are switched off for now.")
+    msg = await ingest.lock_message(db, ent, message_id)  # mail row first (the order the receiver uses)
+    if msg is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found")
+    if msg.direction != "in" or msg.ingest_state != "held":
+        raise HTTPException(status.HTTP_409_CONFLICT, "This message has no held files.")
+    thread = await ingest.load_thread(db, ent, msg.thread_id)
+    if thread is None or thread.company_id is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "File this conversation under a company first.")
+    company = await ingest.load_company(db, ent, thread.company_id)
+    if company is None or company.archived_at is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "That company is archived. Restore it first.")
+    entries = [dict(e) for e in (msg.attachments or [])]
+    idx = _held_with_path(entries)
+    lost = [entries[i].get("name", "") for i, e in enumerate(entries) if e.get("state") == "held" and i not in idx]
+    if not idx:
+        raise HTTPException(status.HTTP_409_CONFLICT, "The saved files for this message are no longer available.")
+    root = Path(settings.accounting_root)
+    try:
+        datas = await asyncio.to_thread(_read_held, [root / str(entries[i]["path"]) for i in idx])
+    except OSError:
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            "The saved files for this message are no longer available.") from None
+    names = ingest.upload_names([(i, ParsedPart(entries[i]["name"], entries[i].get("type", ""), b"")) for i in idx])
+    upload_id, fresh = None, 0
+    try:
+        upload_id, fresh, rejected = await ingest.ingest_skipping_bad(
+            db, firm_id=ent, company=company, uploaded_by=user.id, owner=owner, actor=user,
+            names=names, datas=datas)
+        for n, i in enumerate(idx):
+            if n in rejected:
+                entries[i].update(state="skipped", reason=rejected[n])
+            else:
+                entries[i]["state"] = "added"
+        before = audit.snapshot(msg, ["ingest_state", "hold_reason"])
+        msg.attachments = entries
+        msg.upload_id = upload_id
+        msg.ingest_state = "added" if upload_id is not None else "none"
+        msg.hold_reason = ""
+        audit.record(db, ent=ent, company_id=company.id, user=user, entity="mail_message", entity_id=msg.id,
+                     action="add_files", before=before, after=audit.snapshot(msg, ["ingest_state", "hold_reason"]),
+                     label="Held email files added")
+        await db.commit()
+    except upload_ingest.CompanyArchived:
+        await db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, "That company is archived. Restore it first.") from None
+    except upload_ingest.BudgetExceeded as exc:
+        await db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+    except UploadRejected as exc:
+        await db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+    except HTTPException:
+        raise
+    except Exception:
+        await db.rollback()
+        if upload_id is not None:
+            await asyncio.to_thread(shutil.rmtree, upload_dir(upload_id), True)
+        raise
+    if upload_id is not None and fresh:
+        pipeline.start_extraction(upload_id, str(user.id), ent)
+    return {"ingest_state": msg.ingest_state, "upload_id": upload_id, "added": len(idx) - len(rejected),
+            "skipped": [entries[i]["name"] for n, i in enumerate(idx) if n in rejected], "lost": lost}

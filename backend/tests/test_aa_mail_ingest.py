@@ -86,7 +86,7 @@ def world(monkeypatch, tmp_path):
     owner = SimpleNamespace(id=FIRM, role=UserRole.ENTERPRISE, is_active=True, platform_disabled_at=None,
                             suspended_with_firm=False)
     state = SimpleNamespace(db=db, company=company, thread=thread, existing=None, trusted=set(),
-                            refusal=None, ingest=AsyncMock(return_value=(uuid.uuid4(), 1)), owner=owner,
+                            refusal=None, member=True, ingest=AsyncMock(return_value=(uuid.uuid4(), 1)), owner=owner,
                             switches={"mail": True})
 
     @asynccontextmanager
@@ -109,6 +109,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(mail_ingest, "load_thread", AsyncMock(side_effect=lambda *a: state.thread))
     monkeypatch.setattr(mail_ingest, "load_company", AsyncMock(
         side_effect=lambda _db, firm, cid: state.company if cid == COMPANY else None))
+    monkeypatch.setattr(mail_ingest, "is_firm_member", AsyncMock(side_effect=lambda *a: state.member))
     monkeypatch.setattr(mail_ingest, "thread_senders", AsyncMock(side_effect=lambda *a: state.trusted))
     monkeypatch.setattr(mail_ingest, "lock_message", lock_message)
     monkeypatch.setattr(mail_ingest.usage_service, "upload_budget_refusal", AsyncMock(side_effect=lambda *a: state.refusal))
@@ -329,6 +330,57 @@ async def test_duplicate_reading_with_unreadable_eml_is_held(world):
     world.ingest.assert_not_awaited()
     assert msg.ingest_state == "held" and msg.hold_reason == "error"
     assert msg.attachments[0]["state"] == "held"
+
+
+async def test_too_many_files_in_one_email_are_skipped(world, monkeypatch):
+    monkeypatch.setattr(settings, "max_batch_size", 2)
+    pdfs = tuple((f"s{i}.pdf", "application/pdf", PDF + bytes([i])) for i in range(3))
+    await inbound.inbound_email(request(raw_mail(attach=pdfs)))
+    (filed_list,) = [c.kwargs["files"] for c in world.ingest.await_args_list]
+    assert [f.filename for f in filed_list] == ["s0.pdf", "s1.pdf"]
+    (msg,) = world.db.messages()
+    last = next(a for a in msg.attachments if a["name"] == "s2.pdf")
+    assert last["state"] == "skipped" and last["reason"] == mail_ingest.TOO_MANY
+
+
+async def test_integrity_error_without_a_stored_message_is_raised(world):
+    from sqlalchemy.exc import IntegrityError
+
+    async def boom():
+        raise IntegrityError("insert", {}, Exception("x"))
+
+    world.db.commit = boom
+    with pytest.raises(IntegrityError):
+        await inbound.inbound_email(request(raw_mail(attach=ATTACHED)))
+    assert world.db.rollbacks >= 1
+    assert not list(world.root.rglob("*.eml"))  # nothing left behind for the retry to trip over
+
+
+async def test_integrity_error_with_a_stored_message_is_a_duplicate(world, monkeypatch):
+    from sqlalchemy.exc import IntegrityError
+    calls = {"n": 0}
+
+    async def existing(*a):  # nothing at first, then the other delivery's message after the failed commit
+        calls["n"] += 1
+        return None if calls["n"] == 1 else SimpleNamespace(id=uuid.uuid4())
+
+    async def boom():
+        raise IntegrityError("insert", {}, Exception("x"))
+
+    monkeypatch.setattr(mail_ingest, "existing_message", existing)
+    world.db.commit = boom
+    out = await inbound.inbound_email(request(raw_mail()))
+    assert out["ok"] is True
+    world.ingest.assert_not_awaited()
+
+
+async def test_uploader_is_creator_only_while_still_a_member(world):
+    await inbound.inbound_email(request(raw_mail(attach=ATTACHED)))
+    assert world.ingest.await_args.kwargs["uploaded_by"] == STAFF
+    world.ingest.reset_mock()
+    world.member = False
+    await inbound.inbound_email(request(raw_mail(attach=ATTACHED, message_id="<x2@acme.ph>")))
+    assert world.ingest.await_args.kwargs["uploaded_by"] == FIRM
 
 
 def test_upload_names_get_an_extension_and_stay_distinct():

@@ -79,6 +79,14 @@ async def _claim(db: AsyncSession, ent: uuid.UUID, handle: str, *, is_alias: boo
     return True
 
 
+async def _set_alias_flag(db: AsyncSession, ent: uuid.UUID, handle: str, is_alias: bool) -> None:
+    """Flip a directory row the firm owns; a missing row is inserted. Never succeeds for another firm's handle."""
+    result = await db.execute(update(AAMailHandle).where(
+        AAMailHandle.handle == handle, AAMailHandle.enterprise_id == ent).values(is_alias=is_alias))
+    if result.rowcount == 0 and not await _claim(db, ent, handle, is_alias=is_alias):
+        raise ValueError("That address is taken.")
+
+
 async def _settings_row(db: AsyncSession, ent: uuid.UUID) -> AAFirmSettings:
     await db.execute(pg_insert(AAFirmSettings).values(id=uuid.uuid4(), enterprise_id=ent).on_conflict_do_nothing(
         index_elements=["enterprise_id"]))
@@ -89,10 +97,12 @@ async def ensure_handle(db: AsyncSession, ent: uuid.UUID) -> str:
     """The firm's handle, made from its name (else its owner's email) on first use. The caller commits."""
     row = await _settings_row(db, ent)
     if row.mail_handle:
+        await _set_alias_flag(db, ent, row.mail_handle, False)  # directory must hold it, for this firm
         return row.mail_handle
     await lock_firm(db, ent)
     await db.refresh(row)
     if row.mail_handle:
+        await _set_alias_flag(db, ent, row.mail_handle, False)
         return row.mail_handle
     owner = (await db.execute(select(User).where(User.id == ent))).scalar_one_or_none()
     base = (slugify(owner.organization_name or "") if owner else "") \
@@ -122,14 +132,12 @@ async def change_handle(db: AsyncSession, ent: uuid.UUID, new: str, user: User |
     if action == "reactivate":
         if new in aliases:
             aliases.remove(new)
-        await db.execute(update(AAMailHandle).where(AAMailHandle.handle == new, AAMailHandle.enterprise_id == ent)
-                         .values(is_alias=False))
+        await _set_alias_flag(db, ent, new, False)
     elif action == "taken" or not await _claim(db, ent, new):
         raise ValueError("That address is taken.")
     if row.mail_handle:
         aliases.append(row.mail_handle)
-        await db.execute(update(AAMailHandle).where(AAMailHandle.handle == row.mail_handle,
-                                                    AAMailHandle.enterprise_id == ent).values(is_alias=True))
+        await _set_alias_flag(db, ent, row.mail_handle, True)
     # Trimming only shortens the display list; the directory keeps every retired handle for routing.
     aliases = trim_aliases(aliases)
     row.mail_handle = new

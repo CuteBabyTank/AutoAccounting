@@ -22,6 +22,13 @@ def backfill_statements() -> list[str]:
         f"UPDATE users SET email_verified_at = NULL WHERE password_hash IS NULL AND email_verified_at = created_at"
         f" AND created_at >= '{PASSWORDS_SHIPPED}' AND role = 'unverified' AND enterprise_id IS NULL"
         " AND EXISTS (SELECT 1 FROM auth_tokens t WHERE t.user_id = users.id AND t.purpose = 'verify')",
+        # Client email: every handle a firm holds (current and old) belongs in the routing directory.
+        "INSERT INTO aa_mail_handles (handle, enterprise_id, is_alias, created_at) "
+        "SELECT mail_handle, enterprise_id, false, now() FROM aa_firm_settings WHERE mail_handle IS NOT NULL "
+        "ON CONFLICT (handle) DO NOTHING",
+        "INSERT INTO aa_mail_handles (handle, enterprise_id, is_alias, created_at) "
+        "SELECT a.handle, s.enterprise_id, true, now() FROM aa_firm_settings s, "
+        "jsonb_array_elements_text(s.mail_handle_aliases) AS a(handle) ON CONFLICT (handle) DO NOTHING",
     ]
 
 

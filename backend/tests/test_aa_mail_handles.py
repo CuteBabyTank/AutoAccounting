@@ -1,6 +1,11 @@
 import asyncio
 import uuid
+from types import SimpleNamespace
 
+import pytest
+
+from app.services.accounting import schema
+from app.services.accounting.mail import handles
 from app.services.accounting.mail.handles import claim_action, firm_for_handle, address, trim_aliases, candidate_handles, handle_problem, slugify
 
 
@@ -51,3 +56,38 @@ def test_firm_for_handle_lowercases_and_strips():
 
     assert asyncio.run(firm_for_handle(FakeDb(), "  Acme  ")) is None
     assert list(seen["value"].values()) == ["acme"]
+
+
+def test_startup_backfills_the_directory():
+    sql = [x for x in schema.backfill_statements() if "INTO aa_mail_handles" in x]
+    assert len(sql) == 2 and all("ON CONFLICT (handle) DO NOTHING" in x for x in sql)
+    assert any("false" in x and "mail_handle IS NOT NULL" in x for x in sql)
+    assert any("jsonb_array_elements_text(s.mail_handle_aliases)" in x and "true" in x for x in sql)
+
+
+def _flag_db(rowcount):
+    class FakeDb:
+        async def execute(self, stmt):
+            return SimpleNamespace(rowcount=rowcount)
+    return FakeDb()
+
+
+def test_set_alias_flag_inserts_a_missing_row_or_refuses(monkeypatch):
+    claims = []
+
+    async def claim_ok(db, ent, handle, *, is_alias=False):
+        claims.append((handle, is_alias))
+        return True
+
+    async def claim_no(db, ent, handle, *, is_alias=False):
+        return False
+
+    ent = uuid.uuid4()
+    monkeypatch.setattr(handles, "_claim", claim_ok)
+    asyncio.run(handles._set_alias_flag(_flag_db(1), ent, "acme", True))
+    assert claims == []                       # row existed: updated, nothing inserted
+    asyncio.run(handles._set_alias_flag(_flag_db(0), ent, "acme", True))
+    assert claims == [("acme", True)]         # missing: inserted with the flag
+    monkeypatch.setattr(handles, "_claim", claim_no)
+    with pytest.raises(ValueError, match="taken"):
+        asyncio.run(handles._set_alias_flag(_flag_db(0), ent, "acme", False))

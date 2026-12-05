@@ -18,7 +18,7 @@ from app.config import settings, validate_secrets_at_startup
 from app.database import DB_POOLER, engine
 from app.edge import client_ip, origin_allowed
 from app.logging_config import setup_logging
-from app.routers import accounting, admin, auth, features, inbound, team
+from app.routers import accounting, admin, auth, features, inbound, pay_public, team
 from app.services.accounting import pipeline
 from app.services.accounting.extract import builder as extract_builder
 from app.services.accounting.extract import runner as extract_runner
@@ -318,6 +318,7 @@ app.include_router(admin.router, prefix="/api/admin", tags=["admin"])
 app.include_router(features.router, prefix="/api/features", tags=["features"])
 # Client email replies from the Cloudflare Worker: secret-authenticated, no feature gate (routing decides the firm).
 app.include_router(inbound.router, prefix="/api/inbound", tags=["inbound"])
+app.include_router(pay_public.router, prefix="/api/pay", tags=["pay"])
 app.include_router(inbound.internal_router, prefix="/api/internal", tags=["internal"])
 app.include_router(accounting.router, prefix="/api/accounting", tags=["accounting"],
                    dependencies=[Depends(feature_gate)])

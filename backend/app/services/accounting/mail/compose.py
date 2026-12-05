@@ -40,7 +40,7 @@ def build_message(*, firm_name: str, handle: str, code: str, to: str, cc: list[s
     domain = settings.mail_domain
     name = _clean(firm_name).replace('"', "").replace("\\", "")
     msg = EmailMessage(policy=SMTP)
-    msg["From"] = f'"{name}" <{_clean(handle)}@{domain}>'
+    msg["From"] = f'"{name} via AutoAccounting" <{_clean(handle)}@{domain}>'
     msg["Reply-To"] = f"{_clean(handle)}+{_clean(code)}@{domain}"
     msg["To"] = _clean(to)
     if cc:

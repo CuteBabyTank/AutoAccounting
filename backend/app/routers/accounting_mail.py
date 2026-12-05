@@ -25,6 +25,7 @@ from app.services.accounting.mail.handles import address, ensure_handle
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
+LIMIT_MESSAGE = "You've reached the email limit for now. Try again later."
 EMAIL_OFF = "Email isn't set up yet."
 _PAGE_MAX = 50
 
@@ -189,32 +190,40 @@ async def send_mail(company_id: uuid.UUID, body: MailSendIn, user: User = Depend
         thread = await _thread_or_404(db, ent, body.thread_id)
         if thread.company_id != company_id:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
-    if not mail_send_limiter.check_and_record(str(user.id)) or not mail_firm_limiter.check_and_record(str(ent)):
-        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, "You've sent a lot of email. Try again later.")
-
     handle = await ensure_handle(db, ent)
     owner = (await db.execute(select(User).where(User.id == ent))).scalar_one_or_none()
     now = datetime.now(timezone.utc)
-    if thread is None:
-        thread = AAMailThread(
-            enterprise_id=ent, company_id=company_id, kind="message", subject=body.subject,
-            reply_code=compose.new_reply_code(), status="open", created_by=user.id, last_message_at=now,
-            last_direction="out")
-        db.add(thread)
-        await db.flush()
-    prior = (await db.execute(select(AAMailMessage.message_id_hdr).where(
-        AAMailMessage.enterprise_id == ent, AAMailMessage.thread_id == thread.id,
-        AAMailMessage.message_id_hdr.is_not(None)).order_by(AAMailMessage.created_at))).scalars().all()
-    references = [h for h in prior if h][-20:]
+    thread_id = thread.id if thread is not None else uuid.uuid4()
+    code = thread.reply_code if thread is not None else compose.new_reply_code()
+    references: list[str] = []
+    if thread is not None:
+        prior = (await db.execute(select(AAMailMessage.message_id_hdr).where(
+            AAMailMessage.enterprise_id == ent, AAMailMessage.thread_id == thread.id,
+            AAMailMessage.status == "sent", AAMailMessage.message_id_hdr.is_not(None)
+        ).order_by(AAMailMessage.created_at))).scalars().all()
+        references = [h for h in prior if h][-20:]
     message_id = uuid.uuid4().hex
     text = body.body + (f"\n\nAbout:\n{compose.ref_lines(labels)}" if labels else "")
     try:
         raw = compose.build_message(
-            firm_name=_firm_display(owner), handle=handle, code=thread.reply_code, to=to, cc=cc,
+            firm_name=_firm_display(owner), handle=handle, code=code, to=to, cc=cc,
             subject=body.subject, body=text, message_id=message_id,
             in_reply_to=references[-1] if references else None, references=references)
     except ValueError:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "That message can't be sent as written.") from None
+    # Limits count recipients, not messages; both must have room before either is used.
+    n = 1 + len(cc)
+    if (mail_send_limiter.remaining(str(user.id)) < n or mail_firm_limiter.remaining(str(ent)) < n
+            or not mail_send_limiter.check_and_record_n(str(user.id), n)):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, LIMIT_MESSAGE)
+    if not mail_firm_limiter.check_and_record_n(str(ent), n):
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, LIMIT_MESSAGE)
+    if thread is None:
+        thread = AAMailThread(
+            id=thread_id, enterprise_id=ent, company_id=company_id, kind="message", subject=body.subject,
+            reply_code=code, status="open", created_by=user.id, last_message_at=now, last_direction="out")
+        db.add(thread)
+        await db.flush()
     hdr = f"<{message_id}@{settings.mail_domain}>"
     msg = AAMailMessage(
         enterprise_id=ent, thread_id=thread.id, direction="out", status="sent",

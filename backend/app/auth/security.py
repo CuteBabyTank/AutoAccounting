@@ -69,6 +69,18 @@ class RateLimiter:
         with self._lock:
             self._attempts[key].append(time.monotonic())
 
+    def check_and_record_n(self, key: str, n: int) -> bool:
+        """Record ``n`` attempts at once, or none when they don't all fit."""
+        now = time.monotonic()
+        with self._lock:
+            self._evict_stale(now)
+            cutoff = now - self._window
+            self._attempts[key] = [t for t in self._attempts[key] if t > cutoff]
+            if len(self._attempts[key]) + n > self._max:
+                return False
+            self._attempts[key].extend([now] * n)
+            return True
+
     def remaining(self, key: str) -> int:
         now = time.monotonic()
         with self._lock:
@@ -100,10 +112,11 @@ export_limiter = RateLimiter(max_attempts=30, window_seconds=600)
 # can flood into the messages table without throttling normal-volume chat.
 chat_limiter = RateLimiter(max_attempts=60, window_seconds=60)
 
-# Extract tab format building: 10 drafts and 20 model questions per person per hour.
-# Client email: 60 sends an hour per person, 500 a day per firm.
+# Client email: 60 recipients an hour per person, 500 a day per firm.
 mail_send_limiter = RateLimiter(max_attempts=60, window_seconds=3600)
 mail_firm_limiter = RateLimiter(max_attempts=500, window_seconds=86400)
+
+# Extract tab format building: 10 drafts and 20 model questions per person per hour.
 extract_draft_limiter = RateLimiter(max_attempts=10, window_seconds=3600)
 extract_ask_limiter = RateLimiter(max_attempts=20, window_seconds=3600)
 

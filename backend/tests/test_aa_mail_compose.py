@@ -10,8 +10,8 @@ def test_build_message_headers_and_footer():
         to="owner@client.ph", cc=["bk@client.ph"], subject="Missing documents", body="Hi",
         message_id="m1", in_reply_to="<m0@autoaccounting.ph>", references=["<m0@autoaccounting.ph>"])
     m = message_from_bytes(raw, policy=policy.default)
-    assert b'From: "Mabuhay CPAs" <mabuhay-cpas@autoaccounting.ph>' in raw  # the parser drops needless quotes
-    assert m["From"].addresses[0].display_name == "Mabuhay CPAs"
+    assert b'From: "Mabuhay CPAs via AutoAccounting" <mabuhay-cpas@autoaccounting.ph>' in raw  # the parser drops needless quotes
+    assert m["From"].addresses[0].display_name == "Mabuhay CPAs via AutoAccounting"
     assert m["From"].addresses[0].addr_spec == "mabuhay-cpas@autoaccounting.ph"
     assert m["Reply-To"] == "mabuhay-cpas+abcde23456@autoaccounting.ph"
     assert m["Message-ID"] == "<m1@autoaccounting.ph>" and m["In-Reply-To"] == "<m0@autoaccounting.ph>"
@@ -30,7 +30,7 @@ def test_header_injection_refused():
 def test_firm_name_quotes_stripped():
     raw = compose.build_message(firm_name='A "B" CPAs', handle="ab-cpas", code="a"*10, to="a@b.ph", cc=[],
         subject="hi", body="b", message_id="m", in_reply_to=None, references=[])
-    assert b'From: "A B CPAs" <ab-cpas@autoaccounting.ph>' in raw
+    assert b'From: "A B CPAs via AutoAccounting" <ab-cpas@autoaccounting.ph>' in raw
 
 
 def test_reply_code_shape():

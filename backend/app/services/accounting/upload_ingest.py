@@ -8,10 +8,12 @@ import shutil
 import uuid
 from pathlib import Path
 
-from fastapi import UploadFile
+from fastapi import HTTPException, UploadFile, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth.security import RateLimiter
+from app.config import settings
 from app.models.accounting import AACompany, AADocument, AAFile, AAUpload
 from app.models.user import User
 from app.services.accounting import audit
@@ -28,6 +30,21 @@ class CompanyArchived(ValueError):
 
 class BudgetExceeded(ValueError):
     """The firm's budget can't take these pages on top of what is already waiting to be read."""
+
+upload_limiter = RateLimiter(max_attempts=20, window_seconds=600)
+
+
+def upload_gate(user: User, n_files: int) -> None:
+    """Checks every route that files uploads shares: storage configured, per-person rate, files per drop."""
+    if settings.environment == "production" and not settings.accounting_dir:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "AutoAccounting storage is not configured yet")
+    if not upload_limiter.check_and_record(str(user.id)):
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS, "Too many uploads. Please try again later.",
+            headers={"Retry-After": "60"},
+        )
+    if n_files > settings.max_batch_size:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Upload exceeds the maximum of {settings.max_batch_size} files")
 
 
 async def ingest_files(db: AsyncSession, *, ent: uuid.UUID, company: AACompany | None, uploaded_by: uuid.UUID,

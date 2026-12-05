@@ -25,7 +25,7 @@ from app.services.accounting import assignment, audit, pipeline, upload_ingest
 from app.services.accounting.mail import compose, ingest
 from app.services.accounting.mail.handles import address, ensure_handle
 from app.services.accounting.mail.parse import ParsedPart
-from app.services.accounting.storage import UploadRejected, is_stored_path_safe, upload_dir
+from app.services.accounting.storage import UploadRejected, is_stored_path_safe, mail_thread_dir, upload_dir
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -315,11 +315,17 @@ async def set_status(thread_id: uuid.UUID, body: StatusIn, user: User = Depends(
     return {"id": thread.id, "status": thread.status}
 
 
-def _held_with_path(entries: list[dict] | None) -> list[int]:
-    """Indexes of attachments that are held and still have a saved file (inside the accounting root)."""
-    return [i for i, e in enumerate(entries or [])
-            if e.get("state") == "held" and e.get("path") and is_stored_path_safe(
-                str(Path(settings.accounting_root) / str(e["path"])))]
+def _held_with_path(entries: list[dict] | None, folder: Path) -> list[int]:
+    """Indexes of attachments that are held and have a saved file inside this message's own folder."""
+    base = folder.resolve()
+    out = []
+    for i, e in enumerate(entries or []):
+        if e.get("state") != "held" or not e.get("path"):
+            continue
+        full = (Path(settings.accounting_root) / str(e["path"])).resolve()
+        if full.is_relative_to(base) and is_stored_path_safe(str(full)):
+            out.append(i)
+    return out
 
 
 def _read_held(paths: list[Path]) -> list[bytes]:
@@ -346,10 +352,10 @@ async def file_thread(thread_id: uuid.UUID, body: FileThreadIn, user: User = Dep
     if company.archived_at is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "That company is archived. Restore it first.")
     thread.company_id = company.id
-    msgs = (await db.execute(select(AAMailMessage.attachments).where(
+    msgs = (await db.execute(select(AAMailMessage.id, AAMailMessage.attachments).where(
         AAMailMessage.enterprise_id == ent, AAMailMessage.thread_id == thread.id,
-        AAMailMessage.ingest_state == "held"))).scalars().all()
-    held = sum(len(_held_with_path(a)) for a in msgs)
+        AAMailMessage.ingest_state == "held"))).all()
+    held = sum(len(_held_with_path(a, mail_thread_dir(ent, thread.id) / str(mid))) for mid, a in msgs)
     audit.record(db, ent=ent, company_id=company.id, user=user, entity="mail_thread", entity_id=thread.id,
                  action="file", before={"company_id": None}, after={"company_id": str(company.id)},
                  label="Conversation filed under a company")
@@ -378,10 +384,11 @@ async def add_files(message_id: uuid.UUID, user: User = Depends(get_current_user
     if company is None or company.archived_at is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "That company is archived. Restore it first.")
     entries = [dict(e) for e in (msg.attachments or [])]
-    idx = _held_with_path(entries)
+    idx = _held_with_path(entries, mail_thread_dir(ent, msg.thread_id) / str(msg.id))
     lost = [entries[i].get("name", "") for i, e in enumerate(entries) if e.get("state") == "held" and i not in idx]
     if not idx:
         raise HTTPException(status.HTTP_409_CONFLICT, "The saved files for this message are no longer available.")
+    upload_ingest.upload_gate(user, len(idx))
     root = Path(settings.accounting_root)
     try:
         datas = await asyncio.to_thread(_read_held, [root / str(entries[i]["path"]) for i in idx])

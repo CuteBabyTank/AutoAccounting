@@ -1,5 +1,6 @@
 import asyncio
 import uuid
+from pathlib import Path
 from unittest.mock import AsyncMock
 from types import SimpleNamespace
 
@@ -64,6 +65,9 @@ class FakeResult:
     def scalar_one_or_none(self):
         return self.value
 
+    def all(self):
+        return self.value
+
     def scalars(self):
         return SimpleNamespace(all=lambda: self.value)
 
@@ -101,12 +105,14 @@ def mail(monkeypatch, tmp_path):
     owner = SimpleNamespace(id=FIRM, role=UserRole.ENTERPRISE)
     company = SimpleNamespace(id=uuid.uuid4(), archived_at=None)
     thread = SimpleNamespace(id=uuid.uuid4(), company_id=company.id)
-    held = {"name": "a.pdf", "type": "application/pdf", "state": "held", "path": "mail/x/a.pdf"}
-    msg = SimpleNamespace(id=uuid.uuid4(), direction="in", ingest_state="held", hold_reason="unmatched",
+    msg_id = uuid.uuid4()
+    folder = tmp_path / "mail" / str(FIRM) / str(thread.id) / str(msg_id)
+    folder.mkdir(parents=True)
+    (folder / "0_a.pdf").write_bytes(b"%PDF-1.4")
+    held = {"name": "a.pdf", "type": "application/pdf", "state": "held", "path": str(folder.relative_to(tmp_path) / "0_a.pdf")}
+    msg = SimpleNamespace(id=msg_id, direction="in", ingest_state="held", hold_reason="unmatched",
                           thread_id=thread.id, attachments=[held], upload_id=None)
-    (tmp_path / "mail" / "x").mkdir(parents=True)
-    (tmp_path / "mail" / "x" / "a.pdf").write_bytes(b"%PDF-1.4")
-    state = SimpleNamespace(owner=owner, company=company, thread=thread, msg=msg, ingest=AsyncMock())
+    state = SimpleNamespace(root=tmp_path, owner=owner, company=company, thread=thread, msg=msg, ingest=AsyncMock())
     monkeypatch.setattr(ingest, "lock_message", AsyncMock(side_effect=lambda *a: state.msg))
     monkeypatch.setattr(ingest, "load_thread", AsyncMock(side_effect=lambda *a: state.thread))
     monkeypatch.setattr(ingest, "load_company", AsyncMock(side_effect=lambda *a: state.company))
@@ -176,11 +182,13 @@ def test_file_unmatched_thread_once(mail, monkeypatch):
     monkeypatch.setattr(ingest, "lock_thread", AsyncMock(return_value=thread))
     monkeypatch.setattr(accounting_mail, "_thread_or_404", AsyncMock(return_value=thread))
     monkeypatch.setattr(accounting_mail.assignment, "lock_firm", AsyncMock())
-    held = [{"state": "held", "path": "mail/x/a.pdf"}, {"state": "held"}, {"state": "skipped"}]
+    mid = uuid.uuid4()
+    own = str(Path("mail") / str(FIRM) / str(thread.id) / str(mid))
+    held = [{"state": "held", "path": own + "/0_a.pdf"}, {"state": "held"}, {"state": "skipped"}]
     body = accounting_mail.FileThreadIn(company_id=mail.company.id)
 
     def call():
-        return asyncio.run(accounting_mail.file_thread(thread.id, body, USER, FakeDB(mail.company, [held])))
+        return asyncio.run(accounting_mail.file_thread(thread.id, body, USER, FakeDB(mail.company, [(mid, held)])))
 
     assert call() == {"held_files": 1}
     assert thread.company_id == mail.company.id
@@ -204,3 +212,43 @@ def test_file_thread_archived_or_foreign_company(mail, monkeypatch):
     with pytest.raises(HTTPException) as e:
         asyncio.run(accounting_mail.file_thread(thread.id, body, USER, FakeDB(mail.company)))
     assert e.value.status_code == 409 and thread.company_id is None
+
+
+def test_add_files_rate_limited_429(mail, monkeypatch):
+    from app.services.accounting import upload_ingest
+    monkeypatch.setattr(upload_ingest, "upload_limiter", RateLimiter(max_attempts=0, window_seconds=60))
+    with pytest.raises(HTTPException) as e:
+        _add_files(mail)
+    assert e.value.status_code == 429 and e.value.headers == {"Retry-After": "60"}
+    mail.ingest.assert_not_awaited()
+
+
+def test_add_files_over_cap_400(mail, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "max_batch_size", 0)
+    with pytest.raises(HTTPException) as e:
+        _add_files(mail)
+    assert e.value.status_code == 400
+    mail.ingest.assert_not_awaited()
+
+
+def test_add_files_production_without_storage_503(mail, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "environment", "production")
+    monkeypatch.setattr(settings, "accounting_dir", "")
+    with pytest.raises(HTTPException) as e:
+        _add_files(mail)
+    assert e.value.status_code == 503
+
+
+def test_held_path_in_another_messages_folder_is_lost(mail):
+    other = mail.root / "mail" / str(FIRM) / str(mail.thread.id) / str(uuid.uuid4())
+    other.mkdir(parents=True)
+    (other / "0_a.pdf").write_bytes(b"secret")
+    mail.msg.attachments[0]["path"] = str(other.relative_to(mail.root) / "0_a.pdf")
+    with pytest.raises(HTTPException) as e:  # nothing of its own left to file
+        _add_files(mail)
+    assert e.value.status_code == 409
+    mail.ingest.assert_not_awaited()
+    mail.msg.attachments.append({"name": "b.pdf", "state": "held", "path": "../../etc/passwd"})
+    assert accounting_mail._held_with_path(mail.msg.attachments, other.parent / str(mail.msg.id)) == []

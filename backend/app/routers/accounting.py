@@ -17,8 +17,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth.security import RateLimiter
-from app.config import settings
+from app.config import settings  # noqa: F401  (tests patch accounting.settings)
 from app.dependencies import get_current_user, get_db
 from app.models.accounting import (
     AAAccount, AAAsset, AABankLine, AABankReconciliation, AACompany, AADocument, AAFile, AAJournalEntry, AAOutput,
@@ -66,7 +65,7 @@ from app.services.usage_service import get_enterprise_for_user
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-accounting_upload_limiter = RateLimiter(max_attempts=20, window_seconds=600)
+accounting_upload_limiter = upload_ingest.upload_limiter  # one limiter for every route that files uploads
 
 def _require_manager(user: User) -> None:
     if user.role not in _MANAGER_ROLES:
@@ -403,17 +402,9 @@ async def create_upload(
     db: AsyncSession = Depends(get_db),
 ):
     ent = _scope(user)
-    if settings.environment == "production" and not settings.accounting_dir:
-        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "AutoAccounting storage is not configured yet")
-    if not accounting_upload_limiter.check_and_record(str(user.id)):
-        raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS, "Too many uploads. Please try again later.",
-            headers={"Retry-After": "60"},
-        )
+    upload_ingest.upload_gate(user, len(files))
     if not files:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No files were uploaded")
-    if len(files) > settings.max_batch_size:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Upload exceeds the maximum of {settings.max_batch_size} files")
     company = await _company_or_404(db, ent, company_id) if company_id else None
     if company is not None and company.archived_at is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "Restore the company before uploading files")

@@ -159,21 +159,51 @@ def _addrs(msg, header: str) -> list[str]:
     return [a.strip().lower() for _, a in getaddresses([str(v) for v in msg.get_all(header, [])]) if a.strip()]
 
 
-def _dmarc(msg, trusted_authserv: str) -> str:
+def _strip_comments_and_quotes(text: str) -> str:
+    """Drop RFC 8601 comments (nested, backslash escapes) and quoted strings, so echoed text can't fake a result."""
+    out: list[str] = []
+    depth, quoted, i = 0, False, 0
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and (depth or quoted):
+            i += 2
+            continue
+        if quoted:
+            quoted = c != '"'
+        elif depth:
+            depth += (c == "(") - (c == ")")
+        elif c == "(":
+            depth = 1
+            out.append(" ")
+        elif c == '"':
+            quoted = True
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _dmarc(msg, trusted_authserv: str, from_addr: str = "") -> str:
     """DMARC result from the topmost Authentication-Results only, and only if our own receiver wrote it."""
     headers = msg.get_all("Authentication-Results", [])
     if not headers or not trusted_authserv:
         return ""
-    fields = str(headers[0]).split(";")
-    authserv = fields[0].strip().split()[0].lower() if fields[0].strip() else ""
-    if authserv != trusted_authserv.strip().lower():
+    fields = _strip_comments_and_quotes(str(headers[0])).split(";")
+    ident = fields[0].split()
+    if not ident or ident[0].lower() != trusted_authserv.strip().lower():
         return ""
+    found = []
     for resinfo in fields[1:]:
-        m = re.match(r"\s*dmarc\s*=\s*([A-Za-z]+)", resinfo)
-        if m:
-            r = m.group(1).lower()
-            return r if r in ("pass", "fail", "none") else "none"
-    return ""
+        m = re.match(r"\s*([A-Za-z0-9_-]+)\s*=\s*([A-Za-z]+)", resinfo)
+        if m and m.group(1).lower() == "dmarc":
+            found.append((m.group(2).lower(), resinfo))
+    if len(found) != 1:
+        return ""
+    result, resinfo = found[0]
+    hf = re.search(r"\bheader\.from\s*=\s*([^\s;]+)", resinfo, re.I)
+    if hf and hf.group(1).lower() != from_addr.rpartition("@")[2].lower():
+        return ""
+    return result if result in ("pass", "fail", "none") else "none"
 
 
 def _parts(msg) -> list[ParsedPart]:
@@ -215,7 +245,7 @@ def parse(raw: bytes, trusted_authserv: str | None = None) -> ParsedMail:
             body_text=body,
             quoted_text=quoted,
             parts=_parts(msg),
-            dmarc=_dmarc(msg, settings.mail_authserv_id if trusted_authserv is None else trusted_authserv),
+            dmarc=_dmarc(msg, settings.mail_authserv_id if trusted_authserv is None else trusted_authserv, addr),
         )
     except Exception:
         return ParsedMail(message_id=digest)

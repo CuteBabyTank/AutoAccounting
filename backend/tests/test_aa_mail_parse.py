@@ -86,9 +86,9 @@ def test_large_inline_photo_is_read():
     assert classify_part(ParsedPart("a.jpg", "image/jpeg", b"x" * 100, False, None))[0] == "skip_silent"
 
 
-def _mail(*ar: str) -> bytes:
+def _mail(*ar: str, frm: str = "a@b.co") -> bytes:
     heads = "".join(f"Authentication-Results: {h}\r\n" for h in ar)
-    return (heads + "From: a@b.co\r\nTo: x@y.co\r\nSubject: s\r\n\r\nhi\r\n").encode()
+    return (heads + f"From: {frm}\r\nTo: x@y.co\r\nSubject: s\r\n\r\nhi\r\n").encode()
 
 
 def test_dmarc_only_from_trusted_topmost():
@@ -105,3 +105,18 @@ def test_safe_filename_dots():
     assert safe_filename(".") == "attachment" and safe_filename("..") == "attachment"
     assert safe_filename("....") == "attachment"
     assert safe_filename(".htaccess") == "htaccess"
+
+
+def test_dmarc_ignores_quoted_and_comment_injection():
+    h = 'mx.cloudflare.net; spf=pass smtp.mailfrom="a;dmarc=pass" (comment; dmarc=pass (nested \\) x)); dmarc=fail header.from=client.ph'
+    assert parse(_mail(h, frm="Bob <bob@client.ph>"), trusted_authserv="mx.cloudflare.net").dmarc == "fail"
+
+
+def test_dmarc_two_results_rejected():
+    h = "mx.cloudflare.net; dmarc=pass header.from=client.ph; dmarc=fail header.from=client.ph"
+    assert parse(_mail(h, frm="bob@client.ph"), trusted_authserv="mx.cloudflare.net").dmarc == ""
+
+
+def test_dmarc_header_from_mismatch():
+    h = "mx.cloudflare.net; dmarc=pass header.from=other.ph"
+    assert parse(_mail(h, frm="bob@client.ph"), trusted_authserv="mx.cloudflare.net").dmarc == ""

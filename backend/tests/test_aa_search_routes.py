@@ -143,3 +143,15 @@ def test_bank_contact_journal_items():
                          particulars="Accrue December rent", kind="manual", book="GJ", is_adjusting=True)
     ji = journal_item(je, "Co", 12, q("rent"))
     assert ji["fiscal_year"] == 2026 and ji["reference"] == "AJE-3" and ji["title"].startswith("AJE-3")
+
+
+def test_messages_group_is_mail_area_and_firm_scoped():
+    import uuid as _uuid
+    from app.routers.accounting_search import GROUP_AREA, messages_query
+    assert GROUP_AREA["messages"] == "mail"
+    ent = _uuid.uuid4()
+    sql = str(messages_query(ent, parse_query("juan@client.ph", date(2026, 12, 5)), Filters(), 5).compile(
+        compile_kwargs={"literal_binds": True}))
+    assert ent.hex in sql.replace("-", "") and "aa_mail_messages" in sql and "from_addr" in sql
+    plain = str(messages_query(ent, parse_query("2307 reply", date(2026, 12, 5)), Filters(), 5))
+    assert "aa_mail_messages" not in plain and "subject" in plain

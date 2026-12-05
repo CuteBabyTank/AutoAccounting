@@ -71,3 +71,18 @@ def test_recurring_notification_carries_the_books_year_it_opens():
     assert n.fiscal_year == 2027
     [d] = run(tasks=[{"id": "t1", "title": "Chase", "assignee_id": "me", "due_date": None, "status": "open"}])
     assert d.fiscal_year is None
+
+
+def test_mail_reply_notification_key_changes_with_new_message():
+    row = {"thread_id": "t1", "company_id": "c1", "company_name": "Bayanihan", "subject": "2307s", "last_message_id": "m1"}
+    a = run(mail=[row])
+    b = run(mail=[{**row, "last_message_id": "m2"}])
+    assert [n.key for n in a] == ["mail:t1:m1"] and a[0].kind == "mail_reply"
+    assert a[0].title == "Bayanihan replied" and a[0].detail == "2307s"
+    assert a[0].key != b[0].key
+    assert run(mail=None) == [] and run() == []
+
+
+def test_mail_reply_without_company_is_unmatched():
+    n = run(mail=[{"thread_id": "t1", "company_id": None, "company_name": "", "subject": "Hi", "last_message_id": "m1"}])
+    assert n[0].title == "Unmatched email replied" and n[0].company_id is None

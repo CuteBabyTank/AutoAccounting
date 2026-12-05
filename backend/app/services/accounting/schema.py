@@ -141,6 +141,7 @@ _TRGM_INDEXES = (
     ("ix_aa_bank_lines_narration_trgm", "aa_bank_lines", "narration"),
     ("ix_aa_journal_entries_particulars_trgm", "aa_journal_entries", "particulars"),
     ("ix_aa_tasks_title_trgm", "aa_tasks", "title"),
+    ("ix_aa_mail_threads_subject_trgm", "aa_mail_threads", "subject"),
     ("ix_aa_companies_name_trgm", "aa_companies", "registered_name"),
 )
 

@@ -13,7 +13,7 @@ _SEVERITY = {"high": 0, "normal": 1}
 @dataclass(frozen=True)
 class Notification:
     key: str
-    kind: str              # deadline | review | bank | cwt | recurring | task_assigned | task_due
+    kind: str              # deadline | review | bank | cwt | recurring | task_assigned | task_due | mail_reply
     title: str
     detail: str
     company_id: str | None
@@ -27,11 +27,12 @@ def _plural(n: int, one: str, many: str | None = None) -> str:
 
 
 def build(*, user_id: str, cards: list[dict], summaries: dict[str, dict], cwt: dict[str, tuple[int, int]],
-          tasks: list[dict], today: date, days: int, recurring: list[dict] | None = None) -> list[Notification]:
+          tasks: list[dict], today: date, days: int, recurring: list[dict] | None = None, mail: list[dict] | None = None) -> list[Notification]:
     """``cards`` from the board, ``summaries`` the cheap per-company counts, ``cwt`` company → (pending, overdue),
     ``tasks`` dicts with id, title, assignee_id, due_date, status, company_id, company_name, ``recurring`` dicts with
     company_id, company_name, count (recurring entries due to post), oldest (the earliest due date) and
-    fiscal_year (the books year it falls in)."""
+    fiscal_year (the books year it falls in), ``mail`` dicts with thread_id, company_id, company_name, subject and
+    last_message_id (threads whose newest message is an unread client reply; None = the person has no mail area)."""
     horizon = today + timedelta(days=days)
     out: list[Notification] = []
     for c in cards:
@@ -66,6 +67,10 @@ def build(*, user_id: str, cards: list[dict], summaries: dict[str, dict], cwt: d
                                 f"{_plural(n, 'recurring entry', 'recurring entries')} due to post",
                                 r.get("company_name") or "", r["company_id"], oldest, "normal",
                                 r.get("fiscal_year")))
+    for m in mail or []:
+        out.append(Notification(f"mail:{m['thread_id']}:{m['last_message_id']}", "mail_reply",
+                                f"{m.get('company_name') or 'Unmatched email'} replied", m.get("subject") or "",
+                                m.get("company_id"), None, "normal"))
     for t in tasks:
         if t["status"] == "done" or str(t.get("assignee_id") or "") != user_id:
             continue

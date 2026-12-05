@@ -4,19 +4,21 @@ The query is read by ``services/accounting/search.parse_query`` (text words + a 
 reason). Each group is one firm-scoped SELECT (ILIKE on trigram-indexed columns when pg_trgm is installed, equality on
 amount / TIN / date) ordered exact-first then newest; a few candidates per group are ranked in Python and cut."""
 
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import date
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import Select, Text, and_, case, cast, false, func, or_, select
+from sqlalchemy import Date, Select, Text, and_, case, cast, false, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 from app.services import features
 from app.dependencies import get_current_user, get_db
 from app.models.accounting import (
-    AABankLine, AABankStatement, AACompany, AAContact, AADocument, AAJournalEntry, AATask,
+    AABankLine, AABankStatement, AACompany, AAContact, AADocument, AAJournalEntry, AAMailMessage, AAMailThread,
+    AATask,
 )
 from app.models.user import User
 from app.routers.accounting_scope import scope_for
@@ -26,7 +28,7 @@ from app.services.accounting.search import SearchQuery, like_pattern, parse_quer
 
 router = APIRouter()
 
-GROUP_TYPES = ("document", "contact", "bank_line", "journal_entry", "task", "company")
+GROUP_TYPES = ("document", "contact", "bank_line", "journal_entry", "task", "company", "messages")
 _UNDATED = frozenset({"contact", "company"})
 MAX_LIMIT = 50
 SEARCH_COUNT_CAP = 1000
@@ -57,7 +59,8 @@ def groups_for(q: SearchQuery, f: Filters, types: list[str] | None) -> list[str]
 # The area that owns each group: a person who can't open that area (Team page access, or a maintenance switch)
 # doesn't get its records from search either. Companies have no area of their own.
 GROUP_AREA: dict[str, str | None] = {"document": "documents", "bank_line": "bank", "journal_entry": "books",
-                                     "contact": "subledgers", "task": "work", "company": None}
+                                     "contact": "subledgers", "task": "work", "company": None,
+                                     "messages": "mail"}
 
 
 def allowed_groups(kinds: list[str], enabled: dict[str, bool]) -> list[str]:
@@ -173,10 +176,29 @@ def company_query(ent: uuid.UUID, q: SearchQuery, f: Filters, cap: int) -> Selec
             .order_by(_exact(c.registered_name, q), c.registered_name).limit(cap))
 
 
+_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def messages_query(ent: uuid.UUID, q: SearchQuery, f: Filters, cap: int) -> Select:
+    """Email conversations by subject, or by the sender of an inbound message when the query is an address."""
+    t, m = AAMailThread, AAMailMessage
+    sender = None
+    if _EMAIL.match(q.text.strip()):
+        sender = (select(1).where(m.thread_id == t.id, m.enterprise_id == ent, m.direction == "in",
+                                  func.lower(m.from_addr) == q.text.strip().lower()).exists())
+    match = _any(_text(q, t.subject), sender)
+    return (select(t, AACompany.registered_name)
+            .outerjoin(AACompany, and_(AACompany.id == t.company_id, AACompany.enterprise_id == ent))
+            .where(t.enterprise_id == ent, *_company(f, t.company_id),
+                   *_date_window(f, cast(t.last_message_at, Date)), match)
+            .order_by(t.last_message_at.desc()).limit(cap))
+
+
 def count_query(kind: str, ent: uuid.UUID, q: SearchQuery, f: Filters) -> Select:
     """Count the same joins and filters without sorting or loading records, stopping just past the cap."""
     build = {"document": document_query, "contact": contact_query, "bank_line": bank_query,
-             "journal_entry": journal_query, "task": task_query, "company": company_query}[kind]
+             "journal_entry": journal_query, "task": task_query, "company": company_query,
+             "messages": messages_query}[kind]
     query = build(ent, q, f, SEARCH_COUNT_CAP + 1)
     matches = (select(1).select_from(*query.get_final_froms()).where(query.whereclause)
                .limit(SEARCH_COUNT_CAP + 1).subquery())
@@ -286,6 +308,18 @@ def task_item(t, company_name: str | None, q: SearchQuery) -> dict:
     return _finish(item, {"title": t.title}, q, structured, hits)
 
 
+def message_item(t, company_name: str | None, q: SearchQuery) -> dict:
+    subject = t.subject or "(no subject)"
+    item = {"type": "messages", "id": str(t.id), "company_id": str(t.company_id) if t.company_id else None,
+            "company_name": company_name or "", "title": subject, "label": subject,
+            "subtitle": company_name or "Unmatched email", "sub": company_name or "Unmatched email",
+            "date": _iso(t.last_message_at.date()) if t.last_message_at else None, "amount": None,
+            "target": {"view": "messages", "company": str(t.company_id) if t.company_id else None,
+                       "thread": str(t.id)}}
+    hits = ["subject"] if _hit(q, t.subject) else []
+    return _finish(item, {"subject": t.subject}, q, set(), hits)
+
+
 def company_item(c, q: SearchQuery) -> dict:
     structured = {s} if (s := _tin_hit(q, c.tin)) else set()
     tin = f"TIN {c.tin[:3]}-{c.tin[3:6]}-{c.tin[6:9]}" if len(c.tin or "") == 9 else ""
@@ -317,6 +351,9 @@ async def _group(db: AsyncSession, kind: str, ent: uuid.UUID, q: SearchQuery, f:
     if kind == "task":
         rows = (await db.execute(task_query(ent, q, f, cap))).all()
         return [task_item(t, name, q) for t, name in rows]
+    if kind == "messages":
+        rows = (await db.execute(messages_query(ent, q, f, cap))).all()
+        return [message_item(t, name, q) for t, name in rows]
     rows = (await db.execute(company_query(ent, q, f, cap))).scalars().all()
     return [company_item(c, q) for c in rows]
 

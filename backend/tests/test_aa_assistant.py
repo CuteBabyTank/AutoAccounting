@@ -485,7 +485,8 @@ def test_every_search_group_has_firm_predicate():
             compiled = query.compile(dialect=postgresql.dialect())
             sql = str(compiled).split("WHERE")[1]
             table = {"document": "aa_documents", "contact": "aa_contacts", "bank_line": "aa_bank_lines",
-                     "journal_entry": "aa_journal_entries", "task": "aa_tasks", "company": "aa_companies"}[kind]
+                     "journal_entry": "aa_journal_entries", "task": "aa_tasks", "company": "aa_companies",
+                     "messages": "aa_mail_threads"}[kind]
             assert f"{table}.enterprise_id =" in sql, kind
             assert ent in compiled.params.values(), kind
 
@@ -625,7 +626,7 @@ async def test_search_passes_server_ent_to_all_groups(monkeypatch):
     ctx = _ctx()
     ctx.db.execute = execute
     await tools.search(ctx, query="PrivateSupplier")
-    assert received == [(kind, "e1") for kind in search.GROUP_TYPES]
+    assert received == [(kind, "e1") for kind in tools._TYPES]
     assert counted == received
 
 
@@ -1401,7 +1402,7 @@ def test_truncated_search_observation_keeps_all_totals():
 
 
 def test_search_counts_fit_the_smallest_observation_budget(monkeypatch):
-    from app.routers.accounting_search import GROUP_TYPES
+    from app.services.accounting.assistant.tools import _TYPES as GROUP_TYPES
 
     monkeypatch.setattr(loop, "OBSERVATION_CHARS", 200)
     data = {"total_matches": 6000, "shown": 10, "total_capped": True, "groups": [

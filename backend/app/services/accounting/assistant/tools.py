@@ -163,7 +163,7 @@ async def search(ctx: Ctx, query: str = "", company: str | None = None, types: l
     q = parse_query(str(query or "")[:200], manila_today())
     f = Filters(company_id=company_id, date_from=_date(date_from, "date_from"), date_to=_date(date_to, "date_to"),
                 review=bool(review_only))
-    wanted = [t for t in (types or []) if t in _TYPES] or None
+    wanted = [t for t in (types or []) if t in _TYPES] or list(_TYPES)  # email stays out of Casper's search
     hits: list[tuple[str, dict]] = []
     totals: dict[str, dict] = {}
     enabled = await features.effective_for(ctx.db, ctx.user)

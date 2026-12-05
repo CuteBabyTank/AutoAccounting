@@ -5,12 +5,14 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import get_current_user, get_db
-from app.models.accounting import AACompany, AAFirmSettings, AATask, AAWorkItem
+from app.models.accounting import (
+    AACompany, AAFirmSettings, AAMailMessage, AAMailRead, AAMailThread, AATask, AAWorkItem,
+)
 from app.models.user import User, UserRole
 from app.routers.accounting_scope import (
     MANAGER_ROLES, company_or_404, firm_settings, may_file, require_filing_rights, scope_for,
@@ -432,6 +434,26 @@ async def _recurring_due(db: AsyncSession, ent: uuid.UUID, names: dict[str, str]
             for cid, d in by_company.items() if d]
 
 
+async def _unread_mail(db: AsyncSession, user: User, ent: uuid.UUID) -> list[dict] | None:
+    """Open threads whose newest message is a client reply the person hasn't read (None without the mail area)."""
+    from app.services import features
+    if not (await features.effective_for(db, user)).get("mail", False):
+        return None
+    t = AAMailThread
+    last_in = (select(AAMailMessage.id).where(AAMailMessage.thread_id == t.id, AAMailMessage.direction == "in")
+               .order_by(AAMailMessage.created_at.desc()).limit(1).scalar_subquery())
+    rows = (await db.execute(
+        select(t, AACompany.registered_name, last_in)
+        .outerjoin(AACompany, and_(AACompany.id == t.company_id, AACompany.enterprise_id == ent))
+        .outerjoin(AAMailRead, and_(AAMailRead.thread_id == t.id, AAMailRead.user_id == user.id))
+        .where(t.enterprise_id == ent, t.status == "open", t.last_direction == "in",
+               or_(AAMailRead.last_read_at.is_(None), AAMailRead.last_read_at < t.last_message_at))
+        .order_by(t.last_message_at.desc()).limit(20))).all()
+    return [{"thread_id": str(th.id), "company_id": str(th.company_id) if th.company_id else None,
+             "company_name": name or "", "subject": th.subject, "last_message_id": str(mid)}
+            for th, name, mid in rows if mid is not None]
+
+
 async def _notifications(db: AsyncSession, user: User, ent: uuid.UUID):
     from app.models.accounting import AANotificationState
     from app.services.accounting.compute.notifications import build
@@ -452,7 +474,7 @@ async def _notifications(db: AsyncSession, user: User, ent: uuid.UUID):
     fyes = {str(c.id): c.fiscal_year_end_month for c in companies}
     recurring = await _recurring_due(db, ent, names, fyes, today)
     items = build(user_id=str(user.id), cards=cards, summaries=summaries, cwt=cwt, tasks=tasks, today=today, days=days,
-                  recurring=recurring)
+                  recurring=recurring, mail=await _unread_mail(db, user, ent))
     states = {s.key: s for s in (await db.execute(select(AANotificationState).where(
         AANotificationState.enterprise_id == ent, AANotificationState.user_id == user.id)
         .execution_options(populate_existing=True))).scalars()}

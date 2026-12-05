@@ -77,6 +77,7 @@ ROUTES: tuple[tuple[frozenset[str] | None, re.Pattern[str], str], ...] = tuple(
         (None, rf"^{_A}/notifications(/|$)", "notifications"),
         (None, rf"^{_A}/search$", "search"),
         (None, rf"^{_A}/extract(/|$)", "extract"),
+        (None, rf"^{_A}/(companies/{_ID}/mail|mail)(/|$)", "mail"),
         (None, rf"^{_A}/assistant/actions(/|$)", "assistant_write"),
         (None, rf"^{_A}/assistant(/|$)", "assistant"),
         (None, rf"^{_A}/companies/{_ID}/books/(close|reopen)$", "close"),

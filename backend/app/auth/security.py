@@ -101,6 +101,9 @@ export_limiter = RateLimiter(max_attempts=30, window_seconds=600)
 chat_limiter = RateLimiter(max_attempts=60, window_seconds=60)
 
 # Extract tab format building: 10 drafts and 20 model questions per person per hour.
+# Client email: 60 sends an hour per person, 500 a day per firm.
+mail_send_limiter = RateLimiter(max_attempts=60, window_seconds=3600)
+mail_firm_limiter = RateLimiter(max_attempts=500, window_seconds=86400)
 extract_draft_limiter = RateLimiter(max_attempts=10, window_seconds=3600)
 extract_ask_limiter = RateLimiter(max_attempts=20, window_seconds=3600)
 

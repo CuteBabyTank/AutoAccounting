@@ -73,3 +73,31 @@ async def send(to: str, subject: str, text: str) -> None:
         logger.info("email_sent provider=ses subject=%s", subject)  # no address or link in the log
         return
     raise RuntimeError("Email sending is not configured")
+
+
+def _send_ses_raw_message(raw: bytes, to: list[str], source: str) -> None:
+    _ses_client().send_raw_email(Source=source, Destinations=to, RawMessage={"Data": raw})
+
+
+def _send_raw_ses(raw: bytes, to: list[str]) -> None:
+    from email import message_from_bytes, policy
+
+    source = parseaddr(str(message_from_bytes(raw, policy=policy.default)["From"] or ""))[1] or settings.email_from
+    try:
+        _send_ses_raw_message(raw, to, source)
+    except Exception as exc:  # botocore ClientError, connection errors
+        code = getattr(exc, "response", {}).get("Error", {}).get("Code") if hasattr(exc, "response") else None
+        raise EmailSendError(f"ses_send_failed code={code or type(exc).__name__}") from None
+
+
+async def send_raw(raw: bytes, *, to: list[str]) -> None:
+    """Send a finished MIME message (From comes from the message). Raises RuntimeError when not configured."""
+    provider = settings.email_provider.strip().lower()
+    if provider == "console" and settings.environment == "development":
+        logger.info("email_console_raw bytes=%d", len(raw))
+        return
+    if provider == "ses" and ready():
+        await asyncio.to_thread(_send_raw_ses, raw, to)
+        logger.info("email_sent provider=ses raw=true recipients=%d", len(to))
+        return
+    raise RuntimeError("Email sending is not configured")

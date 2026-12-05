@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { X } from "@phosphor-icons/react";
 import { accountingApi } from "@/lib/accounting-api";
 import { apiErrorMessage } from "@/lib/accounting-format";
+import { useAuth } from "@/lib/auth";
 import { mailApi } from "@/lib/mail-api";
 import { BTN, BTN_PRIMARY, INPUT } from "@/components/work/ui";
 import type { MailRef, ThreadOut } from "@/types/mail";
@@ -68,6 +69,10 @@ export default function ComposeDialog({ company, preset, refs = [], documentLabe
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
   const [busy, setBusy] = useState(false);
+  // A failed send is still stored in a conversation; a retry goes into the same one.
+  const [failedThreadId, setFailedThreadId] = useState<string | null>(null);
+  const { user } = useAuth();
+  const canEditCompany = user?.role === "admin" || user?.role === "enterprise" || user?.role === "manager";
   const [error, setError] = useState("");
 
   const page = refs[0]?.page;
@@ -102,7 +107,7 @@ export default function ComposeDialog({ company, preset, refs = [], documentLabe
   const ccList = cc.split(/[,;\s]+/).filter(Boolean);
   const toOk = EMAIL_RE.test(to.trim());
   const ccOk = ccList.every((a) => EMAIL_RE.test(a)) && ccList.length <= 5;
-  const canSend = !busy && clientEmail !== null && toOk && ccOk && subject.trim() !== "" && body.trim() !== "";
+  const canSend = !busy && clientEmail !== null && (!noEmailOnFile || canEditCompany) && toOk && ccOk && subject.trim() !== "" && body.trim() !== "";
 
   async function send() {
     if (!canSend) return;
@@ -124,11 +129,12 @@ export default function ComposeDialog({ company, preset, refs = [], documentLabe
         cc: ccList,
         subject: subject.trim(),
         body,
-        thread_id: threadId ?? null,
+        thread_id: threadId ?? failedThreadId,
         refs,
       });
       const last = thread.messages[thread.messages.length - 1];
       if (last?.status === "failed") {
+        setFailedThreadId(thread.id);
         setError("Not sent, try again");
         return;
       }
@@ -171,8 +177,12 @@ export default function ComposeDialog({ company, preset, refs = [], documentLabe
       <div className="space-y-3">
         <div>
           <label className={LABEL} htmlFor="mail-to">{noEmailOnFile ? "Add the client's email" : "To"}</label>
-          <input id="mail-to" type="email" className={`${INPUT} w-full`} value={to} disabled={busy || clientEmail === null} maxLength={320} onChange={(e) => setTo(e.target.value)} />
-          {noEmailOnFile && <p className="mt-1 text-xs text-[var(--text-secondary)]">We&apos;ll save it on the company.</p>}
+          <input id="mail-to" type="email" className={`${INPUT} w-full`} value={to} disabled={busy || clientEmail === null || (noEmailOnFile && !canEditCompany)} maxLength={255} onChange={(e) => setTo(e.target.value)} />
+          {noEmailOnFile && (
+            <p className="mt-1 text-xs text-[var(--text-secondary)]">
+              {canEditCompany ? "We'll save it on the company." : "Ask a manager to add this client's email on the company."}
+            </p>
+          )}
         </div>
         {showCc ? (
           <div>

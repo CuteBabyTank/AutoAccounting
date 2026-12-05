@@ -123,8 +123,9 @@ payments; Casper tools for mail/billing; a BIR-registered invoicing system.
   thread, or a sender we already accepted in this thread; **and** the `Authentication-Results` header Cloudflare adds
   does not say `dmarc=fail`. `sender_ok=false` messages still show (marked "Sent from an address we don't know"), but
   their attachments are **held**.
-- **Attachments:** each part with a filename or `Content-Disposition: attachment`. Accepted for reading: the same
-  types `stream_upload` accepts (PDF, JPEG, PNG, HEIC/WEBP if supported there). Skipped and listed with a reason:
+- **Attachments:** each part with a filename or `Content-Disposition: attachment`. Accepted for reading: the types
+  `stream_upload` accepts (`storage.ALLOWED_EXTS`: PDF, JPEG, PNG; an iPhone HEIC is skipped with "send it as a
+  photo/JPEG"). Skipped and listed with a reason:
   other types ("Word files can't be read yet, ask for a PDF"), inline images referenced by `cid:` or under 20 KB
   (signature logos), encrypted PDFs `stream_upload` refuses.
   - If the thread has a company, the sender is OK, the company isn't archived and the firm's page budget allows

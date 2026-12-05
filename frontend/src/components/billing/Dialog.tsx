@@ -27,7 +27,6 @@ export default function Dialog({ title, subtitle, busy = false, wide = false, on
         e.preventDefault();
         if (!busy) onClose();
       }}
-      onClick={(e) => e.target === e.currentTarget && !busy && onClose()}
       className={`lp-skin m-auto w-full ${wide ? "max-w-2xl" : "max-w-lg"} rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] p-6 text-[var(--text-primary)] shadow-xl backdrop:bg-black/40`}
     >
       <div className="mb-1 flex items-center justify-between">

@@ -114,7 +114,7 @@ export default function StatementForm({ companyId, onClose, onChanged }: Props) 
             <label className={LABEL} htmlFor="st-client">Bill</label>
             <select id="st-client" className={`${INPUT} w-full`} value={company} disabled={busy || !!companyId} onChange={(e) => setCompany(e.target.value)}>
               <option value="">Pick a client</option>
-              {(companies ?? []).map((c) => <option key={c.id} value={c.id}>{c.registered_name}</option>)}
+              {(companies ?? []).filter((c) => !c.archived_at || c.id === company).map((c) => <option key={c.id} value={c.id}>{c.registered_name}</option>)}
             </select>
             {picked && !picked.email && <p className="mt-1 text-xs text-[var(--badge-yellow-text)]">This client has no email yet. Add it on the company before sending.</p>}
           </div>

@@ -5,11 +5,11 @@ import Dialog, { LABEL } from "@/components/billing/Dialog";
 import BillingSettings from "@/components/billing/BillingSettings";
 import LinesEditor, { cleanLines, type LineDraft } from "@/components/billing/LinesEditor";
 import { FREQUENCY_LABEL } from "@/components/billing/format";
-import { BTN, BTN_PRIMARY, INPUT, todayIso } from "@/components/work/ui";
+import { BTN, BTN_PRIMARY, INPUT } from "@/components/work/ui";
 import { accountingApi } from "@/lib/accounting-api";
 import { apiErrorMessage } from "@/lib/accounting-format";
 import { billingApi } from "@/lib/billing-api";
-import { datesLine, nextDates, nextFifth, periodLabel, ruleProblem, type Rule } from "@/lib/billing-dates";
+import { datesLine, manilaToday, nextDates, nextFifth, periodLabel, ruleProblem, type Rule } from "@/lib/billing-dates";
 import type { Company } from "@/types/accounting";
 import type { BillingSettingsOut, EndKind, Frequency, ScheduleRow } from "@/types/billing";
 
@@ -35,7 +35,7 @@ export default function ScheduleForm({ companyId, schedule, onClose, onSaved }: 
   );
   const [addVat, setAddVat] = useState(schedule?.add_vat ?? false);
   const [frequency, setFrequency] = useState<Frequency>(schedule?.frequency ?? "monthly");
-  const [anchor, setAnchor] = useState(schedule?.anchor_date ?? nextFifth(todayIso()));
+  const [anchor, setAnchor] = useState(schedule?.anchor_date ?? nextFifth(manilaToday()));
   const [dueDays, setDueDays] = useState<string | null>(schedule ? String(schedule.due_days) : null);
   const [endKind, setEndKind] = useState<EndKind>(schedule?.end_kind ?? "never");
   const [endDate, setEndDate] = useState(schedule?.end_date ?? "");

@@ -70,6 +70,9 @@ export default function LinesEditor({ lines, onChange, disabled, addVat, onAddVa
               </button>
             )}
           </div>
+          {l.amount.trim() !== "" && (c => c === null || c < 1)(cents[i]) && (
+            <p className="mt-1 text-xs text-[var(--alert-error-text)]">Enter an amount like 8000 or 8,000.50</p>
+          )}
           {i === 0 && periodHint && l.description.includes("{period}") && (
             <p className="mt-1 text-xs text-[var(--text-secondary)]">Reads as: {l.description.replace("{period}", periodHint)}</p>
           )}

@@ -63,6 +63,11 @@ export function ruleProblem(rule: Rule): string | null {
   return "Pick when billing ends.";
 }
 
+/** Today on the firm's Manila calendar ("YYYY-MM-DD"), whatever the browser clock says. */
+export function manilaToday(now: Date = new Date()): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Manila", year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
+}
+
 /** The next 5th of a month on or after `today` (the form's default first statement date). */
 export function nextFifth(today: string): string {
   const [y, m, d] = today.split("-").map(Number);

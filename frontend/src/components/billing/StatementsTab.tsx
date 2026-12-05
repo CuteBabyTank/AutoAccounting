@@ -5,13 +5,16 @@ import Dialog, { LABEL } from "@/components/billing/Dialog";
 import { peso } from "@/components/billing/format";
 import { useFilePreview } from "@/components/accounting/PdfPreview";
 import { confirmDialog } from "@/components/ui/Dialogs";
-import { BTN, BTN_PRIMARY, Chip, INPUT, shortDate, todayIso } from "@/components/work/ui";
+import { BTN, BTN_PRIMARY, Chip, INPUT, shortDate } from "@/components/work/ui";
 import { accountingApi } from "@/lib/accounting-api";
 import { apiErrorMessage } from "@/lib/accounting-format";
 import { billingApi } from "@/lib/billing-api";
+import { manilaToday } from "@/lib/billing-dates";
 import type { StatementList, StatementRow, StatementStatus } from "@/types/billing";
 
 const PAGE = 25;
+/** The most drafts one "Send all ready" sends (the server stops at 100). */
+const SEND_READY_MAX = 100;
 const STATUS_LABEL: Record<StatementStatus, string> = {
   draft: "Draft", sent: "Sent", proof_received: "Proof received", paid: "Paid", void: "Void",
 };
@@ -34,7 +37,8 @@ export default function StatementsTab({ refreshKey, onChanged }: Props) {
   const [clients, setClients] = useState<{ id: string; registered_name: string }[]>([]);
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Set<string>>(new Set());
+  const [confirmBulk, setConfirmBulk] = useState(false);
   const [bulk, setBulk] = useState(false);
   const [paying, setPaying] = useState<StatementRow | null>(null);
   const preview = useFilePreview();
@@ -50,9 +54,13 @@ export default function StatementsTab({ refreshKey, onChanged }: Props) {
         status: (status || undefined) as StatementStatus | "overdue" | undefined,
         company_id: company || undefined, offset, limit: PAGE,
       })
-      .then((d) => !cancelled && setData(d))
+      .then((d) => {
+        if (cancelled) return;
+        setData(d);
+        setError("");
+      })
       .catch((e) => !cancelled && setError(apiErrorMessage(e, "Couldn't load the statements")));
-    billingApi.statements({ status: "draft", company_id: company || undefined, limit: 1 }).then((d) => !cancelled && setDrafts(d.total)).catch(() => undefined);
+    billingApi.statements({ status: "draft", limit: 1 }).then((d) => !cancelled && setDrafts(d.total)).catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -61,7 +69,7 @@ export default function StatementsTab({ refreshKey, onChanged }: Props) {
   const reload = onChanged;
 
   async function run(row: StatementRow, fn: () => Promise<unknown>, fallback: string) {
-    setBusyId(row.id);
+    setBusyIds((s) => new Set(s).add(row.id));
     setError("");
     setNote("");
     try {
@@ -70,11 +78,16 @@ export default function StatementsTab({ refreshKey, onChanged }: Props) {
     } catch (e) {
       setError(apiErrorMessage(e, fallback));
     } finally {
-      setBusyId(null);
+      setBusyIds((s) => {
+        const next = new Set(s);
+        next.delete(row.id);
+        return next;
+      });
     }
   }
 
   async function sendAll() {
+    setConfirmBulk(false);
     setBulk(true);
     setError("");
     setNote("");
@@ -111,11 +124,17 @@ export default function StatementsTab({ refreshKey, onChanged }: Props) {
           <option value="">All clients</option>
           {clients.map((c) => <option key={c.id} value={c.id}>{c.registered_name}</option>)}
         </select>
-        {drafts > 0 && (
-          <button type="button" className={`${BTN_PRIMARY} ml-auto`} disabled={bulk} onClick={sendAll}>
-            {bulk ? "Sending…" : `Send all ready (${drafts})`}
+        {drafts > 0 && (confirmBulk ? (
+          <span className="ml-auto flex items-center gap-2 text-sm">
+            <span className="text-[var(--text-primary)]">Send {Math.min(drafts, SEND_READY_MAX)} statements to clients?</span>
+            <button type="button" className={BTN_PRIMARY} disabled={bulk} onClick={sendAll}>Send</button>
+            <button type="button" className={BTN} disabled={bulk} onClick={() => setConfirmBulk(false)}>Cancel</button>
+          </span>
+        ) : (
+          <button type="button" className={`${BTN_PRIMARY} ml-auto`} disabled={bulk} onClick={() => setConfirmBulk(true)}>
+            {bulk ? "Sending…" : `Send all ready (${Math.min(drafts, SEND_READY_MAX)})`}
           </button>
-        )}
+        ))}
       </div>
       {data && (
         <p className="mb-3 text-sm text-[var(--text-secondary)]">
@@ -128,7 +147,7 @@ export default function StatementsTab({ refreshKey, onChanged }: Props) {
       {data && rows.length === 0 && <p className="text-sm text-[var(--text-secondary)]">No statements yet. Use New schedule to bill a client every month, or New statement for a one-off.</p>}
       <ul className="divide-y divide-[var(--border)] rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] empty:hidden">
         {rows.map((r) => {
-          const busy = busyId === r.id;
+          const busy = busyIds.has(r.id);
           const open = r.status === "sent" || r.status === "proof_received";
           return (
             <li key={r.id} className="px-3 py-2 text-sm">
@@ -149,7 +168,7 @@ export default function StatementsTab({ refreshKey, onChanged }: Props) {
                   {r.status === "draft" && <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={() => run(r, () => billingApi.send(r.id), "Couldn't send it")}>{r.send_error ? "Retry" : "Send"}</button>}
                   {open && <button type="button" className={BTN} disabled={busy} onClick={() => setPaying(r)}>Mark paid</button>}
                   {r.has_proof && <button type="button" className={BTN} disabled={busy} onClick={() => preview.open(`Proof of payment for ${r.number}`, () => billingApi.proof(r.id), `${r.number}-proof`)}>View proof</button>}
-                  {r.status !== "paid" && r.status !== "void" && <button type="button" className={BTN} disabled={busy} onClick={() => voidRow(r)}>Void</button>}
+                  {(r.status === "draft" || r.status === "sent") && <button type="button" className={BTN} disabled={busy} onClick={() => voidRow(r)}>Void</button>}
                 </span>
               </div>
               {r.status === "draft" && r.send_error && <p className="mt-1 text-xs text-[var(--alert-error-text)]">Not sent: {r.send_error}</p>}
@@ -171,7 +190,7 @@ export default function StatementsTab({ refreshKey, onChanged }: Props) {
 }
 
 function MarkPaid({ row, onClose, onDone }: { row: StatementRow; onClose: () => void; onDone: () => void }) {
-  const [date, setDate] = useState(todayIso());
+  const [date, setDate] = useState(manilaToday());
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -191,7 +210,7 @@ function MarkPaid({ row, onClose, onDone }: { row: StatementRow; onClose: () => 
       <div className="mt-2 space-y-3">
         <div>
           <label className={LABEL} htmlFor="mp-date">Paid on</label>
-          <input id="mp-date" type="date" max={todayIso()} className={INPUT} value={date} onChange={(e) => setDate(e.target.value)} />
+          <input id="mp-date" type="date" max={manilaToday()} className={INPUT} value={date} onChange={(e) => setDate(e.target.value)} />
         </div>
         <div>
           <label className={LABEL} htmlFor="mp-note">Note (optional)</label>

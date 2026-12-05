@@ -166,11 +166,11 @@ def clean_proof(data: bytes) -> tuple[bytes, str]:
         return data, "pdf"
     try:
         with Image.open(io.BytesIO(data)) as img:
-            if img.format not in ("PNG", "JPEG"):
+            if img.format not in ("PNG", "JPEG", "MPO"):
                 raise ValueError("Upload a screenshot (PNG or JPG) or a PDF.")
             if img.width * img.height > MAX_PROOF_PIXELS:
                 raise ValueError("That image is too large.")
-            fmt = img.format
+            fmt = "PNG" if img.format == "PNG" else "JPEG"  # MPO (phone cameras): the first frame, as JPEG
             with image_decode_slot(img.width * img.height):
                 img = ImageOps.exif_transpose(img)
                 if max(img.size) > MAX_PROOF_SIDE:
@@ -232,7 +232,8 @@ async def upload_proof(token: str, file: UploadFile = File(...), db: AsyncSessio
     if stmt.proof_path is not None or stmt.status == "proof_received":
         raise _error(status.HTTP_409_CONFLICT, "We already have your proof of payment.")
 
-    rel = proof_relative_path(stmt.enterprise_id, stmt.id, ext)
+    stmt_id = stmt.id  # read before any rollback expires the row
+    rel = proof_relative_path(stmt.enterprise_id, stmt_id, ext)
     now = datetime.now(timezone.utc)
     full: Path | None = None
     try:
@@ -256,6 +257,6 @@ async def upload_proof(token: str, file: UploadFile = File(...), db: AsyncSessio
         await db.rollback()
         if full is not None:
             await asyncio.to_thread(full.unlink, True)
-        logger.exception("pay_proof_failed statement=%s", stmt.id)
+        logger.exception("pay_proof_failed statement=%s", stmt_id)
         raise _error(status.HTTP_500_INTERNAL_SERVER_ERROR, "We couldn't save your proof. Please try again.") from None
     return {"ok": True, "status": "proof_received"}

@@ -225,3 +225,73 @@ def test_draft_and_disabled_firm_are_not_public(monkeypatch):
     assert run(_stmt(pay_token="other" * 8)) is None
     assert run(_stmt(), on=False) is None
     assert run(_stmt(), active=False) is None
+
+
+def test_mpo_phone_photo_accepted_as_jpeg(monkeypatch):
+    img = Image.new("RGB", (6, 6), "green")
+    mpo = io.BytesIO()
+    img.save(mpo, "MPO")
+    assert Image.open(io.BytesIO(mpo.getvalue())).format in ("MPO", "JPEG")
+    real_open = Image.open
+
+    def fake_open(fp, *a, **k):
+        im = real_open(fp, *a, **k)
+        im.format = "MPO"
+        return im
+    monkeypatch.setattr(pp.Image, "open", fake_open)
+    kept, ext = pp.clean_proof(mpo.getvalue())
+    assert ext == "jpg" and kept[:2] == b"\xff\xd8"
+
+
+def test_proof_adds_message_and_reopens_thread(monkeypatch, tmp_path):
+    from datetime import timedelta
+    old = datetime.now(timezone.utc) - timedelta(days=3)
+    thread = SimpleNamespace(id=uuid.uuid4(), status="closed", last_message_at=old, last_direction="out")
+    stmt = _stmt(thread_id=thread.id)
+    monkeypatch.setattr(pp.settings, "accounting_dir", str(tmp_path), raising=False)
+    monkeypatch.setattr(pp, "find_statement", AsyncMock(return_value=stmt))
+    monkeypatch.setattr(pp, "pay_token_limiter", pp.RateLimiter(5, 3600))
+    monkeypatch.setattr(statements, "_thread", AsyncMock(return_value=thread))
+    added = []
+    db = _db()
+    db.add = added.append
+    asyncio.run(pp.upload_proof(TOKEN, _upload(_png()), db))
+    msgs = [o for o in added if isinstance(o, pp.AAMailMessage)]
+    assert len(msgs) == 1 and msgs[0].body_text == pp.PROOF_MESSAGE
+    assert msgs[0].direction == "in" and msgs[0].sender_ok and msgs[0].thread_id == thread.id
+    assert thread.status == "open" and thread.last_direction == "in" and thread.last_message_at > old
+
+
+def test_failure_log_does_not_touch_expired_row(monkeypatch, tmp_path):
+    class Row(SimpleNamespace):
+        expired = False
+
+        def __getattribute__(self, name):
+            if name == "id" and type(self).expired:
+                raise RuntimeError("expired row read after rollback")
+            return super().__getattribute__(name)
+
+    stmt = Row(**vars(_stmt()))
+    monkeypatch.setattr(pp.settings, "accounting_dir", str(tmp_path), raising=False)
+    monkeypatch.setattr(pp, "find_statement", AsyncMock(return_value=stmt))
+    monkeypatch.setattr(pp, "pay_token_limiter", pp.RateLimiter(5, 3600))
+    monkeypatch.setattr(statements, "_thread", AsyncMock(return_value=None))
+    db = _db()
+    db.commit = AsyncMock(side_effect=RuntimeError("down"))
+    db.rollback = AsyncMock(side_effect=lambda: setattr(Row, "expired", True))
+    try:
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(pp.upload_proof(TOKEN, _upload(_png()), db))
+    finally:
+        Row.expired = False
+    assert _code(e) == 500 and e.value.detail.startswith("We couldn't save")
+
+
+def test_qr_refuses_other_firms_method(monkeypatch):
+    monkeypatch.setattr(pp, "find_statement", AsyncMock(return_value=_stmt()))
+    db = _db([])  # the method query is filtered by the statement's firm: nothing comes back for a foreign id
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(pp.get_qr(TOKEN, uuid.uuid4(), db))
+    assert _code(e) == 404
+    sql = str(db.execute.await_args.args[0])
+    assert "enterprise_id" in sql

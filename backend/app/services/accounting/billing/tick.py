@@ -12,22 +12,24 @@ import time
 import uuid
 from datetime import date, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session
-from app.models.accounting import AABillingSchedule, AACompany
+from app.models.accounting import AABillingSchedule, AABillingStatement, AACompany
 from app.models.user import User, UserRole
+from app.services import features
 from app.services.accounting.billing import statements
 from app.services.accounting.compute import billing_schedule as sched
-from app.services.accounting.mail import compose, outbox
+from app.services.accounting.mail import compose, handles, outbox
 
 logger = logging.getLogger(__name__)
 
 CATCH_UP_DAYS = 7
 LAZY_MIN_SECONDS = 600
 LAZY_SCHEDULES = 5
+MAX_SCHEDULES = 200
 _ERROR_MAX = 300
 
 _lazy_last: dict[uuid.UUID, float] = {}
@@ -56,8 +58,17 @@ def _advance(s: AABillingSchedule, today: date) -> None:
     s.next_run_on = upcoming[0] if upcoming else None
 
 
-async def _make(db: AsyncSession, ent: uuid.UUID, s: AABillingSchedule, company: AACompany, index: int,
-                issue: date) -> statements.AABillingStatement | None:
+_DUPLICATE = "uq_aa_billing_statement_schedule_date"
+
+
+def _is_duplicate(exc: IntegrityError) -> bool:
+    """True only for the (schedule_id, issue_date) unique: any other violation (a number collision) is a real error."""
+    diag = getattr(exc.orig, "diag", None)
+    return _DUPLICATE in (getattr(diag, "constraint_name", None) or "") or _DUPLICATE in str(exc.orig)
+
+
+async def _make(db: AsyncSession, ent: uuid.UUID, s: AABillingSchedule, company: AACompany,
+                issue: date) -> AABillingStatement | None:
     """The occurrence's draft, or None when it already exists (a competing run made it)."""
     try:
         async with db.begin_nested():
@@ -65,60 +76,128 @@ async def _make(db: AsyncSession, ent: uuid.UUID, s: AABillingSchedule, company:
                 db, ent=ent, company=company, lines=s.lines or [], add_vat=s.add_vat, issue_date=issue,
                 due_date=issue + timedelta(days=s.due_days), period_label=sched.period_label(s.frequency, issue),
                 schedule_id=s.id)
-    except IntegrityError:
+    except IntegrityError as exc:
+        if not _is_duplicate(exc):
+            raise
         return None
 
 
-async def _send(db: AsyncSession, stmt) -> bool:
-    stmt_id = stmt.id   # read now: a rolled-back savepoint may expire the row
+async def _lock_statement(db: AsyncSession, ent: uuid.UUID, statement_id: uuid.UUID) -> AABillingStatement | None:
+    return (await db.execute(select(AABillingStatement).where(
+        AABillingStatement.id == statement_id, AABillingStatement.enterprise_id == ent
+    ).with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
+
+
+async def _send(db: AsyncSession, ent: uuid.UUID, statement_id: uuid.UUID) -> bool:
+    """Send one committed draft in its own transaction under its row lock. True when it went out."""
     try:
-        async with db.begin_nested():
+        await handles.ensure_handle(db, ent)   # the firm lock (if the address is new) before any statement lock
+        await db.commit()
+        stmt = await _lock_statement(db, ent, statement_id)
+        if stmt is None or stmt.status != "draft":
+            await db.rollback()
+            return False
+        try:
             await statements.send(db, stmt, user=None)
-    except (ValueError, outbox.OutboxError) as exc:
-        stmt.send_error = (getattr(exc, "message", None) or str(exc))[:_ERROR_MAX]
-        return False
+        except (ValueError, outbox.OutboxError) as exc:
+            stmt.send_error = (getattr(exc, "message", None) or str(exc))[:_ERROR_MAX]
+        sent = stmt.status == "sent"
+        await db.commit()
+        return sent
     except Exception as exc:   # one failing statement never stops the rest
-        logger.warning("billing_tick_send_error statement=%s error=%s", stmt_id, type(exc).__name__)
-        stmt.send_error = "The email didn't go out. Try again later."
+        logger.warning("billing_tick_send_error statement=%s error=%s", statement_id, type(exc).__name__)
+        await db.rollback()
+        await _note_send_error(db, ent, statement_id)
         return False
-    return stmt.status == "sent"
+
+
+async def _note_send_error(db: AsyncSession, ent: uuid.UUID, statement_id: uuid.UUID) -> None:
+    try:
+        await db.execute(update(AABillingStatement).where(
+            AABillingStatement.id == statement_id, AABillingStatement.enterprise_id == ent,
+            AABillingStatement.status == "draft").values(send_error="The email didn't go out. Try again later."))
+        await db.commit()
+    except Exception:
+        await db.rollback()
+
+
+async def _note_error(db: AsyncSession, ent: uuid.UUID, schedule_id: uuid.UUID, exc: Exception) -> None:
+    text = str(exc)[:_ERROR_MAX] if isinstance(exc, ValueError) and str(exc) else "Couldn't make this statement."
+    try:
+        await db.execute(update(AABillingSchedule).where(
+            AABillingSchedule.id == schedule_id, AABillingSchedule.enterprise_id == ent).values(last_error=text))
+        await db.commit()
+    except Exception:
+        await db.rollback()
+
+
+async def _one_schedule(db: AsyncSession, ent: uuid.UUID, s: AABillingSchedule, today: date,
+                        out: dict) -> list[tuple[uuid.UUID, bool]]:
+    """One locked schedule: its drafts, created_count and next_run_on. Returns (statement id, send now) to send
+    after the commit."""
+    company = (await db.execute(select(AACompany).where(
+        AACompany.id == s.company_id, AACompany.enterprise_id == ent))).scalar_one_or_none()
+    reason = _blocked(s, company)
+    if reason is not None:
+        s.last_error = reason
+        return []
+    to_send: list[tuple[uuid.UUID, bool]] = []
+    for index, issue, send_now in plan_runs(_rule(s), s.created_count, today, s.auto_send):
+        stmt = await _make(db, ent, s, company, issue)
+        s.created_count = index + 1
+        if stmt is not None:
+            out["created"] += 1
+            to_send.append((stmt.id, send_now))
+    s.last_error = ""
+    _advance(s, today)
+    return to_send
 
 
 async def run_firm(db: AsyncSession, ent: uuid.UUID, *, limit: int | None = None) -> dict:
-    """Make what the firm's due schedules owe. The session must already be bound to the firm. Commits as it goes."""
-    today = statements.today()
-    q = select(AABillingSchedule).where(
-        AABillingSchedule.enterprise_id == ent, AABillingSchedule.active.is_(True),
-        AABillingSchedule.next_run_on.is_not(None), AABillingSchedule.next_run_on <= today,
-    ).order_by(AABillingSchedule.next_run_on).with_for_update(skip_locked=True).execution_options(
-        populate_existing=True)
-    if limit:
-        q = q.limit(limit)
-    due = (await db.execute(q)).scalars().all()
+    """Make what the firm's due schedules owe. The session must already be bound to the firm.
+
+    One schedule per transaction (locked with SKIP LOCKED, re-read fresh), committed before any email goes out.
+    """
     out = {"created": 0, "sent": 0, "held": 0, "failed": 0}
-    for s in due:
-        company = (await db.execute(select(AACompany).where(
-            AACompany.id == s.company_id, AACompany.enterprise_id == ent))).scalar_one_or_none()
-        reason = _blocked(s, company)
-        if reason is not None:
-            s.last_error = reason
+    owner = await db.get(User, ent)
+    if owner is None:
+        return out
+    on = await features.firm_effective_for(db, owner)
+    if not on.get("billing", False):
+        return out
+    can_send = on.get("mail", False)
+    today = statements.today()
+    seen: list[uuid.UUID] = []
+    for _ in range(min(limit or MAX_SCHEDULES, MAX_SCHEDULES)):
+        q = select(AABillingSchedule).where(
+            AABillingSchedule.enterprise_id == ent, AABillingSchedule.active.is_(True),
+            AABillingSchedule.next_run_on.is_not(None), AABillingSchedule.next_run_on <= today,
+        ).order_by(AABillingSchedule.next_run_on).limit(1).with_for_update(skip_locked=True).execution_options(
+            populate_existing=True)
+        if seen:
+            q = q.where(AABillingSchedule.id.not_in(seen))
+        s = (await db.execute(q)).scalars().first()
+        if s is None:
+            await db.rollback()
+            break
+        sid = s.id
+        seen.append(sid)
+        try:
+            to_send = await _one_schedule(db, ent, s, today, out)
             await db.commit()
+        except Exception as exc:
+            logger.warning("billing_tick_schedule_error schedule=%s error=%s", sid, type(exc).__name__)
+            await db.rollback()
+            await _note_error(db, ent, sid, exc)
             continue
-        for index, issue, send_now in plan_runs(_rule(s), s.created_count, today, s.auto_send):
-            stmt = await _make(db, ent, s, company, index, issue)
-            s.created_count = index + 1
-            if stmt is not None:
-                out["created"] += 1
-                if send_now and await _send(db, stmt):
+        for statement_id, send_now in to_send:
+            if send_now and can_send:
+                if await _send(db, ent, statement_id):
                     out["sent"] += 1
-                elif send_now:
-                    out["failed"] += 1
                 else:
-                    out["held"] += 1
-            await db.commit()
-        s.last_error = ""
-        _advance(s, today)
-        await db.commit()
+                    out["failed"] += 1
+            else:
+                out["held"] += 1
     return out
 
 

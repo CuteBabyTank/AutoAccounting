@@ -461,7 +461,8 @@ async def _billing_counts(db: AsyncSession, user: User, ent: uuid.UUID) -> dict 
     if user.role not in MANAGER_ROLES or not (await features.effective_for(db, user)).get("billing", False):
         return None
     ready, failed = (await db.execute(select(
-        func.count(), func.count().filter(S.send_error != "")).where(S.enterprise_id == ent, S.status == "draft"))).one()
+        func.count().filter(S.send_error == ""), func.count().filter(S.send_error != "")).where(
+            S.enterprise_id == ent, S.status == "draft"))).one()
     return {"ready": ready, "failed": failed}
 
 

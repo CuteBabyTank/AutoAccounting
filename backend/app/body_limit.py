@@ -14,16 +14,17 @@ class _BodyTooLarge(Exception):
 
 class BodySizeLimitMiddleware:
     def __init__(self, app, max_bytes: int, multipart_max_bytes: int,
-                 route_limits: tuple[tuple[str, str, bool, int], ...] = (),
+                 route_limits: tuple[tuple, ...] = (),
                  authorized: Callable[[str], bool] | None = None) -> None:
         self.app = app
-        # Route allowances above max_bytes need a signature-valid bearer token: an anonymous request is otherwise
-        # received and parsed in full before the route's own authentication rejects it.
+        # Route allowances above max_bytes need a signature-valid bearer token (or the inbound mail secret): an
+        # anonymous request is otherwise received and parsed in full before the route's own authentication rejects
+        # it. A row may end with ``public=True`` (an anonymous page's upload): its allowance needs no token.
         self.authorized = authorized
         self.max_bytes = max_bytes
         self.multipart_max_bytes = multipart_max_bytes
-        self.route_limits = [(method, re.compile(path), multipart, limit)
-                             for method, path, multipart, limit in route_limits]
+        self.route_limits = [(row[0], re.compile(row[1]), row[2], row[3], bool(row[4]) if len(row) > 4 else False)
+                             for row in route_limits]
 
     async def __call__(self, scope: dict, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -39,12 +40,13 @@ class BodySizeLimitMiddleware:
             return
         multipart = (types[0] if types else b"").lower().startswith(b"multipart/form-data")
         limit = self.multipart_max_bytes if multipart else self.max_bytes
-        for method, path, is_multipart, allowance in self.route_limits:
+        public = False
+        for method, path, is_multipart, allowance, is_public in self.route_limits:
             if (scope.get("method") == method and multipart == is_multipart
                     and path.fullmatch(scope.get("path", ""))):
-                limit = allowance
+                limit, public = allowance, is_public
                 break
-        if limit > self.max_bytes and self.authorized is not None:
+        if limit > self.max_bytes and not public and self.authorized is not None:
             auth = next((v for k, v in scope.get("headers", []) if k.lower() == b"authorization"), b"")
             if not self.authorized(auth.decode("latin-1")):
                 limit = self.max_bytes

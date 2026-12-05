@@ -115,6 +115,8 @@ chat_limiter = RateLimiter(max_attempts=60, window_seconds=60)
 # Client email: 60 recipients an hour per person, 500 a day per firm.
 mail_send_limiter = RateLimiter(max_attempts=60, window_seconds=3600)
 mail_firm_limiter = RateLimiter(max_attempts=500, window_seconds=86400)
+# Client replies: 200 inbound messages an hour per firm; beyond that they are kept but their files are held.
+inbound_firm_limiter = RateLimiter(max_attempts=200, window_seconds=3600)
 
 # Extract tab format building: 10 drafts and 20 model questions per person per hour.
 extract_draft_limiter = RateLimiter(max_attempts=10, window_seconds=3600)

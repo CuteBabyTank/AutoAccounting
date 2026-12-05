@@ -67,6 +67,11 @@ def upload_dir(upload_id: uuid.UUID) -> Path:
     return Path(settings.accounting_root) / "accounting" / str(upload_id)
 
 
+def mail_thread_dir(firm_id: uuid.UUID, thread_id: uuid.UUID) -> Path:
+    """Where a mail thread keeps each inbound message's ``<message id>.eml`` and held files (``<message id>/``)."""
+    return Path(settings.accounting_root) / "mail" / str(firm_id) / str(thread_id)
+
+
 def extract_draft_dir(draft_id: uuid.UUID) -> Path:
     """Where an Extract format draft keeps its sample (deleted on save or after 24 hours)."""
     return Path(settings.accounting_root) / "extract" / "drafts" / str(draft_id)

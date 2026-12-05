@@ -12,7 +12,7 @@ from app.models.accounting import AAAuditEvent
 from app.models.user import User, UserRole
 from app.routers import accounting
 from app.services import usage_service
-from app.services.accounting import pipeline
+from app.services.accounting import pipeline, upload_ingest
 from tests.test_sec3_failed_reservations import FailureDB
 from tests.test_sec3_job_boundaries import session_factory
 
@@ -33,7 +33,7 @@ async def test_empty_budget_is_refused_before_any_file_is_streamed(monkeypatch):
     async def never(*args, **kwargs):
         raise AssertionError("the upload must not be streamed or compressed")
 
-    monkeypatch.setattr(accounting, "stream_upload", never)
+    monkeypatch.setattr(upload_ingest, "stream_upload", never)
     with pytest.raises(HTTPException) as error:
         await accounting.create_upload([SimpleNamespace(filename="a.pdf")], company_id=None, shrunk=[],
                                        user=_firm(0.0), db=NoQueries())

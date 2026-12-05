@@ -9,6 +9,7 @@ from app.models.accounting import AAExtractFile
 from app.models.user import UserRole
 from app.services import usage_service as billing
 from app.routers import accounting
+from app.services.accounting import upload_ingest
 
 
 def pages_of(stmt, upload_pages, extract_pages=()):
@@ -173,8 +174,8 @@ async def test_create_upload_refuses_before_commit_or_detection(monkeypatch, tmp
                              file_type='pdf', size=100, sha256='a' * 64, page_count=8)
     monkeypatch.setattr(accounting.settings, 'environment', 'development')
     monkeypatch.setattr(accounting.accounting_upload_limiter, 'check_and_record', lambda *args: True)
-    monkeypatch.setattr(accounting, 'upload_dir', lambda *args: tmp_path)
-    monkeypatch.setattr(accounting, 'stream_upload', AsyncMock(return_value=stored))
+    monkeypatch.setattr(upload_ingest, 'upload_dir', lambda *args: tmp_path)
+    monkeypatch.setattr(upload_ingest, 'stream_upload', AsyncMock(return_value=stored))
     monkeypatch.setattr(accounting, '_upload_out', AsyncMock(return_value=object()))
     monkeypatch.setattr(accounting.pipeline, 'start_detection', Mock())
     monkeypatch.setattr(accounting.audit, 'record', Mock())

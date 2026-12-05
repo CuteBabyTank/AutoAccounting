@@ -18,7 +18,7 @@ from app.config import settings, validate_secrets_at_startup
 from app.database import DB_POOLER, engine
 from app.edge import client_ip, origin_allowed
 from app.logging_config import setup_logging
-from app.routers import accounting, admin, auth, features, team
+from app.routers import accounting, admin, auth, features, inbound, team
 from app.services.accounting import pipeline
 from app.services.accounting.extract import builder as extract_builder
 from app.services.accounting.extract import runner as extract_runner
@@ -116,6 +116,10 @@ _BODY_ROUTE_LIMITS = (
     ("POST", r"/api/accounting/companies/[^/]+/employees/[0-9]+/2316/preview", False, 4 * 1024 * 1024),
     ("POST", r"/api/accounting/outputs/[^/]+/2307s", False, 25 * 1024 * 1024),
     ("POST", r"/api/accounting/companies/[^/]+/employees/[0-9]+/2316\.zip", False, 25 * 1024 * 1024),
+    # A client's email reply (raw MIME, up to the Worker's 25 MiB): needs ``Authorization: Inbound <secret>``.
+    ("POST", r"/api/inbound/email", False, 26 * 1024 * 1024),
+    # Pay Now payment proof: an anonymous page (the statement's token is the credential), so no token is needed.
+    ("POST", r"/api/pay/[^/]+/proof", True, 10 * 1024 * 1024 + 64 * 1024, True),
 )
 
 
@@ -154,6 +158,15 @@ _BLOCKED_UA_SUBSTRINGS = (
     "libwww-perl",
     "mechanize",
 )
+# The Cloudflare Worker posting client email replies (routers/inbound.py, secret-checked there).
+_ALLOWED_UA_PREFIXES = ("aa-edge-mail/",)
+
+
+def _bot_ua(ua: str) -> bool:
+    ua_lower = ua.lower()
+    if ua_lower.startswith(_ALLOWED_UA_PREFIXES):
+        return False
+    return any(sub in ua_lower for sub in _BLOCKED_UA_SUBSTRINGS)
 
 
 @app.middleware("http")
@@ -181,8 +194,7 @@ async def abuse_protection_middleware(request: Request, call_next) -> Response:
 
     # --- Bot detection: block known automated tooling in production ---
     if settings.environment != "development":
-        ua_lower = ua.lower()
-        if any(sub in ua_lower for sub in _BLOCKED_UA_SUBSTRINGS):
+        if _bot_ua(ua):
             logger.warning("blocked reason=bot_ua ip=%s ua=%s path=%s rid=%s", ip, ua[:80], request.url.path, request_id)
             return JSONResponse(
                 status_code=403,
@@ -229,9 +241,14 @@ def _bearer_ok(authorization: str) -> bool:
     return payload is not None and payload.get("scope") is None
 
 
+def _bulk_ok(authorization: str) -> bool:
+    """A bearer token as above, or the Worker's inbound mail secret."""
+    return inbound.secret_ok(authorization) or _bearer_ok(authorization)
+
+
 app.add_middleware(BodySizeLimitMiddleware, max_bytes=_JSON_BODY_MAX_BYTES,
                    multipart_max_bytes=_JSON_BODY_MAX_BYTES, route_limits=_BODY_ROUTE_LIMITS,
-                   authorized=_bearer_ok)
+                   authorized=_bulk_ok)
 
 # CORS: must be added LAST to be the outermost middleware (processed first for requests)
 # ---------------------------------------------------------------------------
@@ -296,6 +313,8 @@ app.include_router(auth.router, prefix="/api/auth", tags=["auth"])
 app.include_router(team.router, prefix="/api/team", tags=["team"], dependencies=[Depends(feature_gate)])
 app.include_router(admin.router, prefix="/api/admin", tags=["admin"])
 app.include_router(features.router, prefix="/api/features", tags=["features"])
+# Client email replies from the Cloudflare Worker: secret-authenticated, no feature gate (routing decides the firm).
+app.include_router(inbound.router, prefix="/api/inbound", tags=["inbound"])
 app.include_router(accounting.router, prefix="/api/accounting", tags=["accounting"],
                    dependencies=[Depends(feature_gate)])
 

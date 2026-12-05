@@ -6,7 +6,6 @@ import re
 import shutil
 import uuid
 from datetime import date, datetime, timezone
-from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile, status
@@ -44,7 +43,7 @@ from app.schemas.accounting import (
     TreeCompanyOut, UploadFileOut, UploadGroupOut,
     UploadOptionOut, UploadOut,
 )
-from app.services.accounting import audit, deletion, move_company, pipeline
+from app.services.accounting import audit, deletion, move_company, pipeline, upload_ingest
 from app.services.accounting.assignment import lock_firm
 from app.services.accounting.books.links import relink_receipts
 from app.services.accounting.books.chart import locked_message
@@ -58,7 +57,7 @@ from app.services.accounting.matching import file_detection_from_json, suggest_g
 from app.services.accounting.jobs import INTERRUPTED_MESSAGE, after_interrupt, stale_action
 from app.services.accounting.periods import period_fields, period_for, quarter_label
 from app.services.accounting.storage import (
-    UploadRejected, filed_hashes, is_stored_path_safe, read_page_bytes, stream_upload, upload_dir,
+    UploadRejected, is_stored_path_safe, read_page_bytes, upload_dir,
 )
 from app.services.accounting.books import bank as bank_service
 from app.services.accounting.tree import TreeCompanyInput, bank_nodes, build_tree, folder_counts, stale_periods
@@ -420,85 +419,28 @@ async def create_upload(
         raise HTTPException(status.HTTP_409_CONFLICT, "Restore the company before uploading files")
     await _precheck_budget(db, user)
 
-    upload_id = uuid.uuid4()
-    dest = upload_dir(upload_id)
-    stored = []
+    flags = [v == "1" for v in shrunk] if len(shrunk) == len(files) else [False] * len(files)
+    enterprise = await get_enterprise_for_user(db, user) if user.role != UserRole.ADMIN else None
+    upload_id = None
     try:
-        flags = [v == "1" for v in shrunk] if len(shrunk) == len(files) else [False] * len(files)
-        for f, was_shrunk in zip(files, flags):
-            stored.append(await stream_upload(f, dest, was_shrunk))
-
-        await lock_firm(db, ent)
-        if company is not None:
-            # Compression happens before the lock; then re-check archive status so an overlapping retirement
-            # cannot admit a new drop after the archive's pending-upload guard has passed.
-            company = (await db.execute(select(AACompany).where(
-                AACompany.id == company.id, AACompany.enterprise_id == ent,
-            ).with_for_update().execution_options(populate_existing=True))).scalar_one()
-            if company.archived_at is not None:
-                raise HTTPException(status.HTTP_409_CONFLICT, "Restore the company before uploading files")
-
-        # Dedupe is per company, so it can only happen up front when the company is known;
-        # auto-detected drops are deduped atomically when extraction claims each file.
-        known: set[str] = set()
-        if company:
-            live_docs = (
-                select(func.count(AADocument.id))
-                .where(AADocument.file_id == AAFile.id, AADocument.deleted_at.is_(None))
-                .scalar_subquery()
-            )
-            rows = (await db.execute(
-                select(AAFile.sha256, AAFile.company_id, AAFile.status, live_docs).where(
-                    AAFile.enterprise_id == ent,
-                    AAFile.sha256.in_(list({s.sha256 for s in stored})),
-                )
-            )).all()
-            known = filed_hashes(rows, company.id)
-
-        db.add(AAUpload(
-            id=upload_id, enterprise_id=ent, uploaded_by=user.id,
-            preselected_company_id=company.id if company else None,
-            status="extracting" if company else "detecting",
-        ))
-        await db.flush()
-        fresh = 0
-        duplicates: list[str] = []
-        for s in stored:
-            duplicate = s.sha256 in known
-            known.add(s.sha256)
-            if duplicate:
-                duplicates.append(s.stored_path)
-            else:
-                fresh += 1
-            db.add(AAFile(
-                enterprise_id=ent, upload_id=upload_id,
-                company_id=company.id if company and not duplicate else None,
-                original_filename=s.filename, stored_path=s.stored_path, file_type=s.file_type,
-                file_size=s.size, sha256=s.sha256, page_count=s.page_count,
-                status="duplicate" if duplicate else "uploaded",
-            ))
-        upload = await db.get(AAUpload, upload_id)
-        upload.total_files = fresh
-        if fresh == 0:
-            upload.status = "done"
-        await db.flush()
-        await _assert_budget(db, user)
-        audit.record(db, ent=ent, company_id=company.id if company else None, user=user, entity="upload",
-                     entity_id=upload_id, action="create", label="Upload",
-                     after={"status": upload.status, "files": [s.filename for s in stored], "new_files": fresh})
+        upload_id, fresh = await upload_ingest.ingest_files(
+            db, ent=ent, company=company, uploaded_by=user.id, files=files, shrunk=flags, source="drop",
+            enterprise=enterprise, actor=user)
         await db.commit()
     except UploadRejected as e:
-        shutil.rmtree(dest, ignore_errors=True)
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    except upload_ingest.CompanyArchived as e:
+        await db.rollback()
+        raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from None
+    except upload_ingest.BudgetExceeded as e:
+        await db.rollback()
+        raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, str(e)) from None
     except BaseException:
         # Nothing was recorded (or the commit failed): don't leave unowned files on disk.
         await db.rollback()
-        shutil.rmtree(dest, ignore_errors=True)
+        if upload_id is not None:
+            shutil.rmtree(upload_dir(upload_id), ignore_errors=True)
         raise
-
-    # Duplicate copies are never read, so they aren't kept.
-    for path in duplicates:
-        Path(path).unlink(missing_ok=True)
 
     if fresh:
         if company:

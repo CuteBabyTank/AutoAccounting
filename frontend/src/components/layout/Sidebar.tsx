@@ -22,6 +22,7 @@ import {
   Camera,
   Scan,
   Envelope,
+  Receipt,
 } from "@phosphor-icons/react";
 import { useAuth } from "@/lib/auth";
 import { useTheme } from "next-themes";
@@ -64,6 +65,7 @@ const NAV_SECTIONS: { label: string; items: NavItem[] }[] = [
       { id: "companies", label: "Companies", icon: Buildings, href: "/accounting/companies", roles: FIRM, feature: "companies" },
       { id: "extract", label: "Extract", icon: Scan, href: "/accounting/extract", roles: FIRM, feature: "extract" },
       { id: "inbox", label: "Inbox", icon: Envelope, href: "/accounting/inbox", roles: FIRM, feature: "mail" },
+      { id: "billing", label: "Billing", icon: Receipt, href: "/accounting/billing", roles: ["admin", "enterprise", "manager"], feature: "billing" },
     ],
   },
 ];

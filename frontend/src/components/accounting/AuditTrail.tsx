@@ -30,6 +30,10 @@ export const ENTITY_LABELS: Record<string, string> = {
   import_batch: "Import",
   mail_thread: "Email conversation",
   mail_message: "Email",
+  billing_statement: "Billing statement",
+  billing_schedule: "Billing schedule",
+  billing_settings: "Billing settings",
+  payment_method: "Payment method",
   team_member: "Team member",
   platform_account: "Platform account",
   platform_settings: "Platform settings",
@@ -97,6 +101,9 @@ const ACTION_LABELS: Record<string, string> = {
   add_files: "Held email files added",
   file: "Filed under a company",
   mail_handle: "Firm email address changed",
+  paid: "Marked paid",
+  void: "Voided",
+  proof: "Proof of payment uploaded",
 };
 
 const FIELD_LABELS: Record<string, string> = {

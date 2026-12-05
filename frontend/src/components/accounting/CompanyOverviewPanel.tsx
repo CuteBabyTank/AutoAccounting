@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import BillingCard from "@/components/billing/BillingCard";
 import EmailClientButton from "@/components/mail/EmailClientButton";
 import Hint from "@/components/guide/Hint";
 import CompanyHealth from "@/components/work/CompanyHealth";
@@ -96,6 +97,7 @@ export default function CompanyOverviewPanel({ companyId, companyName, companies
           </div>
         </>
       )}
+      <BillingCard companyId={companyId} />
       <div>
         <h3 className="mb-2 text-sm font-semibold text-[var(--text-primary)]">Health check</h3>
         <CompanyHealth companyId={companyId} refreshKey={refresh} />

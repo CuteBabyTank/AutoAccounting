@@ -19,6 +19,7 @@ const PAGE_FEATURES: { path: string; exact?: boolean; key: FeatureKey; label: st
   { path: "/accounting/work", key: "work", label: "The work board" },
   { path: "/accounting/companies", key: "companies", label: "Companies" },
   { path: "/accounting/extract", key: "extract", label: "Extract" },
+  { path: "/accounting/billing", key: "billing", label: "Billing" },
   { path: "/accounting/inbox", key: "mail", label: "The inbox" },
   { path: "/accounting", exact: true, key: "documents", label: "Documents" },
   { path: "/team", key: "team", label: "Team" },

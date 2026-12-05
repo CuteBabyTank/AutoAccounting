@@ -21,11 +21,16 @@ export const HOMEPAGE = "/";
 
 export const PUBLIC_ROUTES = ["/", "/login"];
 
+/** Pages anyone may open without signing in; the Pay Now page (/pay/<token>) is outside the signed-in shell. */
+export function isPublicPath(pathname: string): boolean {
+  return PUBLIC_ROUTES.includes(pathname) || pathname.startsWith("/pay/");
+}
+
 const FIRM_ROLES: UserRole[] = ["admin", "enterprise", "manager", "employee"];
 
 /** Route prefixes each role may open. */
 export function canAccess(role: UserRole | undefined, pathname: string): boolean {
-  if (PUBLIC_ROUTES.includes(pathname)) return true;
+  if (isPublicPath(pathname)) return true;
   if (!role) return false;
   if (pathname.startsWith("/admin")) return role === "admin";
   if (pathname.startsWith("/team")) return role === "admin" || role === "enterprise" || role === "manager";

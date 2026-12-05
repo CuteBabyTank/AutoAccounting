@@ -8,7 +8,7 @@ import Sidebar from "@/components/layout/Sidebar";
 import AppFlow from "@/components/layout/AppFlow";
 import AssistantDock from "@/components/assistant/AssistantDock";
 import { DialogHost } from "@/components/ui/Dialogs";
-import { PUBLIC_ROUTES, canAccess, roleHome } from "@/lib/roles";
+import { isPublicPath, canAccess, roleHome } from "@/lib/roles";
 import { FeatureOff, FeaturesProvider, useFeatures, type FeatureKey } from "@/lib/features";
 
 /** Pages a maintenance switch can take down (most specific first). */
@@ -32,7 +32,7 @@ function AuthGate({ children }: { children: ReactNode }) {
   const [mounted, setMounted] = useState(false);
   const features = useFeatures();
 
-  const isPublicRoute = PUBLIC_ROUTES.includes(pathname);
+  const isPublicRoute = isPublicPath(pathname);
 
   useEffect(() => {
     setMounted(true);

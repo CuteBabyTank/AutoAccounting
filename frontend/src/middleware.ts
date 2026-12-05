@@ -48,7 +48,7 @@ export function middleware(request: NextRequest) {
     // blob: lets the PDF preview show a generated file in an iframe.
     "frame-src 'self' blob: https://accounts.google.com/",
     // blob: covers document previews and generated PDFs opened from object URLs.
-    "img-src 'self' data: blob: https://lh3.googleusercontent.com https://*.googleusercontent.com",
+    `img-src 'self' data: blob: https://lh3.googleusercontent.com https://*.googleusercontent.com ${apiOrigin()}`,
     "font-src 'self' data: https://fonts.gstatic.com",
     `connect-src 'self' blob: https://accounts.google.com/ ${apiOrigin()}`,
     "worker-src 'self' blob:",
@@ -66,6 +66,11 @@ export function middleware(request: NextRequest) {
   const response = NextResponse.next({ request: { headers: requestHeaders } });
   response.headers.set("Content-Security-Policy", csp);
   response.headers.set("X-Frame-Options", framable ? "SAMEORIGIN" : "DENY");
+  if (request.nextUrl.pathname.startsWith("/pay/")) {
+    // The Pay Now link is a bearer credential: keep it out of search engines and Referer headers.
+    response.headers.set("X-Robots-Tag", "noindex");
+    response.headers.set("Referrer-Policy", "no-referrer");
+  }
   return response;
 }
 

@@ -86,3 +86,37 @@ def test_mail_reply_notification_key_changes_with_new_message():
 def test_mail_reply_without_company_is_unmatched():
     n = run(mail=[{"thread_id": "t1", "company_id": None, "company_name": "", "subject": "Hi", "last_message_id": "m1"}])
     assert n[0].title == "Unmatched email replied" and n[0].company_id is None
+
+
+async def test_unread_mail_statement_and_area_gate(monkeypatch):
+    import uuid
+    from types import SimpleNamespace
+    from sqlalchemy.dialects import postgresql
+    from app.routers import accounting_work as work
+    from app.services import features
+
+    ent, uid = uuid.uuid4(), uuid.uuid4()
+    seen = []
+
+    class Db:
+        async def execute(self, stmt):
+            seen.append(stmt)
+            return SimpleNamespace(all=lambda: [])
+
+    async def off(db, user):
+        return {"mail": False}
+
+    async def on(db, user):
+        return {"mail": True}
+
+    monkeypatch.setattr(features, "effective_for", off)
+    assert await work._unread_mail(Db(), SimpleNamespace(id=uid), ent) is None and not seen
+    monkeypatch.setattr(features, "effective_for", on)
+    assert await work._unread_mail(Db(), SimpleNamespace(id=uid), ent) == []
+    compiled = seen[0].compile(dialect=postgresql.dialect())
+    sql = str(compiled)
+    assert "aa_mail_threads.enterprise_id =" in sql and "aa_mail_threads.status =" in sql
+    assert "aa_mail_threads.last_direction =" in sql and "aa_mail_reads.user_id =" in sql
+    assert "aa_mail_reads.last_read_at <" in sql and "LIMIT" in sql
+    vals = list(compiled.params.values())
+    assert ent in vals and uid in vals and "open" in vals and "in" in vals and 20 in vals

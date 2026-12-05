@@ -1,6 +1,6 @@
 "use client";
 
-import { Bank, Buildings, CheckSquare, FileText, Notebook, UserCircle } from "@phosphor-icons/react";
+import { Bank, Buildings, CheckSquare, Envelope, FileText, Notebook, UserCircle } from "@phosphor-icons/react";
 import { formatAmount } from "@/lib/accounting-format";
 import type { SearchItem, SearchType } from "@/types/search";
 
@@ -11,6 +11,7 @@ export const TYPE_ICONS: Record<SearchType, typeof FileText> = {
   journal_entry: Notebook,
   task: CheckSquare,
   company: Buildings,
+  messages: Envelope,
 };
 
 const MATCH_LABELS: Record<string, string> = {

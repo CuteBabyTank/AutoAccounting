@@ -13,6 +13,7 @@ export const TYPE_LABELS: Record<SearchType, string> = {
   journal_entry: "Journal entries",
   task: "Tasks",
   company: "Companies",
+  messages: "Messages",
 };
 
 const VIEWS = new Set<NonNullable<FolderRef["view"]>>([
@@ -87,6 +88,8 @@ export function targetQuery(item: SearchItem): string {
       return query({ company, view: "bank", year: item.fiscal_year, account: item.account_code ?? "", month: item.month });
     case "journal_entry":
       return query({ company, view: "books", year: item.fiscal_year });
+    case "messages":
+      return query({ company, view: "messages", thread: safeId(item.id) });
     default:
       return query({ company, view: "overview" });
   }

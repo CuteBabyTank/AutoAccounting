@@ -1,5 +1,5 @@
 // Global search (GET /api/accounting/search).
-export type SearchType = "document" | "contact" | "bank_line" | "journal_entry" | "task" | "company";
+export type SearchType = "document" | "contact" | "bank_line" | "journal_entry" | "task" | "company" | "messages";
 
 export interface SearchItem {
   type: SearchType;

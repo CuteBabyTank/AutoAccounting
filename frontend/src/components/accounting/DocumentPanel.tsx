@@ -8,6 +8,7 @@ import AuditTrail, { formatWhen } from "@/components/accounting/AuditTrail";
 import DuplicateCompare from "@/components/accounting/DuplicateCompare";
 import AmountInput from "@/components/AmountInput";
 import QuickPicks from "@/components/QuickPicks";
+import EmailClientButton from "@/components/mail/EmailClientButton";
 import MoveDocumentDialog from "@/components/accounting/MoveDocumentDialog";
 import { accountingApi } from "@/lib/accounting-api";
 import { checkDocument, type FieldCheck } from "@/lib/document-checks";
@@ -115,6 +116,12 @@ export default function DocumentPanel({ doc, focusPage, onClose, onChanged, onDe
   useEffect(() => setNotice(""), [doc.id]);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [moving, setMoving] = useState(false);
+  // How the document is named in an email to the client: type, counterpart, date.
+  const mailLabel = [
+    `${doc.document_title || CATEGORY_LABELS[doc.category]}${doc.doc_number ? ` #${doc.doc_number}` : ""}`,
+    doc.client_role === "buyer" ? doc.seller_name : doc.buyer_name,
+    doc.doc_date ?? "",
+  ].filter(Boolean).join(" ");
 
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [links, setLinks] = useState<PaymentLinks | null>(null);
@@ -641,6 +648,15 @@ export default function DocumentPanel({ doc, focusPage, onClose, onChanged, onDe
             <ArrowsLeftRight size={15} />
             Move
           </button>
+          <EmailClientButton
+            company={{ id: doc.company_id, registered_name: "" }}
+            className={BTN}
+            preset="resend"
+            refs={[{ document_id: doc.id, page: firstPage }]}
+            documentLabel={mailLabel}
+          >
+            Ask the client about this
+          </EmailClientButton>
           <button
             className="ml-auto rounded-lg border border-[var(--alert-error-border)] px-3 py-1.5 text-sm font-medium text-[var(--alert-error-text)] hover:bg-[var(--alert-error-bg)] disabled:opacity-60"
             disabled={busy}

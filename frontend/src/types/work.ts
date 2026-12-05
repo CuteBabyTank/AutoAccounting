@@ -19,6 +19,8 @@ export interface FirmSettings {
   can_file: boolean;
   /** Who may let Casper make changes (each one still needs their Confirm). */
   assistant_writes: "off" | "managers" | "everyone";
+  /** The firm's sending address; null when email isn't set up. */
+  mail_address: string | null;
 }
 
 export interface WorkCard {

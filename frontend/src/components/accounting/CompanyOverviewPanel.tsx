@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import EmailClientButton from "@/components/mail/EmailClientButton";
 import Hint from "@/components/guide/Hint";
 import CompanyHealth from "@/components/work/CompanyHealth";
 import CashFlowTile from "@/components/accounting/CashFlowTile";
@@ -45,6 +46,8 @@ export default function CompanyOverviewPanel({ companyId, companyName, companies
   }, [companyId, refresh, workOn]);
 
   const open = (board?.cards ?? []).filter((c) => c.status !== "filed");
+  // Rows the Overview shows as "No documents", for the Missing documents email.
+  const missing = open.filter((c) => c.status === "no_docs").map((c) => `${c.form_label} · ${c.period_label}`);
   return (
     <div className="mb-6 space-y-6">
       <div>
@@ -57,6 +60,9 @@ export default function CompanyOverviewPanel({ companyId, companyName, companies
             </Hint>
           </h2>
           <PrivacyToggle className="ml-auto" />
+          <EmailClientButton company={{ id: companyId, registered_name: companyName }} className={BTN} preset="missing" missing={missing}>
+            Email client
+          </EmailClientButton>
           {workOn && <Link href={`/accounting/work?company=${encodeURIComponent(companyId)}`} className={BTN}>Open on the work board</Link>}
         </div>
         {error && <p className="text-sm text-[var(--alert-error-text)]">{error}</p>}

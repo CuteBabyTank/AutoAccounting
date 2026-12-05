@@ -1,5 +1,5 @@
 Delivered-To: mabuhay-cpas+abcde23456@autoaccounting.ph
-Authentication-Results: mx.autoaccounting.ph; dmarc=pass header.from=gmail.com
+Authentication-Results: mx.cloudflare.net; dmarc=pass header.from=gmail.com
 From: Juan Dela Cruz <juan@gmail.com>
 To: Mabuhay CPAs <Mabuhay-CPAs+abcde23456@autoaccounting.ph>
 Cc: Ana <ANA@example.com>

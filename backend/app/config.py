@@ -71,6 +71,8 @@ class Settings(BaseSettings):
     # routes answer 503), and the domain firms' addresses live on.
     inbound_secret: str = ""
     mail_domain: str = "autoaccounting.ph"
+    # authserv-id of the receiving server whose Authentication-Results (DMARC) we trust.
+    mail_authserv_id: str = "mx.cloudflare.net"
 
     @property
     def public_app_url(self) -> str:

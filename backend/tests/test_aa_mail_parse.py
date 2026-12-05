@@ -84,3 +84,24 @@ def test_large_inline_photo_is_read():
     assert classify_part(ParsedPart("photo.jpg", "image/jpeg", big, True, "img1")) == ("read", "")
     assert classify_part(ParsedPart("logo.jpg", "image/jpeg", b"x" * 50_000, True, "img1"))[0] == "skip_silent"
     assert classify_part(ParsedPart("a.jpg", "image/jpeg", b"x" * 100, False, None))[0] == "skip_silent"
+
+
+def _mail(*ar: str) -> bytes:
+    heads = "".join(f"Authentication-Results: {h}\r\n" for h in ar)
+    return (heads + "From: a@b.co\r\nTo: x@y.co\r\nSubject: s\r\n\r\nhi\r\n").encode()
+
+
+def test_dmarc_only_from_trusted_topmost():
+    t = "mx.cloudflare.net"
+    forged = _mail("mx.cloudflare.net; dmarc=fail header.from=b.co", "evil.example; dmarc=pass")
+    assert parse(forged, trusted_authserv=t).dmarc == "fail"
+    assert parse(_mail("evil.example; dmarc=pass"), trusted_authserv=t).dmarc == ""
+    assert parse(_mail("MX.Cloudflare.NET; spf=pass; dmarc=pass"), trusted_authserv=t).dmarc == "pass"
+    assert parse(_mail("mx.cloudflare.net; dmarc=temperror"), trusted_authserv=t).dmarc == "none"
+    assert parse(_mail(), trusted_authserv=t).dmarc == ""
+
+
+def test_safe_filename_dots():
+    assert safe_filename(".") == "attachment" and safe_filename("..") == "attachment"
+    assert safe_filename("....") == "attachment"
+    assert safe_filename(".htaccess") == "htaccess"

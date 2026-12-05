@@ -9,6 +9,7 @@ from email.parser import BytesParser
 from email.utils import getaddresses, parseaddr
 from html.parser import HTMLParser
 
+from app.config import settings
 from app.services.accounting.storage import ALLOWED_EXTS
 
 BODY_CAP = 100_000
@@ -52,7 +53,7 @@ class ParsedMail:
 
 def safe_filename(name: str) -> str:
     base = re.split(r"[\\/]", name or "")[-1]
-    base = re.sub(r"[\x00-\x1f\x7f/\\:]", "", base).strip()
+    base = re.sub(r"[\x00-\x1f\x7f/\\:]", "", base).strip().lstrip(".").strip()
     if len(base) > 120:
         stem, dot, ext = base.rpartition(".")
         if dot and 0 < len(ext) <= 10:
@@ -158,11 +159,20 @@ def _addrs(msg, header: str) -> list[str]:
     return [a.strip().lower() for _, a in getaddresses([str(v) for v in msg.get_all(header, [])]) if a.strip()]
 
 
-def _dmarc(msg) -> str:
-    for v in msg.get_all("Authentication-Results", []):
-        m = re.search(r"\bdmarc=(pass|fail|none)\b", str(v), re.I)
+def _dmarc(msg, trusted_authserv: str) -> str:
+    """DMARC result from the topmost Authentication-Results only, and only if our own receiver wrote it."""
+    headers = msg.get_all("Authentication-Results", [])
+    if not headers or not trusted_authserv:
+        return ""
+    fields = str(headers[0]).split(";")
+    authserv = fields[0].strip().split()[0].lower() if fields[0].strip() else ""
+    if authserv != trusted_authserv.strip().lower():
+        return ""
+    for resinfo in fields[1:]:
+        m = re.match(r"\s*dmarc\s*=\s*([A-Za-z]+)", resinfo)
         if m:
-            return m.group(1).lower()
+            r = m.group(1).lower()
+            return r if r in ("pass", "fail", "none") else "none"
     return ""
 
 
@@ -187,7 +197,7 @@ def _parts(msg) -> list[ParsedPart]:
     return out
 
 
-def parse(raw: bytes) -> ParsedMail:
+def parse(raw: bytes, trusted_authserv: str | None = None) -> ParsedMail:
     digest = "sha256:" + hashlib.sha256(raw).hexdigest()
     try:
         msg = BytesParser(policy=policy.default).parsebytes(raw)
@@ -205,7 +215,7 @@ def parse(raw: bytes) -> ParsedMail:
             body_text=body,
             quoted_text=quoted,
             parts=_parts(msg),
-            dmarc=_dmarc(msg),
+            dmarc=_dmarc(msg, settings.mail_authserv_id if trusted_authserv is None else trusted_authserv),
         )
     except Exception:
         return ParsedMail(message_id=digest)

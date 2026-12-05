@@ -28,6 +28,8 @@ class FirmSettingsOut(BaseModel):
     deadline_days: int
     can_edit: bool        # the firm owner (or platform admin) may change these
     can_file: bool        # this person may mark returns filed
+    mail_handle: str | None = None
+    mail_address: str | None = None   # set once client email is available
 
 
 class FirmSettingsIn(BaseModel):
@@ -36,6 +38,7 @@ class FirmSettingsIn(BaseModel):
     approve_before_close: bool | None = None
     deadline_days: int | None = Field(default=None, ge=1, le=60)
     auto_assign: bool | None = None
+    mail_handle: str | None = Field(default=None, max_length=40)
 
 
 class WorkCardOut(BaseModel):

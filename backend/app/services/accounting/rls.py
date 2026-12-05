@@ -68,5 +68,10 @@ def rls_statements() -> list[str]:
         "CREATE POLICY aa_extract_formats_admin_read ON aa_extract_formats FOR SELECT USING ("
         "EXISTS (SELECT 1 FROM users u WHERE u.role = 'admin' AND u.id = "
         "NULLIF(current_setting('app.current_user_id', true), '')::uuid))",
+        # Handles are unique across firms; routing and availability checks need to see them past RLS.
+        "CREATE OR REPLACE FUNCTION aa_firm_by_mail_handle(h text) RETURNS uuid LANGUAGE sql STABLE "
+        "SECURITY DEFINER SET search_path = public, pg_temp AS $$ "
+        "SELECT enterprise_id FROM aa_firm_settings WHERE mail_handle = h "
+        "OR mail_handle_aliases @> to_jsonb(h) LIMIT 1 $$",
     ]
     return statements

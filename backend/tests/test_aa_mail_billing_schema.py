@@ -43,6 +43,6 @@ def test_models_match_tables():
 
 
 def test_config_defaults():
-    assert settings.inbound_secret == ""
-    assert settings.mail_domain == "autoaccounting.ph"
+    assert type(settings).model_fields["inbound_secret"].default == ""
+    assert type(settings).model_fields["mail_domain"].default == "autoaccounting.ph"
     assert settings.public_app_url == settings.allowed_origins[0]

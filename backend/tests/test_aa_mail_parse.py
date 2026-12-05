@@ -77,3 +77,10 @@ def test_safe_filename():
     assert safe_filename("a\x00b\n.pdf") == "ab.pdf"
     assert safe_filename("") == "attachment" and safe_filename("///") == "attachment"
     assert len(safe_filename("x" * 300 + ".pdf")) <= 120
+
+
+def test_large_inline_photo_is_read():
+    big = b"\xff\xd8\xff\xe0" + b"x" * 70_000
+    assert classify_part(ParsedPart("photo.jpg", "image/jpeg", big, True, "img1")) == ("read", "")
+    assert classify_part(ParsedPart("logo.jpg", "image/jpeg", b"x" * 50_000, True, "img1"))[0] == "skip_silent"
+    assert classify_part(ParsedPart("a.jpg", "image/jpeg", b"x" * 100, False, None))[0] == "skip_silent"

@@ -13,6 +13,7 @@ from app.services.accounting.storage import ALLOWED_EXTS
 
 BODY_CAP = 100_000
 MIN_IMAGE_BYTES = 20_480
+INLINE_LOGO_BYTES = 61_440  # inline/cid images below this are signature logos, not client scans
 HEIC_REASON = "iPhone photo format. Ask the client to send it as a photo/JPEG."
 OFFICE_REASON = "Word and Excel files can't be read yet. Ask for a PDF."
 OTHER_REASON = "This file type can't be read."
@@ -68,13 +69,11 @@ def _ext(name: str) -> str:
 def classify_part(p: ParsedPart) -> tuple[str, str]:
     ext, ctype = _ext(p.filename), (p.content_type or "").lower()
     is_image = ctype.startswith("image/") or ext in (".png", ".jpg", ".jpeg") or ext in _HEIC_EXTS
-    if is_image and (p.inline or p.cid):
+    if is_image and (len(p.data) < MIN_IMAGE_BYTES or ((p.inline or p.cid) and len(p.data) < INLINE_LOGO_BYTES)):
         return "skip_silent", ""
     if ext in _HEIC_EXTS or ctype in _HEIC_TYPES:
         return "skip", HEIC_REASON
     if ext in ALLOWED_EXTS or ctype in _READ_TYPES:
-        if is_image and len(p.data) < MIN_IMAGE_BYTES:
-            return "skip_silent", ""
         return "read", ""
     if ext in _OFFICE_EXTS or any(k in ctype for k in _OFFICE_MARKERS):
         return "skip", OFFICE_REASON

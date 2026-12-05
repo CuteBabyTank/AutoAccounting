@@ -163,6 +163,8 @@ _ACCESS_HELP = {
     "atc": "Supplier and account ATC defaults",
     "audit": "The audit log of who changed what",
     "extract": "Read documents into a table with the firm's extract formats",
+    "mail": "Email clients, the firm inbox and reply attachments",
+    "billing": "Billing statements, schedules and payment methods",
 }
 
 

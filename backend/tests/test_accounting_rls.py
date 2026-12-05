@@ -2,6 +2,7 @@ from app.models.accounting import (
     AAAssistantAction, AAAssistantUsage, AAAccount, AAAsset, AAAtcDefault, AAAuditEvent, AABankLine, AABankReconciliation, AABankRule, AABankStatement, AABookClose, AACompany, AAContact, AAEmployee, AADocument, AAFile, AAJournalEntry, AAOutput, AAPeriod, AASupplierRule, AAUpload,
     AAWorkItem, AATask, AAFirmSettings, AANotificationState, AACoaTemplate, AAOpeningItem, AARecurringEntry, AAChecklistTemplate, AAImportBatch,
     AAExtractDraft, AAExtractFile, AAExtractFormat, AAExtractRecord, AAExtractRun,
+    AABillingSchedule, AABillingStatement, AAMailMessage, AAMailRead, AAMailThread, AAPaymentMethod,
 )
 from app.services.accounting.rls import rls_statements
 
@@ -12,7 +13,8 @@ TABLES = [m.__tablename__ for m in (AACompany, AAUpload, AAFile, AADocument, AAS
                                            AACoaTemplate, AAOpeningItem, AARecurringEntry, AAChecklistTemplate,
                                            AAImportBatch, AAAssistantUsage, AAAssistantAction,
                                            AAExtractFormat, AAExtractDraft, AAExtractRun, AAExtractFile,
-                                           AAExtractRecord)]
+                                           AAExtractRecord, AAMailThread, AAMailMessage, AAMailRead,
+                                           AABillingSchedule, AABillingStatement, AAPaymentMethod)]
 
 
 def test_every_accounting_table_is_forced_under_rls_with_one_policy():

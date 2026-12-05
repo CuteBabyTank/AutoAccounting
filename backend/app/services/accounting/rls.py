@@ -19,7 +19,8 @@ _FIRM_TABLES = ("aa_companies", "aa_uploads", "aa_files", "aa_documents", "aa_pe
                 "aa_tasks", "aa_firm_settings", "aa_notification_states", "aa_coa_templates",
                 "aa_opening_items", "aa_recurring_entries", "aa_checklist_templates", "aa_import_batches",
                 "aa_assistant_usage", "aa_assistant_actions", "aa_extract_formats", "aa_extract_drafts",
-                "aa_extract_runs", "aa_extract_files", "aa_extract_records")
+                "aa_extract_runs", "aa_extract_files", "aa_extract_records", "aa_mail_threads", "aa_mail_messages",
+                "aa_mail_reads", "aa_billing_schedules", "aa_billing_statements", "aa_payment_methods")
 _COMPANY_TABLES = ("aa_supplier_rules", "aa_atc_defaults")  # no enterprise_id: scoped through their company
 _APPEND_ONLY_TABLES = ("aa_audit_events",)  # read and insert only: nobody rewrites history
 

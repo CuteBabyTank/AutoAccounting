@@ -51,6 +51,8 @@ FEATURES: tuple[tuple[str, str, str, str], ...] = (
     ("atc", "ATC databank", "Tools", "Supplier and account ATC defaults"),
     ("audit", "Audit log", "Tools", "The company audit log"),
     ("extract", "Extract", "Tools", "The Extract tab: custom formats, field extraction and Excel export"),
+    ("mail", "Client email", "Tools", "Emailing clients, the firm inbox and reply attachments"),
+    ("billing", "Billing", "Tools", "Billing statements, schedules and the Pay Now page"),
 )
 KEYS: tuple[str, ...] = tuple(f[0] for f in FEATURES)
 LABELS: dict[str, str] = {f[0]: f[1] for f in FEATURES}

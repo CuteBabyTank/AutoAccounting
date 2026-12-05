@@ -113,6 +113,8 @@ class AAUpload(Base):
     status: Mapped[str] = mapped_column(String(30), nullable=False, default="detecting")
     total_files: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     processed_files: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # "drop" = dropped in the app; "email" = attachments of a client's email reply.
+    source: Mapped[str] = mapped_column(String(20), nullable=False, default="drop", server_default="drop")
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = _updated()
 
@@ -761,6 +763,9 @@ class AAFirmSettings(Base):
     """Firm-wide settings the firm owner sets (one row per firm; defaults when missing)."""
 
     __tablename__ = "aa_firm_settings"
+    __table_args__ = (
+        Index("uq_aa_firm_mail_handle", "mail_handle", unique=True, postgresql_where=text("mail_handle IS NOT NULL")),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     enterprise_id: Mapped[uuid.UUID] = mapped_column(
@@ -771,6 +776,16 @@ class AAFirmSettings(Base):
     auto_assign: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
     assistant_writes: Mapped[str] = mapped_column(Text, nullable=False, default="managers", server_default="managers")
     deadline_days: Mapped[int] = mapped_column(Integer, nullable=False, default=7)   # notify this many days ahead
+    # Client email: the firm's address is <mail_handle>@<mail_domain>; old handles keep working as aliases.
+    mail_handle: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    mail_handle_aliases: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
+    # Billing statements: the firm's own details and numbering.
+    billing_name: Mapped[str] = mapped_column(String(200), nullable=False, default="", server_default="")
+    billing_address: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    billing_tin: Mapped[str] = mapped_column(String(30), nullable=False, default="", server_default="")
+    statement_prefix: Mapped[str] = mapped_column(String(10), nullable=False, default="BS-", server_default="BS-")
+    next_statement_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    default_due_days: Mapped[int] = mapped_column(Integer, nullable=False, default=15, server_default="15")
     updated_at: Mapped[datetime] = _updated()
 
 
@@ -1104,3 +1119,176 @@ class AAExtractRecord(Base):
     hints: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = _updated()
+
+
+def _ent_fk():
+    return mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+
+
+def _user_fk():
+    return mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+
+class AAMailThread(Base):
+    """A conversation with a client by email (kind "statement" threads carry billing statements)."""
+
+    __tablename__ = "aa_mail_threads"
+    __table_args__ = (
+        Index("ix_aa_mail_threads_ent_last", "enterprise_id", text("last_message_at DESC")),
+        Index("ix_aa_mail_threads_company", "company_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    enterprise_id: Mapped[uuid.UUID] = _ent_fk()
+    company_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("aa_companies.id", ondelete="SET NULL"), nullable=True
+    )  # NULL = unmatched
+    kind: Mapped[str] = mapped_column(String(12), nullable=False, default="message", server_default="message")
+    subject: Mapped[str] = mapped_column(String(300), nullable=False, default="", server_default="")
+    reply_code: Mapped[str] = mapped_column(String(40), nullable=False, unique=True)
+    status: Mapped[str] = mapped_column(String(10), nullable=False, default="open", server_default="open")
+    created_by: Mapped[uuid.UUID | None] = _user_fk()  # NULL = system
+    last_message_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now)
+    last_direction: Mapped[str] = mapped_column(String(3), nullable=False, default="out", server_default="out")
+    created_at: Mapped[datetime] = _created()
+
+
+class AAMailMessage(Base):
+    """One email in a thread, in or out. Content is plain text only."""
+
+    __tablename__ = "aa_mail_messages"
+    __table_args__ = (
+        UniqueConstraint("enterprise_id", "message_id_hdr", name="uq_aa_mail_message_hdr"),
+        Index("ix_aa_mail_messages_thread_created", "thread_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    enterprise_id: Mapped[uuid.UUID] = _ent_fk()
+    thread_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("aa_mail_threads.id", ondelete="CASCADE"), nullable=False
+    )
+    direction: Mapped[str] = mapped_column(String(3), nullable=False)  # in | out
+    status: Mapped[str] = mapped_column(String(10), nullable=False)  # sent | failed | received | held
+    from_addr: Mapped[str] = mapped_column(String(320), nullable=False, default="", server_default="")
+    to_addrs: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
+    cc_addrs: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
+    subject: Mapped[str] = mapped_column(String(300), nullable=False, default="", server_default="")
+    body_text: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    quoted_text: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    message_id_hdr: Mapped[str | None] = mapped_column(String(998), nullable=True)
+    in_reply_to: Mapped[str | None] = mapped_column(String(998), nullable=True)
+    sent_by: Mapped[uuid.UUID | None] = _user_fk()
+    sender_ok: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
+    # [{name, size, type, state: read|held|skipped|added, reason?, path?, file_id?}]
+    attachments: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
+    upload_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("aa_uploads.id", ondelete="SET NULL"), nullable=True
+    )
+    ingest_state: Mapped[str] = mapped_column(String(10), nullable=False, default="none", server_default="none")
+    hold_reason: Mapped[str] = mapped_column(String(12), nullable=False, default="", server_default="")
+    eml_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    refs: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
+    error_code: Mapped[str] = mapped_column(String(40), nullable=False, default="", server_default="")
+    created_at: Mapped[datetime] = _created()
+
+
+class AAMailRead(Base):
+    """When a person last read a thread (drives unread badges and the bell)."""
+
+    __tablename__ = "aa_mail_reads"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    thread_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("aa_mail_threads.id", ondelete="CASCADE"), primary_key=True
+    )
+    enterprise_id: Mapped[uuid.UUID] = _ent_fk()
+    last_read_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now)
+
+
+class AABillingSchedule(Base):
+    """A client's recurring billing: what to bill, how often, and when it ends."""
+
+    __tablename__ = "aa_billing_schedules"
+    __table_args__ = (Index("ix_aa_billing_schedules_active_next", "active", "next_run_on"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    enterprise_id: Mapped[uuid.UUID] = _ent_fk()
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("aa_companies.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    lines: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")  # [{description, amount}]
+    add_vat: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    frequency: Mapped[str] = mapped_column(String(10), nullable=False, default="monthly")  # weekly|biweekly|monthly|quarterly|yearly
+    anchor_date: Mapped[date] = mapped_column(Date, nullable=False)
+    end_kind: Mapped[str] = mapped_column(String(6), nullable=False, default="never", server_default="never")
+    end_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    end_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    due_days: Mapped[int] = mapped_column(Integer, nullable=False, default=15, server_default="15")
+    auto_send: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
+    next_run_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    created_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    last_error: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    created_by: Mapped[uuid.UUID | None] = _user_fk()
+    created_at: Mapped[datetime] = _created()
+    updated_at: Mapped[datetime] = _updated()
+
+
+class AABillingStatement(Base):
+    """A billing statement sent to a client (not an official receipt or invoice). Totals are server-computed."""
+
+    __tablename__ = "aa_billing_statements"
+    __table_args__ = (
+        UniqueConstraint("enterprise_id", "number", name="uq_aa_billing_statement_number"),
+        UniqueConstraint("schedule_id", "issue_date", name="uq_aa_billing_statement_schedule_date"),
+        Index("ix_aa_billing_statements_ent_status", "enterprise_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    enterprise_id: Mapped[uuid.UUID] = _ent_fk()
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("aa_companies.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    schedule_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("aa_billing_schedules.id", ondelete="SET NULL"), nullable=True
+    )
+    number: Mapped[str] = mapped_column(String(30), nullable=False)
+    status: Mapped[str] = mapped_column(String(15), nullable=False, default="draft", server_default="draft")
+    issue_date: Mapped[date] = mapped_column(Date, nullable=False)
+    due_date: Mapped[date] = mapped_column(Date, nullable=False)
+    period_label: Mapped[str] = mapped_column(String(120), nullable=False, default="", server_default="")
+    lines: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
+    subtotal: Mapped[Decimal] = _money()
+    vat: Mapped[Decimal] = _money()
+    total: Mapped[Decimal] = _money()
+    pay_token: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    thread_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("aa_mail_threads.id", ondelete="SET NULL"), nullable=True
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    paid_at: Mapped[date | None] = mapped_column(Date, nullable=True)
+    paid_note: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    proof_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    proof_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    send_error: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    voided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by: Mapped[uuid.UUID | None] = _user_fk()
+    created_at: Mapped[datetime] = _created()
+
+
+class AAPaymentMethod(Base):
+    """How a firm's clients can pay a billing statement (bank details, e-wallet, QR image)."""
+
+    __tablename__ = "aa_payment_methods"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    enterprise_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    label: Mapped[str] = mapped_column(String(80), nullable=False)
+    details: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    qr_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    created_at: Mapped[datetime] = _created()

@@ -67,6 +67,17 @@ class Settings(BaseSettings):
     aws_access_key_id: str = ""
     aws_secret_access_key: str = ""
 
+    # Client email: the shared secret the Cloudflare Worker sends on inbound mail and cron ticks ("" = those
+    # routes answer 503), and the domain firms' addresses live on.
+    inbound_secret: str = ""
+    mail_domain: str = "autoaccounting.ph"
+
+    @property
+    def public_app_url(self) -> str:
+        """Where public links (Pay Now) point: the first allowed origin."""
+        origins = self.allowed_origins
+        return origins[0] if origins else ""
+
     @property
     def allowed_origins(self) -> list[str]:
         """Parse frontend_url into a list of origins, stripping trailing slashes and whitespace."""
@@ -172,6 +183,8 @@ def validate_secrets_at_startup() -> None:
         errors.append("ORIGIN_LOCK needs ORIGIN_SECRET")
     if settings.origin_secret and len(settings.origin_secret) < 32:
         errors.append("ORIGIN_SECRET must be a random value (>= 32 chars) when set")
+    if settings.inbound_secret and len(settings.inbound_secret) < 32:
+        errors.append("INBOUND_SECRET must be a random value (>= 32 chars) when set")
     if settings.enable_dev_login:
         errors.append("ENABLE_DEV_LOGIN must not be set outside development")
     if errors:

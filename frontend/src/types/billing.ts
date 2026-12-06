@@ -27,13 +27,19 @@ export interface StatementRow {
   send_error: string;
   thread_id: string | null;
   has_proof: boolean;
+  /** Download name of the proof of payment, with its extension (null when there is none). */
+  proof_name: string | null;
   overdue: boolean;
+  /** "sending": the email is with the provider right now; "unsure": it stopped mid-send and may have gone out. */
+  sending: "sending" | "unsure" | null;
 }
 
 export interface StatementList {
   total: number;
   unpaid_total: string;
   overdue_total: string;
+  /** Firm-wide drafts "Send all ready" would send (client live with an email, not mid-send), at most 100. */
+  ready_count: number;
   statements: StatementRow[];
 }
 
@@ -72,6 +78,8 @@ export interface ScheduleRow {
   auto_send: boolean;
   active: boolean;
   created_count: number;
+  /** Statement k falls on anchor step k + this (moved by a resume or a rule change; see billing-dates `rebase`). */
+  occurrence_offset: number;
   next_run_on: string | null;
   last_error: string;
   next_dates: string[];

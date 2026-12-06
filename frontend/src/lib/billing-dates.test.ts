@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { centavosText, datesLine, nextDates, nextFifth, occurrence, periodLabel, ruleProblem, toCentavos, type Rule } from "./billing-dates";
+import { centavosText, datesLine, editedOffset, nextDates, nextFifth, occurrence, periodLabel, rebase, ruleProblem, toCentavos, type Rule } from "./billing-dates";
 
 const r = (frequency: Rule["frequency"], anchor: string, over: Partial<Rule> = {}): Rule => ({
   frequency, anchor, endKind: "never", endDate: null, endCount: null, ...over,
@@ -73,5 +73,33 @@ describe("billing dates", () => {
     expect(toCentavos("")).toBeNull();
     expect(centavosText(800050)).toBe("8000.50");
     expect(centavosText(5)).toBe("0.05");
+  });
+});
+
+// Mirrors the rebase tests in backend/tests/test_aa_billing_schedule.py (Controller Ruling S).
+describe("billing date rebase", () => {
+  it("resumes after a pause with nothing back-dated", () => {
+    const rule = r("monthly", "2027-01-05");
+    const offset = rebase(rule, 2, "2027-05-20", occurrence(rule, 1));
+    expect(nextDates({ ...rule, offset }, 2, 2)).toEqual(["2027-06-05", "2027-07-05"]);
+  });
+
+  it("re-counts a changed frequency from today, never repeating the last date", () => {
+    const old = r("monthly", "2027-01-05");
+    const weekly = r("weekly", "2027-02-26");
+    const offset = editedOffset(old, weekly, 3, "2027-03-05");
+    expect(nextDates({ ...weekly, offset }, 3, 1)).toEqual(["2027-03-12"]);
+  });
+
+  it("keeps the offset when nothing changed and starts at the anchor before any statement", () => {
+    const saved = { ...r("monthly", "2027-01-05"), offset: 3 };
+    expect(editedOffset(saved, r("monthly", "2027-01-05"), 2, "2027-06-01")).toBe(3);
+    expect(editedOffset(saved, r("monthly", "2027-06-10"), 0, "2027-06-01")).toBe(0);
+  });
+
+  it("still ends after N statements made", () => {
+    const rule = r("monthly", "2027-01-05", { endKind: "count", endCount: 4 });
+    const offset = rebase(rule, 2, "2027-06-01", occurrence(rule, 1));
+    expect(nextDates({ ...rule, offset }, 2, 10)).toEqual(["2027-06-05", "2027-07-05"]);
   });
 });

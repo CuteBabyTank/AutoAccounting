@@ -179,7 +179,7 @@ export interface TaskFilters {
 
 export interface AppNotification {
   key: string;
-  kind: "deadline" | "review" | "bank" | "cwt" | "recurring" | "task_assigned" | "task_due" | "mail_reply" | "billing_ready" | "billing_failed";
+  kind: "deadline" | "review" | "bank" | "cwt" | "recurring" | "task_assigned" | "task_due" | "mail_reply" | "billing_ready" | "billing_failed" | "billing_proof";
   title: string;
   detail: string;
   company_id: string | null;

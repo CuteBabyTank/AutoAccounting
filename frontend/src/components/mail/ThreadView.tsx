@@ -68,6 +68,11 @@ function Bubble({ m, companyId, canManage, uploadOn, busy, onAdd }: {
           {mine && m.status === "failed" && (
             <span className="rounded-full bg-[var(--badge-red-bg)] px-1.5 font-medium text-[var(--badge-red-text)]">Not sent</span>
           )}
+          {mine && m.status === "sending" && (m.maybe_sent ? (
+            <span className="rounded-full bg-[var(--badge-yellow-bg)] px-1.5 font-medium text-[var(--badge-yellow-text)]">May have been sent. Check with the client</span>
+          ) : (
+            <span className="rounded-full bg-[var(--bg-secondary)] px-1.5 font-medium">Sending…</span>
+          ))}
         </div>
         <p className="whitespace-pre-wrap break-words text-sm text-[var(--text-primary)]">{m.body_text}</p>
         {m.quoted_text && (

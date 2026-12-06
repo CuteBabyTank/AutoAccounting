@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { canAddHeldFiles, holdText, plainAddress, replySubject, replyTo } from "./mail-format";
-import { parseTarget } from "./search-nav";
+import { parseTarget, targetHref } from "./search-nav";
+import type { SearchItem } from "@/types/search";
 import type { MailMessage } from "@/types/mail";
 
 const msg = (over: Partial<MailMessage>): MailMessage => ({
   id: "m", direction: "in", status: "received", from_addr: "a@b.ph", to_addrs: [], cc_addrs: [], body_text: "",
   quoted_text: null, sender_ok: true, attachments: [], ingest_state: null, hold_reason: null, upload_id: null,
-  created_at: "", sent_by_name: "", ...over,
+  created_at: "", sent_by_name: "", maybe_sent: false, ...over,
 });
 const held = { name: "a.pdf", size: 1, type: "application/pdf", state: "held" as const };
 
@@ -44,5 +45,16 @@ describe("parseTarget messages", () => {
     expect(t.ref?.view).toBe("messages");
     expect(t.threadId).toBe(id);
     expect(parseTarget(new URLSearchParams(`company=${id}&view=messages&thread=nope`)).threadId).toBeNull();
+  });
+});
+
+describe("targetHref messages", () => {
+  const id = "123e4567-e89b-42d3-a456-426614174000";
+  const item = (company_id: string | null): SearchItem => ({
+    type: "messages", id, company_id, company_name: "", title: "", subtitle: "", date: null, amount: null, matched: [], score: 0,
+  });
+  it("opens a client's thread under the company and an unmatched one in the Inbox", () => {
+    expect(targetHref(item(id))).toBe(`/accounting?company=${id}&view=messages&thread=${id}`);
+    expect(targetHref(item(null))).toBe(`/accounting/inbox?thread=${id}`);
   });
 });

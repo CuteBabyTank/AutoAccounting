@@ -10,6 +10,7 @@ import { BTN, BTN_PRIMARY, INPUT } from "@/components/work/ui";
 import { accountingApi } from "@/lib/accounting-api";
 import { apiErrorMessage } from "@/lib/accounting-format";
 import { billingApi } from "@/lib/billing-api";
+import { useFeatures } from "@/lib/features";
 import type { Company } from "@/types/accounting";
 import type { BillingSettingsOut, StatementDetail } from "@/types/billing";
 
@@ -22,6 +23,8 @@ interface Props {
 
 /** One-off statement: client, lines, due days. Saves a draft, then Preview and Send. */
 export default function StatementForm({ companyId, onClose, onChanged }: Props) {
+  const { on } = useFeatures();
+  const mailOn = on("mail");
   const [companies, setCompanies] = useState<Company[] | null>(null);
   const [settings, setSettings] = useState<BillingSettingsOut | null>(null);
   const [company, setCompany] = useState(companyId ?? "");
@@ -74,6 +77,7 @@ export default function StatementForm({ companyId, onClose, onChanged }: Props) 
       setMade(sent);
       onChanged();
       if (sent.status === "sent") onClose();
+      else if (sent.sending === "unsure") setError("It may have been sent. Check the Statements list before sending again.");
       else setError(sent.send_error || "Not sent, try again");
     } catch (e) {
       setError(apiErrorMessage(e, "Couldn't send the statement"));
@@ -89,11 +93,18 @@ export default function StatementForm({ companyId, onClose, onChanged }: Props) 
           <p className="text-sm text-[var(--text-primary)]">
             Total <span className="aa-amount font-medium">{peso(made.total)}</span>, due {made.due_date}. Saved as a draft.
           </p>
+          {!mailOn && <p className="mt-2 text-sm text-[var(--text-secondary)]">Email is switched off.</p>}
           {error && <p role="alert" className="mt-3 text-sm text-[var(--alert-error-text)]">{error}</p>}
           <div className="mt-4 flex flex-wrap justify-end gap-2">
             <button type="button" className={BTN} disabled={busy} onClick={() => preview.open(`Billing statement ${made.number}`, () => billingApi.pdf(made.id), `${made.number}.pdf`)}>Preview PDF</button>
-            <button type="button" className={BTN} disabled={busy} onClick={onClose}>Send later</button>
-            <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={send}>{busy ? "Sending…" : "Send"}</button>
+            {mailOn ? (
+              <>
+                <button type="button" className={BTN} disabled={busy} onClick={onClose}>Send later</button>
+                <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={send}>{busy ? "Sending…" : "Send"}</button>
+              </>
+            ) : (
+              <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={onClose}>Done</button>
+            )}
           </div>
         </Dialog>
         {preview.node}

@@ -26,7 +26,9 @@ function methodForm(f: { label?: string; details?: string; qr?: File | null; rem
 export const billingApi = {
   statements: (params: StatementParams = {}) => api.get<StatementList>(`${B}/statements`, { params }).then((r) => r.data),
   createStatement: (body: StatementIn) => api.post<StatementDetail>(`${B}/statements`, body).then((r) => r.data),
-  send: (id: string) => api.post<StatementDetail>(`${B}/statements/${seg(id)}/send`).then((r) => r.data),
+  /** `again`: a person's explicit "Send again" for a statement whose earlier send may have gone out. */
+  send: (id: string, again = false) =>
+    api.post<StatementDetail>(`${B}/statements/${seg(id)}/send`, null, { params: again ? { again: true } : {} }).then((r) => r.data),
   sendReady: () => api.post<{ sent: number; failed: number }>(`${B}/statements/send-ready`).then((r) => r.data),
   markPaid: (id: string, paid_on: string, note: string) =>
     api.post<StatementDetail>(`${B}/statements/${seg(id)}/paid`, { paid_on, note }).then((r) => r.data),

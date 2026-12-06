@@ -21,6 +21,7 @@ const KIND_LABEL: Record<AppNotification["kind"], string> = {
   mail_reply: "Email",
   billing_ready: "Billing",
   billing_failed: "Billing",
+  billing_proof: "Billing",
 };
 
 interface Props {
@@ -112,6 +113,7 @@ export default function NotificationBell({ variant, fadeStyle, onOpenChange }: P
           : { path: "/accounting", query: q({ company, view: "overview" }), focus: null };
       case "billing_ready":
       case "billing_failed":
+      case "billing_proof":
         return { path: "/accounting/billing", query: "", focus: null };
       case "mail_reply": {
         const thread = safeId(n.key.split(":")[1]);

@@ -1,6 +1,7 @@
 // Client-side mirror of backend compute/billing_schedule.py, for the "Next three" preview before a schedule is
 // saved. Dates are "YYYY-MM-DD" strings. Occurrence n is always counted from the anchor (never from the previous
-// clamped date), so a 31st anchor clamps to Feb 28/29 and is back on the 31st in March.
+// clamped date), so a 31st anchor clamps to Feb 28/29 and is back on the 31st in March. Statement k falls on anchor
+// step k + `offset` (moved only by `rebase`, as on the server, so a resume or a rule change never back-dates).
 import type { EndKind, Frequency } from "@/types/billing";
 
 export interface Rule {
@@ -9,6 +10,8 @@ export interface Rule {
   endKind: EndKind;
   endDate: string | null;
   endCount: number | null;
+  /** Statement k is anchor step k + offset (0 for a new schedule). */
+  offset?: number;
 }
 
 const MONTH_STEP: Partial<Record<Frequency, number>> = { monthly: 1, quarterly: 3, yearly: 12 };
@@ -27,6 +30,8 @@ export function addDaysIso(day: string, days: number): string {
 
 /** The n-th (0-based) statement date. */
 export function occurrence(rule: Rule, n: number): string {
+  n += rule.offset ?? 0;
+  if (n < 0) throw new Error("before the anchor");
   const days = DAY_STEP[rule.frequency];
   if (days) return addDaysIso(rule.anchor, days * n);
   const step = MONTH_STEP[rule.frequency];
@@ -48,6 +53,26 @@ export function nextDates(rule: Rule, createdCount = 0, n = 3): string[] {
     out.push(d);
   }
   return out;
+}
+
+/** The offset that makes statement `createdCount` the first anchor step on or after `today` and after `after`
+ *  (the last statement's date). Mirrors the server's `rebase`; `rule.offset` is ignored. */
+export function rebase(rule: Rule, createdCount: number, today: string, after: string | null = null): number {
+  const base: Rule = { ...rule, offset: 0 };
+  const floor = after !== null && after >= today ? addDaysIso(after, 1) : today;
+  for (let j = 0; j < 20000; j++) {
+    if (occurrence(base, j) >= floor) return j - createdCount;
+  }
+  return rule.offset ?? 0;
+}
+
+/** The offset after an edit, as the server's `rebased_offset`: a new frequency / first date once statements exist
+ *  restarts at the first step on or after today; with none made yet it starts at the anchor. */
+export function editedOffset(old: Rule, next: Rule, createdCount: number, today: string): number {
+  const changed = old.frequency !== next.frequency || old.anchor !== next.anchor;
+  if (!changed) return old.offset ?? 0;
+  if (createdCount === 0) return 0;
+  return rebase(next, createdCount, today, occurrence(old, createdCount - 1));
 }
 
 /** Same checks as the server's `rule_problem`; null when the rule is fine. */

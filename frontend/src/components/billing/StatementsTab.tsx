@@ -10,11 +10,10 @@ import { accountingApi } from "@/lib/accounting-api";
 import { apiErrorMessage } from "@/lib/accounting-format";
 import { billingApi } from "@/lib/billing-api";
 import { manilaToday } from "@/lib/billing-dates";
+import { useFeatures } from "@/lib/features";
 import type { StatementList, StatementRow, StatementStatus } from "@/types/billing";
 
 const PAGE = 25;
-/** The most drafts one "Send all ready" sends (the server stops at 100). */
-const SEND_READY_MAX = 100;
 const STATUS_LABEL: Record<StatementStatus, string> = {
   draft: "Draft", sent: "Sent", proof_received: "Proof received", paid: "Paid", void: "Void",
 };
@@ -29,11 +28,12 @@ interface Props {
 }
 
 export default function StatementsTab({ refreshKey, onChanged }: Props) {
+  const { on } = useFeatures();
+  const mailOn = on("mail");
   const [status, setStatus] = useState("");
   const [company, setCompany] = useState("");
   const [offset, setOffset] = useState(0);
   const [data, setData] = useState<StatementList | null>(null);
-  const [drafts, setDrafts] = useState(0);
   const [clients, setClients] = useState<{ id: string; registered_name: string }[]>([]);
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
@@ -60,7 +60,6 @@ export default function StatementsTab({ refreshKey, onChanged }: Props) {
         setError("");
       })
       .catch((e) => !cancelled && setError(apiErrorMessage(e, "Couldn't load the statements")));
-    billingApi.statements({ status: "draft", limit: 1 }).then((d) => !cancelled && setDrafts(d.total)).catch(() => undefined);
     return () => {
       cancelled = true;
     };
@@ -102,12 +101,22 @@ export default function StatementsTab({ refreshKey, onChanged }: Props) {
     }
   }
 
+  async function sendAgain(row: StatementRow) {
+    if (!(await confirmDialog({
+      title: `Send ${row.number} again?`,
+      message: "Its last send stopped part way, so the client may already have it. Check with them first, or they could get it twice.",
+      confirmLabel: "Send again",
+    }))) return;
+    await run(row, () => billingApi.send(row.id, true), "Couldn't send it");
+  }
+
   async function voidRow(row: StatementRow) {
     if (!(await confirmDialog({ title: `Void ${row.number}?`, message: "It keeps its number but can't be sent or paid.", confirmLabel: "Void", danger: true }))) return;
     await run(row, () => billingApi.voidStatement(row.id), "Couldn't void it");
   }
 
   const rows = data?.statements ?? [];
+  const drafts = data?.ready_count ?? 0;
   return (
     <div>
       <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -124,15 +133,16 @@ export default function StatementsTab({ refreshKey, onChanged }: Props) {
           <option value="">All clients</option>
           {clients.map((c) => <option key={c.id} value={c.id}>{c.registered_name}</option>)}
         </select>
-        {drafts > 0 && (confirmBulk ? (
+        {!mailOn && <span className="ml-auto text-sm text-[var(--text-secondary)]">Email is switched off.</span>}
+        {mailOn && drafts > 0 && (confirmBulk ? (
           <span className="ml-auto flex items-center gap-2 text-sm">
-            <span className="text-[var(--text-primary)]">Send {Math.min(drafts, SEND_READY_MAX)} statements to clients?</span>
+            <span className="text-[var(--text-primary)]">Send {drafts} {drafts === 1 ? "statement" : "statements"} to clients?</span>
             <button type="button" className={BTN_PRIMARY} disabled={bulk} onClick={sendAll}>Send</button>
             <button type="button" className={BTN} disabled={bulk} onClick={() => setConfirmBulk(false)}>Cancel</button>
           </span>
         ) : (
           <button type="button" className={`${BTN_PRIMARY} ml-auto`} disabled={bulk} onClick={() => setConfirmBulk(true)}>
-            {bulk ? "Sending…" : `Send all ready (${Math.min(drafts, SEND_READY_MAX)})`}
+            {bulk ? "Sending…" : `Send all ready (${drafts})`}
           </button>
         ))}
       </div>
@@ -165,13 +175,16 @@ export default function StatementsTab({ refreshKey, onChanged }: Props) {
                 </span>
                 <span className="ml-auto flex flex-wrap gap-1.5">
                   <button type="button" className={BTN} disabled={busy} onClick={() => preview.open(`Billing statement ${r.number}`, () => billingApi.pdf(r.id), `${r.number}.pdf`)}>PDF</button>
-                  {r.status === "draft" && <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={() => run(r, () => billingApi.send(r.id), "Couldn't send it")}>{r.send_error ? "Retry" : "Send"}</button>}
+                  {mailOn && r.status === "draft" && !r.sending && <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={() => run(r, () => billingApi.send(r.id), "Couldn't send it")}>{r.send_error ? "Retry" : "Send"}</button>}
+                  {mailOn && r.status === "draft" && r.sending === "unsure" && <button type="button" className={BTN} disabled={busy} onClick={() => sendAgain(r)}>Send again</button>}
                   {open && <button type="button" className={BTN} disabled={busy} onClick={() => setPaying(r)}>Mark paid</button>}
-                  {r.has_proof && <button type="button" className={BTN} disabled={busy} onClick={() => preview.open(`Proof of payment for ${r.number}`, () => billingApi.proof(r.id), `${r.number}-proof`)}>View proof</button>}
+                  {r.has_proof && <button type="button" className={BTN} disabled={busy} onClick={() => preview.open(`Proof of payment for ${r.number}`, () => billingApi.proof(r.id), r.proof_name ?? `${r.number}-proof`)}>View proof</button>}
                   {(r.status === "draft" || r.status === "sent") && <button type="button" className={BTN} disabled={busy} onClick={() => voidRow(r)}>Void</button>}
                 </span>
               </div>
-              {r.status === "draft" && r.send_error && <p className="mt-1 text-xs text-[var(--alert-error-text)]">Not sent: {r.send_error}</p>}
+              {r.status === "draft" && r.sending === "sending" && <p className="mt-1 text-xs text-[var(--text-secondary)]">Sending…</p>}
+              {r.status === "draft" && r.sending === "unsure" && <p className="mt-1 text-xs text-[var(--badge-yellow-text)]">May have been sent. Check with the client before sending it again.</p>}
+              {r.status === "draft" && !r.sending && r.send_error && <p className="mt-1 text-xs text-[var(--alert-error-text)]">Not sent: {r.send_error}</p>}
             </li>
           );
         })}

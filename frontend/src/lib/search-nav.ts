@@ -1,4 +1,5 @@
 // Where a search result opens, and the deep-link params the Documents page reads (?company=&view=&doc=…).
+import { MAIL_TARGET_EVENT } from "@/lib/focus";
 import { safeId } from "@/lib/work-api";
 import type { FolderRef } from "@/types/accounting";
 import type { SearchItem, SearchType } from "@/types/search";
@@ -103,6 +104,11 @@ export function targetHref(item: SearchItem): string {
     const company = safeId(item.company_id);
     return `/accounting/work?${query({ tab: "tasks", company })}`;
   }
+  if (item.type === "messages" && !safeId(item.company_id)) {
+    // An unmatched conversation (no client yet) lives in the firm Inbox, not under a company.
+    const thread = safeId(item.id);
+    return thread ? `/accounting/inbox?${query({ thread })}` : "/accounting/inbox";
+  }
   const q = targetQuery(item);
   return q ? `/accounting?${q}` : "/accounting";
 }
@@ -113,6 +119,9 @@ export function openResult(item: SearchItem, pathname: string, push: (href: stri
   if (pathname === "/accounting" && href.startsWith("/accounting?")) {
     window.history.replaceState(null, "", href);
     window.dispatchEvent(new CustomEvent(OPEN_TARGET_EVENT, { detail: href.slice("/accounting?".length) }));
+  } else if (pathname === "/accounting/inbox" && href.startsWith("/accounting/inbox?")) {
+    window.history.replaceState(null, "", href);
+    window.dispatchEvent(new CustomEvent(MAIL_TARGET_EVENT, { detail: href.slice("/accounting/inbox?".length) }));
   } else {
     push(href);
   }

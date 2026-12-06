@@ -27,7 +27,7 @@ export interface MailAttachment {
 export interface MailMessage {
   id: string;
   direction: "in" | "out";
-  status: "sent" | "failed" | "received" | "held";
+  status: "sending" | "sent" | "failed" | "received" | "held";
   from_addr: string;
   to_addrs: string[];
   cc_addrs: string[];
@@ -40,6 +40,8 @@ export interface MailMessage {
   upload_id: string | null;
   created_at: string;
   sent_by_name: string;
+  /** Still "sending" long after it started: the email may or may not have gone out. */
+  maybe_sent: boolean;
 }
 
 export interface ThreadRow {

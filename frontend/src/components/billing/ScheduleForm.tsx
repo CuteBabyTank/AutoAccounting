@@ -9,7 +9,7 @@ import { BTN, BTN_PRIMARY, INPUT } from "@/components/work/ui";
 import { accountingApi } from "@/lib/accounting-api";
 import { apiErrorMessage } from "@/lib/accounting-format";
 import { billingApi } from "@/lib/billing-api";
-import { datesLine, manilaToday, nextDates, nextFifth, periodLabel, ruleProblem, type Rule } from "@/lib/billing-dates";
+import { datesLine, editedOffset, manilaToday, nextDates, nextFifth, periodLabel, ruleProblem, type Rule } from "@/lib/billing-dates";
 import type { Company } from "@/types/accounting";
 import type { BillingSettingsOut, EndKind, Frequency, ScheduleRow } from "@/types/billing";
 
@@ -67,9 +67,19 @@ export default function ScheduleForm({ companyId, schedule, onClose, onSaved }: 
   const cleaned = cleanLines(lines);
   const dueNum = Number(due);
   const dueOk = due.trim() !== "" && Number.isInteger(dueNum) && dueNum >= 0 && dueNum <= 120;
-  const preview = useMemo(() => (anchor && !problem ? nextDates(rule, schedule?.created_count ?? 0, 3) : []),
+  const preview = useMemo(() => {
+    if (!anchor || problem) return [];
+    if (!schedule) return nextDates(rule, 0, 3);
+    // As the server will save it: a new frequency / first date after statements exist restarts from today.
+    const saved: Rule = {
+      frequency: schedule.frequency, anchor: schedule.anchor_date, endKind: schedule.end_kind, endDate: schedule.end_date,
+      endCount: schedule.end_count, offset: schedule.occurrence_offset,
+    };
+    const offset = editedOffset(saved, rule, schedule.created_count, manilaToday());
+    return nextDates({ ...rule, offset }, schedule.created_count, 3);
+  },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [frequency, anchor, endKind, endDate, endCount, problem, schedule?.created_count]);
+    [frequency, anchor, endKind, endDate, endCount, problem, schedule]);
   const canSave = !busy && !needsDetails && !!company && !!cleaned && !!anchor && dueOk && !problem;
 
   async function save() {

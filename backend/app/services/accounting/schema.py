@@ -54,6 +54,8 @@ def column_statements() -> list[str]:
         "ALTER TABLE aa_firm_settings ADD COLUMN IF NOT EXISTS statement_prefix VARCHAR(10) NOT NULL DEFAULT 'BS-'",
         "ALTER TABLE aa_firm_settings ADD COLUMN IF NOT EXISTS next_statement_no INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE aa_firm_settings ADD COLUMN IF NOT EXISTS default_due_days INTEGER NOT NULL DEFAULT 15",
+        "ALTER TABLE aa_billing_statements ADD COLUMN IF NOT EXISTS sending_at TIMESTAMPTZ",
+        "ALTER TABLE aa_billing_schedules ADD COLUMN IF NOT EXISTS occurrence_offset INTEGER NOT NULL DEFAULT 0",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_aa_firm_mail_handle ON aa_firm_settings (mail_handle) "
         "WHERE mail_handle IS NOT NULL",
         "ALTER TABLE aa_uploads ADD COLUMN IF NOT EXISTS source VARCHAR(20) NOT NULL DEFAULT 'drop'",

@@ -30,7 +30,7 @@ def _stmt(**kw):
         lines=[{"description": "Accounting services January 2027", "amount": "8000.00"}],
         subtotal=Decimal("8000.00"), vat=Decimal("960.00"), total=Decimal("8960.00"), pay_token="tok",
         thread_id=None, sent_at=None, paid_at=None, paid_note="", proof_path=None, proof_at=None, send_error="",
-        voided_at=None, created_by=None, created_at=datetime.now(timezone.utc))
+        voided_at=None, sending_at=None, created_by=None, created_at=datetime.now(timezone.utc))
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -152,15 +152,19 @@ def test_pdf_many_lines_and_methods_spill_onto_pages():
 # --- send -----------------------------------------------------------------------------------------------------
 
 class FakeDB:
-    def __init__(self):
+    def __init__(self, events=None):
         self.added = []
         self.flushes = 0
+        self.events = events if events is not None else []
 
     def add(self, row):
         self.added.append(row)
 
     async def flush(self):
         self.flushes += 1
+
+    async def commit(self):
+        self.events.append("commit")
 
 
 def _company_row(**kw):
@@ -172,37 +176,56 @@ def _company_row(**kw):
 
 @pytest.fixture
 def sending(monkeypatch):
-    state = SimpleNamespace(company=_company_row(), calls=[])
+    """The outbox stubbed: queue records the call (as the real one stores a "sending" message), deliver answers
+    with ``state.error`` (None = accepted), and the statement re-lock returns the same row."""
+    state = SimpleNamespace(company=_company_row(), calls=[], error=None, events=[], stmt=None)
     monkeypatch.setattr(statements, "_company", AsyncMock(side_effect=lambda db, s: state.company))
     monkeypatch.setattr(statements, "firm_details", AsyncMock(return_value=_firm()))
     monkeypatch.setattr(statements, "payment_methods", AsyncMock(return_value=[]))
     monkeypatch.setattr(statements, "_thread", AsyncMock(return_value=None))
     monkeypatch.setattr(audit, "record", lambda *a, **k: None)
 
-    async def send_to_company(db, **kw):
+    async def queue_to_company(db, **kw):
         state.calls.append(kw)
-        thread = SimpleNamespace(id=uuid.uuid4())
-        return thread, SimpleNamespace(status=state.__dict__.get("msg_status", "sent"), error_code="Throttling")
+        state.events.append("queue")
+        thread = SimpleNamespace(id=uuid.uuid4(), status="open", last_message_at=None, last_direction="out")
+        msg = SimpleNamespace(status="sending", error_code="")
+        return outbox.Outgoing(thread=thread, msg=msg, raw=b"raw", recipients=[kw["to"]])
 
-    monkeypatch.setattr(outbox, "send_to_company", send_to_company)
+    async def deliver(out):
+        state.events.append(("deliver", out.msg.status, state.stmt.sending_at is not None if state.stmt else None))
+        return state.error
+
+    async def lock(db, ent, sid):
+        state.events.append("lock")
+        return state.stmt
+
+    monkeypatch.setattr(outbox, "queue_to_company", queue_to_company)
+    monkeypatch.setattr(outbox, "deliver", deliver)
+    monkeypatch.setattr(statements, "lock", lock)
     return state
+
+
+def _send(sending, stmt, **kw):
+    sending.stmt = stmt
+    asyncio.run(statements.send(FakeDB(sending.events), stmt, user=None, **kw))
 
 
 def test_send_refuses_without_email(sending):
     sending.company = _company_row(email="")
     stmt = _stmt()
     with pytest.raises(ValueError, match="email"):
-        asyncio.run(statements.send(FakeDB(), stmt, user=None))
-    assert stmt.status == "draft" and sending.calls == []
+        _send(sending, stmt)
+    assert stmt.status == "draft" and sending.calls == [] and stmt.sending_at is None
 
 
 def test_send_refuses_archived_or_not_draft(sending):
     sending.company = _company_row(archived_at=datetime.now(timezone.utc))
     with pytest.raises(ValueError, match="archived"):
-        asyncio.run(statements.send(FakeDB(), _stmt(), user=None))
+        _send(sending, _stmt())
     sending.company = _company_row()
     with pytest.raises(ValueError):
-        asyncio.run(statements.send(FakeDB(), _stmt(status="sent"), user=None))
+        _send(sending, _stmt(status="sent"))
     assert sending.calls == []
 
 
@@ -210,7 +233,7 @@ def test_send_emails_pdf_and_marks_sent(sending, monkeypatch):
     from app.config import settings
     monkeypatch.setattr(type(settings), "public_app_url", property(lambda self: "https://app.example"))
     stmt = _stmt()
-    asyncio.run(statements.send(FakeDB(), stmt, user=None))
+    _send(sending, stmt)
     call = sending.calls[0]
     assert call["kind"] == "statement" and call["to"] == "ap@mabuhay.ph" and call["cc"] == []
     assert call["subject"] == "Billing statement BS-0001 · January 2027"
@@ -219,15 +242,73 @@ def test_send_emails_pdf_and_marks_sent(sending, monkeypatch):
     (name, mime, data), = call["attachments"]
     assert name == "BS-0001.pdf" and mime == "application/pdf" and data.startswith(b"%PDF")
     assert stmt.status == "sent" and stmt.sent_at is not None and stmt.thread_id is not None
-    assert stmt.send_error == ""
+    assert stmt.send_error == "" and stmt.sending_at is None
+
+
+def test_send_commits_sending_before_the_provider_call(sending):
+    """The message (status "sending") and the statement's sending mark are committed before the provider sees
+    anything, and the answer is recorded under a fresh lock afterwards."""
+    _send(sending, _stmt())
+    assert sending.events == ["queue", "commit", ("deliver", "sending", True), "lock"]
 
 
 def test_send_failure_leaves_draft_with_error(sending):
-    sending.msg_status = "failed"
+    sending.error = "Throttling"
     stmt = _stmt()
-    asyncio.run(statements.send(FakeDB(), stmt, user=None))
-    assert stmt.status == "draft" and stmt.sent_at is None
-    assert stmt.send_error and stmt.thread_id is not None    # a retry continues the same thread
+    _send(sending, stmt)
+    assert stmt.status == "draft" and stmt.sent_at is None and stmt.sending_at is None
+    assert "Throttling" in stmt.send_error and stmt.thread_id is not None    # a retry continues the same thread
+
+
+def test_sending_statement_is_never_resent_automatically(sending):
+    now = datetime.now(timezone.utc)
+    fresh = _stmt(sending_at=now)
+    with pytest.raises(ValueError, match="right now"):
+        _send(sending, fresh)
+    with pytest.raises(ValueError, match="right now"):
+        _send(sending, fresh, again=True)            # still in flight: not even by hand
+    stale = _stmt(sending_at=now - outbox.SENDING_STALE)
+    assert statements.send_state(stale) == "unsure" and statements.send_state(fresh) == "sending"
+    with pytest.raises(ValueError, match="may already have been sent"):
+        _send(sending, stale)
+    assert sending.calls == []
+    _send(sending, stale, again=True)                # a manager's explicit Send again
+    assert stale.status == "sent" and stale.sending_at is None
+
+
+def test_answer_for_a_statement_voided_meanwhile_only_settles_the_message(sending):
+    stmt = _stmt()
+    sending.stmt = stmt
+    out = asyncio.run(statements.begin_send(FakeDB(), stmt, user=None))
+    stmt.status = "void"
+    statements.finish_send(FakeDB(), stmt, out, None, user=None)
+    assert out.msg.status == "sent" and stmt.status == "void"
+
+
+def test_outbox_deliver_and_settle(monkeypatch):
+    from app.services import email_service
+    thread = SimpleNamespace(id=uuid.uuid4(), status="closed", last_message_at=None, last_direction="in")
+    out = outbox.Outgoing(thread=thread, msg=SimpleNamespace(status="sending", error_code=""), raw=b"x",
+                          recipients=["a@b.ph"])
+
+    async def refuse(raw, *, to):
+        raise email_service.EmailSendError("ses refused code=Throttling")
+
+    monkeypatch.setattr(email_service, "send_raw", refuse)
+    code = asyncio.run(outbox.deliver(out))
+    assert code == "Throttling"
+    outbox.settle(out, code)
+    assert out.msg.status == "failed" and out.msg.error_code == "Throttling" and thread.status == "closed"
+
+    async def boom(raw, *, to):
+        raise OSError("socket")
+
+    monkeypatch.setattr(email_service, "send_raw", boom)
+    assert asyncio.run(outbox.deliver(out)) == "send_failed"
+    monkeypatch.setattr(email_service, "send_raw", AsyncMock())
+    assert asyncio.run(outbox.deliver(out)) is None
+    outbox.settle(out, None)
+    assert out.msg.status == "sent" and thread.status == "open" and thread.last_direction == "out"
 
 
 # --- routes ---------------------------------------------------------------------------------------------------
@@ -414,9 +495,6 @@ def test_send_ready_survives_unexpected_errors(monkeypatch):
     class DB:
         commits = rollbacks = 0
 
-        async def execute(self, *_):
-            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: ids))
-
         async def commit(self):
             DB.commits += 1
 
@@ -425,6 +503,7 @@ def test_send_ready_survives_unexpected_errors(monkeypatch):
 
     monkeypatch.setattr(b, "_mail_ready", AsyncMock())
     monkeypatch.setattr(b, "_send_one", send_one)
+    monkeypatch.setattr(b.statements, "sendable_drafts", AsyncMock(return_value=[(i, "") for i in ids]))
     owner = SimpleNamespace(id=FIRM, role=UserRole.ENTERPRISE, enterprise_id=None)
     assert asyncio.run(b.send_ready(owner, DB())) == {"sent": 1, "failed": 2}
     assert DB.rollbacks == 2
@@ -434,3 +513,56 @@ def test_billing_settings_audit_entity():
     from app.routers import accounting_audit
     assert "billing_settings" in audit.ENTITIES
     assert accounting_audit.ENTITY_AREA["billing_settings"] == "billing"
+
+
+def test_sendable_drafts_skip_clients_a_send_refuses():
+    """Archived clients and mid-send drafts are filtered in SQL; a missing / invalid email here, so the ready
+    count and "Send all ready" are the same set."""
+    good, blank, bad = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    seen = {}
+
+    class DB:
+        async def execute(self, q):
+            seen["sql"] = str(q)
+            return SimpleNamespace(all=lambda: [(good, "", "ap@client.ph"), (blank, "", ""), (bad, "x", "not-an-email")])
+
+    assert asyncio.run(statements.sendable_drafts(DB(), FIRM)) == [(good, "")]
+    assert "aa_companies.archived_at IS NULL" in seen["sql"] and "sending_at IS NULL" in seen["sql"]
+
+
+def test_billing_sends_need_the_mail_area(monkeypatch):
+    from app.routers import accounting_billing as b
+    manager = SimpleNamespace(id=uuid.uuid4(), role=UserRole.MANAGER, enterprise_id=FIRM, access=None)
+    seen = []
+
+    async def require_area(db, user, key):
+        seen.append(key)
+        raise HTTPException(503, features.off_message(key))
+
+    monkeypatch.setattr(b.features, "require_area", require_area)
+    for call in (lambda: b.send_ready(manager, None), lambda: b.send_statement(uuid.uuid4(), False, manager, None)):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(call())
+        assert e.value.status_code == 503
+    assert seen == ["mail", "mail"]
+
+
+def test_mail_area_refusals_split_maintenance_and_personal_access(monkeypatch):
+    manager = SimpleNamespace(id=uuid.uuid4(), role=UserRole.MANAGER, enterprise_id=FIRM,
+                              access={"off": ["mail"]})
+    on = {k[0]: True for k in features.FEATURES}
+    monkeypatch.setattr(features, "firm_effective_for", AsyncMock(return_value=on))
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(features.require_area(None, manager, "mail"))
+    assert e.value.status_code == 403 and "Ask your firm owner" in e.value.detail
+    monkeypatch.setattr(features, "firm_effective_for", AsyncMock(return_value={**on, "mail": False}))
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(features.require_area(None, manager, "mail"))
+    assert e.value.status_code == 503
+
+
+def test_proof_download_name_keeps_the_extension():
+    from app.routers.accounting_billing import proof_name
+    assert proof_name(_stmt(proof_path="billing/x/proof.JPG")) == "BS-0001-proof.jpg"
+    assert proof_name(_stmt(proof_path="billing/x/proof.pdf")) == "BS-0001-proof.pdf"
+    assert proof_name(_stmt(proof_path=None)) is None

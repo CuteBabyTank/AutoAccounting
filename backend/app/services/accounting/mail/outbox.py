@@ -1,14 +1,21 @@
 """Sending one email to a client company: the shared path behind the Messages composer and billing statements.
 
 The caller has already checked the company belongs to the firm and validated the recipients (``recipients``).
-This builds the MIME message, applies the recipient limiters (per person and per firm, all or nothing), creates the
-thread when there is none, stores the outgoing message (``sent`` or ``failed``) and audits it. It never commits.
-A provider failure is not raised: the message is stored ``failed`` with the provider's code, so the caller decides.
+Sending is three steps so that nothing goes out unrecorded:
+
+1. ``queue_to_company`` builds the MIME message, applies the recipient limiters (per person and per firm, all or
+   nothing), creates the thread when there is none, stores the outgoing message as ``sending`` and audits it.
+2. The caller COMMITS, then ``deliver`` hands the message to the provider (no database work, no locks held).
+3. ``settle`` marks the message ``sent`` or ``failed`` (with the provider's code) and the caller commits again.
+
+A crash between 2 and 3 leaves the message ``sending``: after ``SENDING_STALE`` it reads "may have been sent", and
+nothing re-sends it on its own.
 """
 
 import logging
 import uuid
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,6 +33,24 @@ logger = logging.getLogger(__name__)
 
 LIMIT_MESSAGE = "You've reached the email limit for now. Try again later."
 EMAIL_OFF = "Email isn't set up yet."
+# A message (or statement) still "sending" after this may or may not have reached the provider.
+SENDING_STALE = timedelta(minutes=10)
+
+
+def is_stale(started: datetime | None, now: datetime | None = None) -> bool:
+    """True when a send that started at ``started`` has been in flight too long to still be running."""
+    if started is None:
+        return False
+    return (now or datetime.now(timezone.utc)) - started >= SENDING_STALE
+
+
+@dataclass
+class Outgoing:
+    """A queued message: stored as ``sending`` (and committed by the caller) before ``deliver`` sends it."""
+    thread: AAMailThread
+    msg: AAMailMessage
+    raw: bytes
+    recipients: list[str]
 
 
 class OutboxError(Exception):
@@ -73,12 +98,15 @@ def _take_allowance(user: User | None, ent: uuid.UUID, n: int) -> None:
         raise OutboxError(429, LIMIT_MESSAGE)
 
 
-async def send_to_company(db: AsyncSession, *, ent: uuid.UUID, company: AACompany, user: User | None, to: str,
-                          cc: list[str], subject: str, body: str, thread: AAMailThread | None = None,
-                          kind: str = "message", refs: list[dict] | None = None,
-                          attachments: list[tuple[str, str, bytes]] | None = None,
-                          audit_label: str = "Email to client") -> tuple[AAMailThread, AAMailMessage]:
-    """Send ``body`` to ``to`` (+ ``cc``) on ``thread`` (or a new one of ``kind``). Returns (thread, message)."""
+async def queue_to_company(db: AsyncSession, *, ent: uuid.UUID, company: AACompany, user: User | None, to: str,
+                           cc: list[str], subject: str, body: str, thread: AAMailThread | None = None,
+                           kind: str = "message", refs: list[dict] | None = None,
+                           attachments: list[tuple[str, str, bytes]] | None = None,
+                           audit_label: str = "Email to client") -> Outgoing:
+    """Store ``body`` to ``to`` (+ ``cc``) as a ``sending`` message on ``thread`` (or a new one of ``kind``).
+
+    Nothing is sent yet: the caller commits, then calls ``deliver`` and ``settle``. Never commits.
+    """
     if not email_service.ready():
         raise OutboxError(503, EMAIL_OFF)
     if "\r" in subject or "\n" in subject:
@@ -117,23 +145,40 @@ async def send_to_company(db: AsyncSession, *, ent: uuid.UUID, company: AACompan
     hdr = f"<{message_id}@{settings.mail_domain}>"
     files = [{"name": name, "size": len(data), "type": mime, "state": "sent"} for name, mime, data in attachments or []]
     msg = AAMailMessage(
-        enterprise_id=ent, thread_id=thread.id, direction="out", status="sent",
+        enterprise_id=ent, thread_id=thread.id, direction="out", status="sending",
         from_addr=address(handle), to_addrs=[to], cc_addrs=cc, subject=subject, body_text=body,
         message_id_hdr=hdr, in_reply_to=references[-1] if references else None,
         sent_by=user.id if user else None, refs=refs or [], attachments=files)
-    try:
-        await email_service.send_raw(raw, to=[to, *cc])
-    except (email_service.EmailSendError, RuntimeError) as exc:
-        msg.status = "failed"
-        msg.error_code = str(exc).rsplit("code=", 1)[-1][:40] if "code=" in str(exc) else "send_failed"
-        logger.warning("mail_send_failed thread=%s code=%s", thread.id, msg.error_code)
     db.add(msg)
-    if msg.status == "sent":
-        thread.last_message_at, thread.last_direction = now, "out"
-        if thread.status == "closed":
-            thread.status = "open"
     await db.flush()
     audit.record(db, ent=ent, company_id=company.id, user=user, entity="mail_message", entity_id=msg.id,
                  action="send", before=None, after={"thread": str(thread.id), "to_count": 1 + len(cc)},
                  label=audit_label)
-    return thread, msg
+    return Outgoing(thread=thread, msg=msg, raw=raw, recipients=[to, *cc])
+
+
+async def deliver(out: Outgoing) -> str | None:
+    """Hand a committed ``sending`` message to the provider. None when it was accepted, else the error code.
+
+    Only the provider call happens here (no database work), so no lock is held during the network I/O.
+    """
+    try:
+        await email_service.send_raw(out.raw, to=out.recipients)
+    except Exception as exc:   # any failure of the provider call means it didn't go out
+        text = str(exc) if isinstance(exc, (email_service.EmailSendError, RuntimeError)) else ""
+        code = text.rsplit("code=", 1)[-1][:40] if "code=" in text else "send_failed"
+        logger.warning("mail_send_failed thread=%s code=%s error=%s", out.thread.id, code, type(exc).__name__)
+        return code
+    return None
+
+
+def settle(out: Outgoing, error: str | None) -> None:
+    """Record the provider's answer on the message (and the thread when it went out). The caller commits."""
+    msg, thread = out.msg, out.thread
+    if error is None:
+        msg.status, msg.error_code = "sent", ""
+        thread.last_message_at, thread.last_direction = datetime.now(timezone.utc), "out"
+        if thread.status == "closed":
+            thread.status = "open"
+    else:
+        msg.status, msg.error_code = "failed", error[:40]

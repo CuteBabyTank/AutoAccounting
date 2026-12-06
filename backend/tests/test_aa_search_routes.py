@@ -11,6 +11,7 @@ from app.routers.accounting_search import (
     GROUP_TYPES, Filters, bank_line_item, bank_query, company_query, contact_item, contact_query, document_item,
     document_query, groups_for, journal_item, journal_query, rank, task_query,
 )
+from app.models.user import UserRole
 from app.services.accounting.search import parse_query
 
 TODAY = date(2026, 10, 18)
@@ -150,8 +151,28 @@ def test_messages_group_is_mail_area_and_firm_scoped():
     from app.routers.accounting_search import GROUP_AREA, messages_query
     assert GROUP_AREA["messages"] == "mail"
     ent = _uuid.uuid4()
-    sql = str(messages_query(ent, parse_query("juan@client.ph", date(2026, 12, 5)), Filters(), 5).compile(
-        compile_kwargs={"literal_binds": True}))
-    assert ent.hex in sql.replace("-", "") and "aa_mail_messages" in sql and "from_addr" in sql
+    compiled = messages_query(ent, parse_query("juan@client.ph", date(2026, 12, 5)), Filters(), 5).compile(
+        dialect=postgresql.dialect())
+    sql = str(compiled)
+    assert ent in compiled.params.values() and "aa_mail_messages" in sql and "from_addr" in sql
+    # an address finds outbound mail by its To as well as inbound mail by its From
+    assert "to_addrs @>" in sql and ["juan@client.ph"] in compiled.params.values()
     plain = str(messages_query(ent, parse_query("2307 reply", date(2026, 12, 5)), Filters(), 5))
     assert "aa_mail_messages" not in plain and "subject" in plain
+
+
+def test_statement_threads_hidden_from_search_without_billing():
+    import uuid as _uuid
+    from app.routers.accounting_mail import sees_statements
+    from app.routers.accounting_search import messages_query
+    ent = _uuid.uuid4()
+    q = parse_query("statement", date(2026, 12, 5))
+    hidden = messages_query(ent, q, Filters(), 5).compile(dialect=postgresql.dialect())
+    assert "aa_mail_threads.kind !=" in str(hidden) and "statement" in hidden.params.values()
+    shown = str(messages_query(ent, q, Filters(statements=True), 5).compile(dialect=postgresql.dialect()))
+    assert "aa_mail_threads.kind !=" not in shown
+    on = {"billing": True}
+    assert sees_statements(SimpleNamespace(role=UserRole.MANAGER), on)
+    assert sees_statements(SimpleNamespace(role=UserRole.ENTERPRISE), on)
+    assert not sees_statements(SimpleNamespace(role=UserRole.EMPLOYEE), on)
+    assert not sees_statements(SimpleNamespace(role=UserRole.MANAGER), {"billing": False})

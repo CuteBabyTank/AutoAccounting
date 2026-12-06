@@ -40,7 +40,7 @@ CURRENCY = pdf.CURRENCY
 STATUSES = ("draft", "sent", "proof_received", "paid", "void")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 AUDIT_FIELDS = ("number", "status", "issue_date", "due_date", "period_label", "total", "sent_at", "thread_id",
-           "send_error", "paid_at", "paid_note", "voided_at")
+           "send_error", "sending_at", "paid_at", "paid_note", "voided_at")
 
 
 def today() -> date:
@@ -209,14 +209,29 @@ def email_body(stmt: AABillingStatement, firm_name: str, company_name: str) -> s
             f"{not_official_line(firm_name)}")
 
 
-async def send(db: AsyncSession, stmt: AABillingStatement, *, user: User | None) -> None:
-    """Email a draft to its client with the PDF attached. A provider failure keeps it a draft with ``send_error``.
+def send_state(stmt: AABillingStatement, now: datetime | None = None) -> str | None:
+    """None, "sending" (in flight) or "unsure" (in flight too long: the email may have gone out)."""
+    if stmt.sending_at is None:
+        return None
+    return "unsure" if outbox.is_stale(stmt.sending_at, now) else "sending"
 
-    Raises ValueError (not a draft, no client email, client archived) or outbox.OutboxError (email off, limits).
-    The caller holds the statement row lock and commits.
+
+async def begin_send(db: AsyncSession, stmt: AABillingStatement, *, user: User | None,
+                     again: bool = False) -> outbox.Outgoing:
+    """Queue a draft's email (PDF attached) and mark the statement as sending. The caller holds the statement row
+    lock and must COMMIT before ``outbox.deliver``, then call ``finish_send``.
+
+    A statement already marked sending is refused unless ``again`` (a person's explicit "Send again") and the
+    earlier attempt is stale. Raises ValueError (not a draft, sending, no client email, client archived) or
+    outbox.OutboxError (email off, limits); nothing is stored then.
     """
     if stmt.status != "draft":
         raise ValueError("Only a draft can be sent.")
+    state = send_state(stmt)
+    if state == "sending":
+        raise ValueError("This statement is being sent right now.")
+    if state == "unsure" and not again:
+        raise ValueError("This statement may already have been sent. Check with the client, then use Send again.")
     company = await _company(db, stmt)
     if company is None:
         raise ValueError("Company not found")
@@ -228,19 +243,63 @@ async def send(db: AsyncSession, stmt: AABillingStatement, *, user: User | None)
     firm = await firm_details(db, stmt.enterprise_id)
     methods = await payment_methods(db, stmt.enterprise_id)
     data = await asyncio.to_thread(pdf.render_statement, stmt, firm, company_details(company), methods)
-    before = audit.snapshot(stmt, AUDIT_FIELDS)
-    thread, msg = await outbox.send_to_company(
+    out = await outbox.queue_to_company(
         db, ent=stmt.enterprise_id, company=company, user=user, to=to, cc=[],
         subject=f"Billing statement {stmt.number} · {stmt.period_label}",
         body=email_body(stmt, firm["name"], company.registered_name), thread=await _thread(db, stmt),
         kind="statement", attachments=[(f"{stmt.number}.pdf", "application/pdf", data)],
         audit_label=f"Billing statement {stmt.number} emailed")
-    stmt.thread_id = thread.id
-    if msg.status == "sent":
+    stmt.thread_id = out.thread.id
+    stmt.sending_at = datetime.now(timezone.utc)
+    return out
+
+
+def finish_send(db: AsyncSession, stmt: AABillingStatement | None, out: outbox.Outgoing, error: str | None, *,
+                user: User | None) -> None:
+    """Record the provider's answer: the message, and the statement (re-locked by the caller) when it is still the
+    draft that was sent. A provider failure keeps it a draft with ``send_error``. The caller commits."""
+    outbox.settle(out, error)
+    if stmt is None or stmt.status != "draft":
+        return
+    before = audit.snapshot(stmt, AUDIT_FIELDS)
+    stmt.sending_at = None
+    if error is None:
         stmt.status, stmt.sent_at, stmt.send_error = "sent", datetime.now(timezone.utc), ""
     else:
-        stmt.send_error = f"The email didn't go out ({msg.error_code or 'send failed'}). Try again later."
+        stmt.send_error = f"The email didn't go out ({error or 'send failed'}). Try again later."
         logger.warning("billing_send_failed statement=%s", stmt.id)
     audit.record(db, ent=stmt.enterprise_id, company_id=stmt.company_id, user=user, entity="billing_statement",
                  entity_id=stmt.id, action="send", before=before, after=audit.snapshot(stmt, AUDIT_FIELDS),
                  label=f"Billing statement {stmt.number}")
+
+
+async def lock(db: AsyncSession, ent: uuid.UUID, statement_id: uuid.UUID) -> AABillingStatement | None:
+    return (await db.execute(select(AABillingStatement).where(
+        AABillingStatement.id == statement_id, AABillingStatement.enterprise_id == ent
+    ).with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
+
+
+async def send(db: AsyncSession, stmt: AABillingStatement, *, user: User | None, again: bool = False) -> None:
+    """Email a draft: queue it, COMMIT, hand it to the provider, re-lock the statement, record the answer.
+
+    The caller holds the statement row lock on entry and commits afterwards. Refusals (ValueError /
+    outbox.OutboxError) are raised before anything is stored. A failure while recording the answer leaves the
+    statement "sending" (shown as "may have been sent" once stale), never a silent re-send.
+    """
+    out = await begin_send(db, stmt, user=user, again=again)
+    await db.commit()   # the message and the statement's sending mark exist before the provider sees anything
+    error = await outbox.deliver(out)
+    finish_send(db, await lock(db, stmt.enterprise_id, stmt.id), out, error, user=user)
+
+
+async def sendable_drafts(db: AsyncSession, ent: uuid.UUID) -> list[tuple[uuid.UUID, str]]:
+    """(id, send_error) of the drafts a send would accept: not mid-send, client live with a valid email.
+
+    Shared by "Send all ready", its count on the page and the bell, so the count is what gets sent.
+    """
+    rows = (await db.execute(select(AABillingStatement.id, AABillingStatement.send_error, AACompany.email).join(
+        AACompany, (AACompany.id == AABillingStatement.company_id) & (AACompany.enterprise_id == ent)
+    ).where(AABillingStatement.enterprise_id == ent, AABillingStatement.status == "draft",
+            AABillingStatement.sending_at.is_(None), AACompany.archived_at.is_(None)).order_by(
+        AABillingStatement.issue_date, AABillingStatement.number))).all()
+    return [(sid, err) for sid, err, email in rows if compose.valid_address(email or "") is not None]

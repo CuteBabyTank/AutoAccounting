@@ -436,17 +436,20 @@ async def _recurring_due(db: AsyncSession, ent: uuid.UUID, names: dict[str, str]
 
 async def _unread_mail(db: AsyncSession, user: User, ent: uuid.UUID) -> list[dict] | None:
     """Open threads whose newest message is a client reply the person hasn't read (None without the mail area)."""
+    from app.routers.accounting_mail import sees_statements
     from app.services import features
-    if not (await features.effective_for(db, user)).get("mail", False):
+    enabled = await features.effective_for(db, user)
+    if not enabled.get("mail", False):
         return None
     t = AAMailThread
+    hide = [] if sees_statements(user, enabled) else [t.kind != "statement"]
     last_in = (select(AAMailMessage.id).where(AAMailMessage.thread_id == t.id, AAMailMessage.direction == "in")
                .order_by(AAMailMessage.created_at.desc()).limit(1).scalar_subquery())
     rows = (await db.execute(
         select(t, AACompany.registered_name, last_in)
         .outerjoin(AACompany, and_(AACompany.id == t.company_id, AACompany.enterprise_id == ent))
         .outerjoin(AAMailRead, and_(AAMailRead.thread_id == t.id, AAMailRead.user_id == user.id))
-        .where(t.enterprise_id == ent, t.status == "open", t.last_direction == "in",
+        .where(t.enterprise_id == ent, t.status == "open", t.last_direction == "in", *hide,
                or_(AAMailRead.last_read_at.is_(None), AAMailRead.last_read_at < t.last_message_at))
         .order_by(t.last_message_at.desc()).limit(20))).all()
     return [{"thread_id": str(th.id), "company_id": str(th.company_id) if th.company_id else None,
@@ -455,15 +458,19 @@ async def _unread_mail(db: AsyncSession, user: User, ent: uuid.UUID) -> list[dic
 
 
 async def _billing_counts(db: AsyncSession, user: User, ent: uuid.UUID) -> dict | None:
-    """Draft statements and drafts whose send failed, for owners / managers with the billing area (else None)."""
+    """Drafts a send would accept (ready, or failed before), and statements with a proof of payment to check, for
+    owners / managers with the billing area (else None). Drafts a send always refuses (client archived / no email,
+    or mid-send) aren't counted, so the count is what "Send all ready" sends."""
     from app.models.accounting import AABillingStatement as S
     from app.services import features
+    from app.services.accounting.billing.statements import sendable_drafts
     if user.role not in MANAGER_ROLES or not (await features.effective_for(db, user)).get("billing", False):
         return None
-    ready, failed = (await db.execute(select(
-        func.count().filter(S.send_error == ""), func.count().filter(S.send_error != "")).where(
-            S.enterprise_id == ent, S.status == "draft"))).one()
-    return {"ready": ready, "failed": failed}
+    drafts = await sendable_drafts(db, ent)
+    proofs = (await db.execute(select(func.count()).select_from(S).where(
+        S.enterprise_id == ent, S.status == "proof_received"))).scalar_one()
+    return {"ready": sum(1 for _, err in drafts if not err), "failed": sum(1 for _, err in drafts if err),
+            "proof": proofs}
 
 
 async def _notifications(db: AsyncSession, user: User, ent: uuid.UUID):

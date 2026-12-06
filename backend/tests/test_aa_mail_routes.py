@@ -104,7 +104,7 @@ def mail(monkeypatch, tmp_path):
     monkeypatch.setattr(accounting_mail.pipeline, "start_extraction", lambda *a: None)
     owner = SimpleNamespace(id=FIRM, role=UserRole.ENTERPRISE)
     company = SimpleNamespace(id=uuid.uuid4(), archived_at=None)
-    thread = SimpleNamespace(id=uuid.uuid4(), company_id=company.id)
+    thread = SimpleNamespace(id=uuid.uuid4(), company_id=company.id, kind="message")
     msg_id = uuid.uuid4()
     folder = tmp_path / "mail" / str(FIRM) / str(thread.id) / str(msg_id)
     folder.mkdir(parents=True)
@@ -178,7 +178,7 @@ def test_add_files_refused_when_mail_switched_off(mail, monkeypatch):
 
 def test_file_unmatched_thread_once(mail, monkeypatch):
     from app.services.accounting.mail import ingest
-    thread = SimpleNamespace(id=uuid.uuid4(), company_id=None)
+    thread = SimpleNamespace(id=uuid.uuid4(), company_id=None, kind="message")
     monkeypatch.setattr(ingest, "lock_thread", AsyncMock(return_value=thread))
     monkeypatch.setattr(accounting_mail, "_thread_or_404", AsyncMock(return_value=thread))
     monkeypatch.setattr(accounting_mail.assignment, "lock_firm", AsyncMock())
@@ -200,7 +200,7 @@ def test_file_unmatched_thread_once(mail, monkeypatch):
 def test_file_thread_archived_or_foreign_company(mail, monkeypatch):
     from datetime import datetime, timezone
     from app.services.accounting.mail import ingest
-    thread = SimpleNamespace(id=uuid.uuid4(), company_id=None)
+    thread = SimpleNamespace(id=uuid.uuid4(), company_id=None, kind="message")
     monkeypatch.setattr(ingest, "lock_thread", AsyncMock(return_value=thread))
     monkeypatch.setattr(accounting_mail, "_thread_or_404", AsyncMock(return_value=thread))
     monkeypatch.setattr(accounting_mail.assignment, "lock_firm", AsyncMock())
@@ -252,3 +252,46 @@ def test_held_path_in_another_messages_folder_is_lost(mail):
     mail.ingest.assert_not_awaited()
     mail.msg.attachments.append({"name": "b.pdf", "state": "held", "path": "../../etc/passwd"})
     assert accounting_mail._held_with_path(mail.msg.attachments, other.parent / str(mail.msg.id)) == []
+
+
+class _OneRow:
+    def __init__(self, row):
+        self.row = row
+
+    async def execute(self, q):
+        self.sql = str(q)
+        return SimpleNamespace(scalar_one_or_none=lambda: self.row)
+
+
+@pytest.mark.parametrize("role,billing,visible", [
+    (UserRole.MANAGER, True, True), (UserRole.ENTERPRISE, True, True),
+    (UserRole.EMPLOYEE, True, False), (UserRole.MANAGER, False, False),
+])
+def test_statement_threads_hidden_without_billing(monkeypatch, role, billing, visible):
+    """Ruling R: a statement thread is "not found" (same answer as a missing id) for people outside billing."""
+    monkeypatch.setattr(features, "effective_for", AsyncMock(return_value={"mail": True, "billing": billing}))
+    user = SimpleNamespace(id=uuid.uuid4(), role=role, access=None)
+    thread = SimpleNamespace(id=uuid.uuid4(), kind="statement", company_id=uuid.uuid4())
+    run = lambda row: asyncio.run(accounting_mail._thread_or_404(_OneRow(row), user, uuid.uuid4(), uuid.uuid4()))  # noqa: E731
+    if visible:
+        assert run(thread) is thread
+    else:
+        with pytest.raises(HTTPException) as hidden:
+            run(thread)
+        with pytest.raises(HTTPException) as missing:
+            run(None)
+        assert (hidden.value.status_code, hidden.value.detail) == (missing.value.status_code, missing.value.detail)
+    plain = SimpleNamespace(id=uuid.uuid4(), kind="message", company_id=None)
+    assert run(plain) is plain
+
+
+def test_maybe_sent_after_the_stale_window():
+    from datetime import datetime, timezone
+    from app.services.accounting.mail import outbox
+    now = datetime.now(timezone.utc)
+    base = dict(id=uuid.uuid4(), direction="out", from_addr="", to_addrs=[], cc_addrs=[], body_text="",
+                quoted_text="", sender_ok=True, attachments=[], ingest_state="none", hold_reason="", upload_id=None)
+    fresh = SimpleNamespace(**base, status="sending", created_at=now)
+    stale = SimpleNamespace(**base, status="sending", created_at=now - outbox.SENDING_STALE)
+    done = SimpleNamespace(**base, status="sent", created_at=now - outbox.SENDING_STALE)
+    assert [accounting_mail.message_out(m)["maybe_sent"] for m in (fresh, stale, done)] == [False, True, False]

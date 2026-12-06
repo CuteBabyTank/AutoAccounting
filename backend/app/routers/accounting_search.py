@@ -21,6 +21,7 @@ from app.models.accounting import (
     AATask,
 )
 from app.models.user import User
+from app.routers.accounting_mail import sees_statements
 from app.routers.accounting_scope import scope_for
 from app.schemas.accounting import manila_today
 from app.services.accounting.periods import period_for
@@ -41,6 +42,7 @@ class Filters:
     date_from: date | None = None
     date_to: date | None = None
     review: bool = False
+    statements: bool = False   # billing statement threads: only for people with billing (Ruling R)
 
 
 def groups_for(q: SearchQuery, f: Filters, types: list[str] | None) -> list[str]:
@@ -180,16 +182,20 @@ _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def messages_query(ent: uuid.UUID, q: SearchQuery, f: Filters, cap: int) -> Select:
-    """Email conversations by subject, or by the sender of an inbound message when the query is an address."""
+    """Email conversations by subject, or, when the query is an address, by who a message came from (inbound) or
+    went to (outbound To)."""
     t, m = AAMailThread, AAMailMessage
-    sender = None
+    party = None
     if _EMAIL.match(q.text.strip()):
-        sender = (select(1).where(m.thread_id == t.id, m.enterprise_id == ent, m.direction == "in",
-                                  func.lower(m.from_addr) == q.text.strip().lower()).exists())
-    match = _any(_text(q, t.subject), sender)
+        addr = q.text.strip().lower()
+        party = (select(1).where(m.thread_id == t.id, m.enterprise_id == ent, or_(
+            and_(m.direction == "in", func.lower(m.from_addr) == addr),
+            and_(m.direction == "out", m.to_addrs.contains([addr])))).exists())
+    match = _any(_text(q, t.subject), party)
+    hide = [] if f.statements else [t.kind != "statement"]
     return (select(t, AACompany.registered_name)
             .outerjoin(AACompany, and_(AACompany.id == t.company_id, AACompany.enterprise_id == ent))
-            .where(t.enterprise_id == ent, *_company(f, t.company_id),
+            .where(t.enterprise_id == ent, *_company(f, t.company_id), *hide,
                    *_date_window(f, cast(t.last_message_at, Date)), match)
             .order_by(t.last_message_at.desc()).limit(cap))
 
@@ -372,11 +378,12 @@ async def search(
 ) -> dict:
     ent = scope_for(user)
     query = parse_query(q, manila_today())
-    filters = Filters(company_id=company_id, date_from=date_from, date_to=date_to, review=review)
+    enabled = await features.effective_for(db, user)
+    filters = Filters(company_id=company_id, date_from=date_from, date_to=date_to, review=review,
+                      statements=sees_statements(user, enabled))
     wanted = [t.strip() for t in types.split(",")] if types else None
     cap = limit * _CANDIDATES
     groups = []
-    enabled = await features.effective_for(db, user)
     for kind in allowed_groups(groups_for(query, filters, wanted), enabled):
         items, more = rank(await _group(db, kind, ent, query, filters, cap + 1), limit)
         if items:

@@ -24,7 +24,7 @@ from app.dependencies import get_current_user, get_db
 from app.models.accounting import AABillingSchedule, AABillingStatement, AACompany, AAPaymentMethod
 from app.models.user import User
 from app.routers.accounting_scope import MANAGER_ROLES, company_or_404, scope_for
-from app.services import email_service
+from app.services import email_service, features
 from app.services.accounting import audit
 from app.services.accounting.billing import qr, statements, tick
 from app.services.accounting.compute import billing_schedule as sched
@@ -41,7 +41,7 @@ _METHODS_MAX = 10
 _PREFIX = re.compile(r"[A-Z0-9-]{1,10}")
 _OPEN = ("sent", "proof_received")
 _SCHEDULE_FIELDS = ("lines", "add_vat", "frequency", "anchor_date", "end_kind", "end_date", "end_count", "due_days",
-                    "auto_send", "active", "next_run_on")
+                    "auto_send", "active", "next_run_on", "occurrence_offset")
 _SETTINGS_FIELDS = ("billing_name", "billing_address", "billing_tin", "statement_prefix", "default_due_days")
 _METHOD_FIELDS = ("label", "details", "position", "qr_path")
 NOT_ALLOWED = "Only firm owners and managers can use billing."
@@ -111,6 +111,14 @@ class PaidIn(BaseModel):
     note: str = Field(default="", max_length=500)
 
 
+def proof_name(s: AABillingStatement) -> str | None:
+    """The download name of the client's proof of payment, with the stored file's own extension."""
+    if not s.proof_path:
+        return None
+    suffix = Path(s.proof_path).suffix.lower()
+    return f"{s.number}-proof{suffix if suffix in _PROOF_TYPES else ''}"
+
+
 def statement_row(s: AABillingStatement, company_name: str, today: date) -> dict:
     return {
         "id": s.id, "number": s.number, "company_id": s.company_id, "company_name": company_name,
@@ -118,6 +126,7 @@ def statement_row(s: AABillingStatement, company_name: str, today: date) -> dict
         "period_label": s.period_label, "subtotal": _money(s.subtotal), "vat": _money(s.vat),
         "total": _money(s.total), "sent_at": s.sent_at, "paid_at": s.paid_at, "send_error": s.send_error,
         "thread_id": s.thread_id, "has_proof": bool(s.proof_path), "overdue": is_overdue(s, today),
+        "sending": statements.send_state(s), "proof_name": proof_name(s),
     }
 
 
@@ -174,7 +183,9 @@ async def list_statements(status_filter: Literal["draft", "sent", "proof_receive
         AABillingStatement.issue_date.desc(), AABillingStatement.created_at.desc()
     ).offset(offset).limit(limit))).scalars().all()
     companies = await _names(db, ent, {s.company_id for s in rows})
-    return {"total": total, "unpaid_total": _money(unpaid), "overdue_total": _money(overdue), "statements": [
+    ready = min(len(await statements.sendable_drafts(db, ent)), _SEND_READY_MAX)
+    return {"total": total, "unpaid_total": _money(unpaid), "overdue_total": _money(overdue), "ready_count": ready,
+            "statements": [
         statement_row(s, companies[s.company_id].registered_name if s.company_id in companies else "", today)
         for s in rows]}
 
@@ -225,10 +236,12 @@ async def statement_pdf(statement_id: uuid.UUID, preview: bool = False, user: Us
         "Content-Disposition": f'{disposition}; filename="{stmt.number}.pdf"', "Cache-Control": "private, no-store"})
 
 
-async def _send_one(db: AsyncSession, ent: uuid.UUID, statement_id: uuid.UUID, user: User) -> AABillingStatement:
+async def _send_one(db: AsyncSession, ent: uuid.UUID, statement_id: uuid.UUID, user: User, *,
+                    again: bool = False) -> AABillingStatement:
+    """Send one draft (statements.send commits before the provider call). Returns the re-locked statement."""
     stmt = await _statement(db, ent, statement_id, lock=True)
     try:
-        await statements.send(db, stmt, user=user)
+        await statements.send(db, stmt, user=user, again=again)
     except ValueError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
     except outbox.OutboxError as exc:
@@ -236,8 +249,10 @@ async def _send_one(db: AsyncSession, ent: uuid.UUID, statement_id: uuid.UUID, u
     return stmt
 
 
-async def _mail_ready(db: AsyncSession, ent: uuid.UUID) -> None:
-    """503 when email is off. Makes the firm's address first, so its firm lock comes before any statement lock."""
+async def _mail_ready(db: AsyncSession, ent: uuid.UUID, user: User) -> None:
+    """Sending needs the mail area too (503 when switched off, 403 when the person has no access) and email set up
+    (503). Makes the firm's address first, so its firm lock comes before any statement lock."""
+    await features.require_area(db, user, "mail")
     if not email_service.ready():
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, outbox.EMAIL_OFF)
     try:
@@ -248,13 +263,12 @@ async def _mail_ready(db: AsyncSession, ent: uuid.UUID) -> None:
 
 @router.post("/billing/statements/send-ready")
 async def send_ready(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    """Send every draft, one at a time; one failure doesn't stop the rest."""
+    """Send every draft a send would accept (``statements.sendable_drafts``: not mid-send, client live with an
+    email), one at a time; one failure doesn't stop the rest."""
     ent = guard(user)
-    await _mail_ready(db, ent)
+    await _mail_ready(db, ent, user)
     await db.commit()
-    ids = (await db.execute(select(AABillingStatement.id).where(
-        AABillingStatement.enterprise_id == ent, AABillingStatement.status == "draft"
-    ).order_by(AABillingStatement.issue_date, AABillingStatement.number).limit(_SEND_READY_MAX))).scalars().all()
+    ids = [sid for sid, _ in await statements.sendable_drafts(db, ent)][:_SEND_READY_MAX]
     sent = failed = 0
     for sid in ids:
         try:
@@ -275,11 +289,13 @@ async def send_ready(user: User = Depends(get_current_user), db: AsyncSession = 
 
 
 @router.post("/billing/statements/{statement_id}/send")
-async def send_statement(statement_id: uuid.UUID, user: User = Depends(get_current_user),
+async def send_statement(statement_id: uuid.UUID, again: bool = False, user: User = Depends(get_current_user),
                          db: AsyncSession = Depends(get_db)):
+    """Send a draft. ``again`` is a person's explicit "Send again" for a statement whose earlier send may have
+    gone out (still "sending" after outbox.SENDING_STALE); nothing automatic ever passes it."""
     ent = guard(user)
-    await _mail_ready(db, ent)
-    stmt = await _send_one(db, ent, statement_id, user)
+    await _mail_ready(db, ent, user)
+    stmt = await _send_one(db, ent, statement_id, user, again=again)
     await db.commit()
     return await _detail(db, ent, stmt)
 
@@ -363,7 +379,7 @@ class SchedulePatch(BaseModel):
 
 
 def _rule(s: AABillingSchedule) -> sched.Rule:
-    return sched.Rule(s.frequency, s.anchor_date, s.end_kind, s.end_date, s.end_count)
+    return sched.Rule(s.frequency, s.anchor_date, s.end_kind, s.end_date, s.end_count, s.occurrence_offset or 0)
 
 
 def _refresh_next_run(s: AABillingSchedule, today: date) -> None:
@@ -395,7 +411,8 @@ def schedule_row(s: AABillingSchedule, company: AACompany | None, today: date) -
         "lines": s.lines or [], "add_vat": s.add_vat, "subtotal": _money(subtotal), "vat": _money(vat),
         "total": _money(total), "frequency": s.frequency, "anchor_date": s.anchor_date, "end_kind": s.end_kind,
         "end_date": s.end_date, "end_count": s.end_count, "due_days": s.due_days, "auto_send": s.auto_send,
-        "active": s.active, "created_count": s.created_count, "next_run_on": s.next_run_on,
+        "active": s.active, "created_count": s.created_count, "occurrence_offset": s.occurrence_offset or 0,
+        "next_run_on": s.next_run_on,
         "last_error": s.last_error, "next_dates": sched.next_dates(_rule(s), s.created_count, today, 3),
         "blocked": blocked_reason(s, company),
     }
@@ -450,7 +467,7 @@ async def create_schedule(body: ScheduleIn, user: User = Depends(get_current_use
         id=uuid.uuid4(), enterprise_id=ent, company_id=company.id, lines=_schedule_lines(body.lines),
         add_vat=body.add_vat, frequency=body.frequency, anchor_date=body.anchor_date, end_kind=body.end_kind,
         end_date=body.end_date, end_count=body.end_count, due_days=due_days, auto_send=body.auto_send,
-        active=True, created_count=0, last_error="", created_by=user.id)
+        active=True, created_count=0, occurrence_offset=0, last_error="", created_by=user.id)
     _check_rule(s)
     _refresh_next_run(s, today)
     db.add(s)
@@ -467,6 +484,7 @@ async def update_schedule(schedule_id: uuid.UUID, body: SchedulePatch, user: Use
     ent = guard(user)
     s = await _schedule(db, ent, schedule_id, lock=True)
     before = audit.snapshot(s, _SCHEDULE_FIELDS)
+    old_rule, was_active = _rule(s), s.active
     sent = body.model_fields_set
     today = statements.today()
     if "lines" in sent and body.lines is not None:
@@ -481,6 +499,7 @@ async def update_schedule(schedule_id: uuid.UUID, body: SchedulePatch, user: Use
         _check_anchor(body.anchor_date, today)
         s.anchor_date = body.anchor_date
     _check_rule(s)
+    s.occurrence_offset = sched.edited_offset(old_rule, _rule(s), s.created_count, was_active, s.active, today)
     _refresh_next_run(s, today)
     if s.active:
         s.last_error = ""

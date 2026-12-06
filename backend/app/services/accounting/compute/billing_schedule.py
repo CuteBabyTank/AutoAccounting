@@ -2,6 +2,12 @@
 
 Occurrence n of a rule is always computed from the anchor, so a month-end
 anchor (31st) clamps in short months and returns to the 31st afterwards.
+
+Statement k (0-based, k = how many the schedule has made before it) falls on
+anchor step k + ``offset``. The offset starts at 0 and is moved only by
+``rebase`` (a resume, or a new frequency / anchor after statements exist), so
+the next statement is the first step on or after today and nothing is
+back-dated, while "after N statements" still counts statements actually made.
 """
 
 from __future__ import annotations
@@ -31,12 +37,16 @@ class Rule:
     end_kind: str
     end_date: date | None
     end_count: int | None
+    offset: int = 0
 
 
 def occurrence(rule: Rule, n: int) -> date:
     """The n-th (0-based) statement date."""
     if n < 0:
         raise ValueError("n must be >= 0")
+    n += rule.offset
+    if n < 0:
+        raise ValueError("before the anchor")
     if rule.frequency in _DAY_STEP:
         return rule.anchor + timedelta(days=_DAY_STEP[rule.frequency] * n)
     if rule.frequency in _MONTH_STEP:
@@ -74,6 +84,36 @@ def next_dates(rule: Rule, created_count: int, today: date, n: int = 3) -> list[
 def due(rule: Rule, created_count: int, today: date) -> list[tuple[int, date]]:
     """Occurrences not yet created whose date is on or before today."""
     return occurrences(rule, start_index=created_count, until=today, limit=DUE_LIMIT)
+
+
+REBASE_LIMIT = 20000
+
+
+def rebase(rule: Rule, created_count: int, today: date, after: date | None = None) -> int:
+    """The offset that makes statement ``created_count`` the first anchor step on or after ``today`` (and after
+    ``after``, the last statement's date, so a step is never billed twice). Steps in between are skipped, never
+    back-filled. ``rule.offset`` is ignored: steps are counted from the anchor."""
+    base = Rule(rule.frequency, rule.anchor, rule.end_kind, rule.end_date, rule.end_count)
+    floor = today if after is None or after < today else after + timedelta(days=1)
+    for j in range(REBASE_LIMIT):
+        try:
+            d = occurrence(base, j)
+        except (OverflowError, ValueError):
+            break
+        if d >= floor:
+            return j - created_count
+    return rule.offset
+
+
+def edited_offset(old: Rule, new: Rule, created_count: int, was_active: bool, active: bool, today: date) -> int:
+    """The offset after a schedule edit (Controller Ruling S): a resume, or a new frequency / anchor once statements
+    exist, restarts at the first step on or after today (and after the last statement), so nothing paused or
+    re-counted is back-dated. A new rule with nothing made yet starts from its anchor (offset 0)."""
+    rule_changed = (old.frequency, old.anchor) != (new.frequency, new.anchor)
+    if (active and not was_active) or (rule_changed and created_count > 0):
+        last = occurrence(old, created_count - 1) if created_count > 0 else None
+        return rebase(new, created_count, today, last)
+    return 0 if rule_changed else old.offset
 
 
 def _short(d: date, year: bool) -> str:

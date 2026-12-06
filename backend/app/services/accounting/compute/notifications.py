@@ -13,7 +13,7 @@ _SEVERITY = {"high": 0, "normal": 1}
 @dataclass(frozen=True)
 class Notification:
     key: str
-    kind: str              # deadline | review | bank | cwt | recurring | task_assigned | task_due | mail_reply | billing_ready | billing_failed
+    kind: str              # deadline | review | bank | cwt | recurring | task_assigned | task_due | mail_reply | billing_ready | billing_failed | billing_proof
     title: str
     detail: str
     company_id: str | None
@@ -34,7 +34,8 @@ def build(*, user_id: str, cards: list[dict], summaries: dict[str, dict], cwt: d
     company_id, company_name, count (recurring entries due to post), oldest (the earliest due date) and
     fiscal_year (the books year it falls in), ``mail`` dicts with thread_id, company_id, company_name, subject and
     last_message_id (threads whose newest message is an unread client reply; None = the person has no mail area),
-    ``billing`` {ready, failed}: draft statements and drafts whose send failed (None = no billing access)."""
+    ``billing`` {ready, failed, proof}: drafts ready to send, drafts whose send failed, and statements with a
+    proof of payment to check (None = no billing access)."""
     horizon = today + timedelta(days=days)
     out: list[Notification] = []
     for c in cards:
@@ -80,6 +81,10 @@ def build(*, user_id: str, cards: list[dict], summaries: dict[str, dict], cwt: d
     if failed:
         out.append(Notification(f"billing:failed:{failed}", "billing_failed",
                                 f"{_plural(failed, 'billing statement')} didn't send", "", None, None, "high"))
+    proof = int((billing or {}).get("proof") or 0)
+    if proof:
+        out.append(Notification(f"billing:proof:{proof}", "billing_proof",
+                                f"{_plural(proof, 'payment proof')} to check", "", None, None, "normal"))
     for t in tasks:
         if t["status"] == "done" or str(t.get("assignee_id") or "") != user_id:
             continue

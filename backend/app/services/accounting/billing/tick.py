@@ -42,7 +42,7 @@ def plan_runs(rule: sched.Rule, created_count: int, today: date, auto_send: bool
 
 
 def _rule(s: AABillingSchedule) -> sched.Rule:
-    return sched.Rule(s.frequency, s.anchor_date, s.end_kind, s.end_date, s.end_count)
+    return sched.Rule(s.frequency, s.anchor_date, s.end_kind, s.end_date, s.end_count, s.occurrence_offset or 0)
 
 
 def _blocked(s: AABillingSchedule, company: AACompany | None) -> str | None:
@@ -83,42 +83,43 @@ async def _make(db: AsyncSession, ent: uuid.UUID, s: AABillingSchedule, company:
 
 
 async def _lock_statement(db: AsyncSession, ent: uuid.UUID, statement_id: uuid.UUID) -> AABillingStatement | None:
-    return (await db.execute(select(AABillingStatement).where(
-        AABillingStatement.id == statement_id, AABillingStatement.enterprise_id == ent
-    ).with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
+    return await statements.lock(db, ent, statement_id)
 
 
 async def _send(db: AsyncSession, ent: uuid.UUID, statement_id: uuid.UUID) -> bool:
-    """Send one committed draft in its own transaction under its row lock. True when it went out."""
+    """Send one committed draft: queue it under its row lock and commit (it is then "sending"), call the provider
+    with no lock held, then record the answer under the lock again. True when it went out.
+
+    ``send_error`` is written only when the provider refused, or the send was refused before anything was stored.
+    A failure after the queue commit leaves the statement "sending", which no automatic run sends again.
+    """
     try:
         await handles.ensure_handle(db, ent)   # the firm lock (if the address is new) before any statement lock
         await db.commit()
         stmt = await _lock_statement(db, ent, statement_id)
-        if stmt is None or stmt.status != "draft":
+        if stmt is None or stmt.status != "draft" or stmt.sending_at is not None:
             await db.rollback()
             return False
         try:
-            await statements.send(db, stmt, user=None)
+            out = await statements.begin_send(db, stmt, user=None)
         except (ValueError, outbox.OutboxError) as exc:
             stmt.send_error = (getattr(exc, "message", None) or str(exc))[:_ERROR_MAX]
-        sent = stmt.status == "sent"
+            await db.commit()
+            return False
         await db.commit()
-        return sent
-    except Exception as exc:   # one failing statement never stops the rest
+    except Exception as exc:   # nothing reached the provider; one failing statement never stops the rest
         logger.warning("billing_tick_send_error statement=%s error=%s", statement_id, type(exc).__name__)
         await db.rollback()
-        await _note_send_error(db, ent, statement_id)
         return False
-
-
-async def _note_send_error(db: AsyncSession, ent: uuid.UUID, statement_id: uuid.UUID) -> None:
+    error = await outbox.deliver(out)
     try:
-        await db.execute(update(AABillingStatement).where(
-            AABillingStatement.id == statement_id, AABillingStatement.enterprise_id == ent,
-            AABillingStatement.status == "draft").values(send_error="The email didn't go out. Try again later."))
+        statements.finish_send(db, await _lock_statement(db, ent, statement_id), out, error, user=None)
         await db.commit()
-    except Exception:
+    except Exception as exc:   # the provider has answered; leave it "sending" rather than claim it failed
+        logger.warning("billing_tick_record_error statement=%s error=%s", statement_id, type(exc).__name__)
         await db.rollback()
+        return False
+    return error is None
 
 
 async def _note_error(db: AsyncSession, ent: uuid.UUID, schedule_id: uuid.UUID, exc: Exception) -> None:

@@ -1241,6 +1241,9 @@ class AABillingSchedule(Base):
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
     next_run_on: Mapped[date | None] = mapped_column(Date, nullable=True)
     created_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # Statement k (0-based) is occurrence k + offset from the anchor; moved by a resume / rule change so nothing
+    # is back-dated (compute/billing_schedule.rebase). created_count stays the number of statements made.
+    occurrence_offset: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     last_error: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
     created_by: Mapped[uuid.UUID | None] = _user_fk()
     created_at: Mapped[datetime] = _created()
@@ -1284,6 +1287,9 @@ class AABillingStatement(Base):
     proof_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     proof_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     send_error: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    # Set (and committed) before the email goes to the provider, cleared once its answer is recorded. Still set
+    # after outbox.SENDING_STALE = the email may have gone out; nothing re-sends it automatically.
+    sending_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     voided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_by: Mapped[uuid.UUID | None] = _user_fk()
     created_at: Mapped[datetime] = _created()

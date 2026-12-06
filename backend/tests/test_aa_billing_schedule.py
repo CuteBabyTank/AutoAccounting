@@ -3,6 +3,7 @@ from datetime import date
 from app.services.accounting.compute.billing_schedule import (
     Rule,
     due,
+    edited_offset,
     expand,
     next_dates,
     occurrence,
@@ -83,3 +84,71 @@ def test_rule_problem():
         )
     assert rule_problem(r("monthly", date(2027, 1, 5), end_kind="count", end_count=600)) is None
     assert rule_problem(r("monthly", date(2027, 1, 5), end_kind="forever")) == "Pick when billing ends."
+
+
+# --- rebase (Controller Ruling S): a resume or a rule change never back-dates -------------------------------
+
+def _with(rule, offset):
+    return Rule(rule.frequency, rule.anchor, rule.end_kind, rule.end_date, rule.end_count, offset)
+
+
+def test_resume_after_three_paused_months_back_dates_nothing():
+    rule = r("monthly", date(2027, 1, 5))
+    made = 2                                   # Jan 5 and Feb 5 went out, then it was paused
+    today = date(2027, 5, 20)                  # resumed after Mar, Apr and May were skipped
+    offset = edited_offset(rule, rule, made, False, True, today)
+    resumed = _with(rule, offset)
+    assert due(resumed, made, today) == []      # no drafts for the paused months
+    assert next_dates(resumed, made, today, 2) == [date(2027, 6, 5), date(2027, 7, 5)]
+    assert all(d >= today for d in next_dates(resumed, made, today, 3))
+
+
+def test_resume_on_an_occurrence_day_bills_that_day_once():
+    rule = r("monthly", date(2027, 1, 5))
+    today = date(2027, 4, 5)
+    resumed = _with(rule, edited_offset(rule, rule, 1, False, True, today))
+    assert due(resumed, 1, today) == [(1, date(2027, 4, 5))]
+
+
+def test_monthly_to_weekly_change_makes_no_burst():
+    old = r("monthly", date(2027, 1, 5))
+    made = 3                                   # Jan 5, Feb 5, Mar 5
+    today = date(2027, 3, 20)
+    new = r("weekly", date(2027, 1, 5))
+    offset = edited_offset(old, new, made, True, True, today)
+    weekly = _with(new, offset)
+    assert due(weekly, made, today) == []
+    first = next_dates(weekly, made, today, 1)[0]
+    assert first >= today and first.weekday() == date(2027, 1, 5).weekday() and (first - today).days < 7
+
+
+def test_rebase_never_repeats_the_last_statement_date():
+    old = r("monthly", date(2027, 1, 5))
+    today = date(2027, 3, 5)                  # the Mar 5 statement already exists (3 made)
+    new = r("weekly", date(2027, 2, 26))      # weekly Fridays: Feb 26, Mar 5, Mar 12...
+    weekly = _with(new, edited_offset(old, new, 3, True, True, today))
+    assert next_dates(weekly, 3, today, 1) == [date(2027, 3, 12)]   # Mar 5 was already billed
+
+
+def test_after_n_statements_still_counts_statements_made_across_a_rebase():
+    rule = r("monthly", date(2027, 1, 5), end_kind="count", end_count=4)
+    made = 2
+    today = date(2027, 6, 1)
+    resumed = _with(rule, edited_offset(rule, rule, made, False, True, today))
+    assert next_dates(resumed, made, today, 10) == [date(2027, 6, 5), date(2027, 7, 5)]   # 2 more, 4 in all
+
+
+def test_unchanged_active_schedule_keeps_its_offset_and_new_rule_without_statements_starts_at_anchor():
+    old = _with(r("monthly", date(2027, 1, 5)), 3)
+    today = date(2027, 6, 1)
+    assert edited_offset(old, old, 2, True, True, today) == 3
+    assert edited_offset(old, old, 2, True, False, today) == 3          # pausing changes nothing
+    new = r("monthly", date(2027, 6, 10))
+    assert edited_offset(old, new, 0, True, True, today) == 0
+
+
+def test_month_end_anchor_survives_a_rebase():
+    rule = r("monthly", date(2027, 1, 31))
+    today = date(2027, 2, 10)
+    resumed = _with(rule, edited_offset(rule, rule, 1, False, True, today))
+    assert next_dates(resumed, 1, today, 3) == [date(2027, 2, 28), date(2027, 3, 31), date(2027, 4, 30)]

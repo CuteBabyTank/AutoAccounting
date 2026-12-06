@@ -18,7 +18,7 @@ from app.config import settings
 from app.dependencies import get_current_user, get_db
 from app.models.accounting import AACompany, AADocument, AAMailMessage, AAMailRead, AAMailThread
 from app.models.user import User
-from app.routers.accounting_scope import company_or_404, scope_for
+from app.routers.accounting_scope import MANAGER_ROLES, company_or_404, scope_for
 from app.services import email_service, features
 from app.services.accounting import assignment, audit, pipeline, upload_ingest
 from app.services.accounting.mail import compose, ingest, outbox
@@ -72,6 +72,8 @@ def message_out(m: AAMailMessage, sent_by_name: str = "") -> dict:
         "quoted_text": m.quoted_text, "sender_ok": m.sender_ok, "attachments": m.attachments or [],
         "ingest_state": m.ingest_state, "hold_reason": m.hold_reason, "upload_id": m.upload_id,
         "created_at": m.created_at, "sent_by_name": sent_by_name,
+        # still "sending" after outbox.SENDING_STALE: the provider may have taken it; nothing re-sends it
+        "maybe_sent": m.status == "sending" and outbox.is_stale(m.created_at),
     }
 
 
@@ -116,10 +118,21 @@ async def _company_names(db: AsyncSession, ent: uuid.UUID, ids: set[uuid.UUID]) 
     return {r[0]: r[1] for r in rows}
 
 
-async def _thread_or_404(db: AsyncSession, ent: uuid.UUID, thread_id: uuid.UUID) -> AAMailThread:
+def sees_statements(user: User, enabled: dict[str, bool]) -> bool:
+    """Billing statement threads (kind "statement") belong to billing, which is for owners / managers with the
+    billing area (Controller Ruling R). Everyone else never sees them: not listed, not searchable, not found."""
+    return getattr(user, "role", None) in MANAGER_ROLES and enabled.get("billing", False)
+
+
+async def _sees_statements(db: AsyncSession, user: User) -> bool:
+    return sees_statements(user, await features.effective_for(db, user))
+
+
+async def _thread_or_404(db: AsyncSession, user: User, ent: uuid.UUID, thread_id: uuid.UUID) -> AAMailThread:
+    """The firm's thread; a statement thread the person may not see answers exactly like a missing one."""
     thread = (await db.execute(select(AAMailThread).where(
         AAMailThread.id == thread_id, AAMailThread.enterprise_id == ent))).scalar_one_or_none()
-    if thread is None:
+    if thread is None or (thread.kind == "statement" and not await _sees_statements(db, user)):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
     return thread
 
@@ -177,17 +190,19 @@ async def send_mail(company_id: uuid.UUID, body: MailSendIn, user: User = Depend
         labels = await _ref_labels(db, ent, company_id, body.refs)
         thread = None
         if body.thread_id is not None:
-            thread = await _thread_or_404(db, ent, body.thread_id)
+            thread = await _thread_or_404(db, user, ent, body.thread_id)
             if thread.company_id != company_id:
                 raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
         text = body.body + (f"\n\nAbout:\n{compose.ref_lines(labels)}" if labels else "")
-        thread, _ = await outbox.send_to_company(
+        out = await outbox.queue_to_company(
             db, ent=ent, company=company, user=user, to=to, cc=cc, subject=body.subject, body=text,
             thread=thread, refs=labels)
     except outbox.OutboxError as exc:
         raise HTTPException(exc.status, exc.message) from None
+    await db.commit()   # recorded as "sending" before anything reaches the provider
+    outbox.settle(out, await outbox.deliver(out))
     await db.commit()
-    return await _thread_out(db, user, ent, thread, unread=False)
+    return await _thread_out(db, user, ent, out.thread, unread=False)
 
 
 @router.get("/mail/threads")
@@ -203,6 +218,8 @@ async def list_threads(company_id: uuid.UUID | None = None,
     where.append(AAMailThread.status == ("closed" if box == "closed" else "open"))
     if box == "unmatched":
         where.append(AAMailThread.company_id.is_(None))
+    if not await _sees_statements(db, user):
+        where.append(AAMailThread.kind != "statement")
     if box == "unread":
         read = (select(AAMailRead.last_read_at).where(
             AAMailRead.thread_id == AAMailThread.id, AAMailRead.user_id == user.id).scalar_subquery())
@@ -224,7 +241,7 @@ async def list_threads(company_id: uuid.UUID | None = None,
 async def get_thread(thread_id: uuid.UUID, user: User = Depends(get_current_user),
                      db: AsyncSession = Depends(get_db)):
     ent = scope_for(user)
-    thread = await _thread_or_404(db, ent, thread_id)
+    thread = await _thread_or_404(db, user, ent, thread_id)
     out = await _thread_out(db, user, ent, thread, unread=False)
     now = datetime.now(timezone.utc)
     await db.execute(pg_insert(AAMailRead).values(
@@ -238,7 +255,7 @@ async def get_thread(thread_id: uuid.UUID, user: User = Depends(get_current_user
 async def set_status(thread_id: uuid.UUID, body: StatusIn, user: User = Depends(get_current_user),
                      db: AsyncSession = Depends(get_db)):
     ent = scope_for(user)
-    thread = await _thread_or_404(db, ent, thread_id)
+    thread = await _thread_or_404(db, user, ent, thread_id)
     before = audit.snapshot(thread, ["status"])
     thread.status = body.status
     audit.record(db, ent=ent, company_id=thread.company_id, user=user, entity="mail_thread",
@@ -270,7 +287,7 @@ async def file_thread(thread_id: uuid.UUID, body: FileThreadIn, user: User = Dep
                       db: AsyncSession = Depends(get_db)):
     """File an unmatched conversation under one of the firm's live companies (once)."""
     ent = scope_for(user)
-    await _thread_or_404(db, ent, thread_id)
+    await _thread_or_404(db, user, ent, thread_id)
     thread = await ingest.lock_thread(db, ent, thread_id)  # mail row first, then the firm, then the company
     if thread is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Conversation not found")
@@ -311,6 +328,8 @@ async def add_files(message_id: uuid.UUID, user: User = Depends(get_current_user
     if msg.direction != "in" or msg.ingest_state != "held":
         raise HTTPException(status.HTTP_409_CONFLICT, "This message has no held files.")
     thread = await ingest.load_thread(db, ent, msg.thread_id)
+    if thread is not None and thread.kind == "statement" and not await _sees_statements(db, user):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found")
     if thread is None or thread.company_id is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "File this conversation under a company first.")
     company = await ingest.load_company(db, ent, thread.company_id)

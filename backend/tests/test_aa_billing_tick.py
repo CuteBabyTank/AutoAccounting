@@ -74,7 +74,8 @@ class FakeDb:
 def _schedule(**kw):
     base = dict(id=uuid.uuid4(), enterprise_id=FIRM, company_id=uuid.uuid4(), lines=[{"description": "x", "amount": "1"}],
                 add_vat=False, frequency="monthly", anchor_date=TODAY, end_kind="never", end_date=None, end_count=None,
-                due_days=15, auto_send=True, active=True, next_run_on=TODAY, created_count=0, last_error="")
+                due_days=15, auto_send=True, active=True, next_run_on=TODAY, created_count=0, occurrence_offset=0,
+                last_error="")
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -90,17 +91,28 @@ def _patch(monkeypatch, made, events=None, features_on=None):
         if key in made:
             raise IntegrityError("insert", {}, Exception('violates unique constraint "uq_aa_billing_statement_schedule_date"'))
         made.add(key)
-        st = SimpleNamespace(id=uuid.uuid4(), status="draft", send_error="", due_date=kw["due_date"])
+        st = SimpleNamespace(id=uuid.uuid4(), status="draft", send_error="", due_date=kw["due_date"], sending_at=None)
         stmts[st.id] = st
         return st
 
     async def lock(db, ent, statement_id):
         return stmts.get(statement_id)
 
-    async def send(db, stmt, *, user):
+    async def begin_send(db, stmt, *, user, again=False):
+        stmt.sending_at = "now"
+        return SimpleNamespace(stmt=stmt)
+
+    async def deliver(out):
         if events is not None:
             events.append("send")
-        stmt.status = "sent"
+        return None
+
+    def finish_send(db, stmt, out, error, *, user):
+        stmt.sending_at = None
+        if error is None:
+            stmt.status = "sent"
+        else:
+            stmt.send_error = f"The email didn't go out ({error})."
 
     async def firm_effective_for(db, user):
         return features_on if features_on is not None else {"billing": True, "mail": True}
@@ -110,7 +122,9 @@ def _patch(monkeypatch, made, events=None, features_on=None):
 
     monkeypatch.setattr(tick.statements, "today", lambda: TODAY)
     monkeypatch.setattr(tick.statements, "create", create)
-    monkeypatch.setattr(tick.statements, "send", send)
+    monkeypatch.setattr(tick.statements, "begin_send", begin_send)
+    monkeypatch.setattr(tick.statements, "finish_send", finish_send)
+    monkeypatch.setattr(tick.outbox, "deliver", deliver)
     monkeypatch.setattr(tick, "_lock_statement", lock)
     monkeypatch.setattr(tick.features, "firm_effective_for", firm_effective_for)
     monkeypatch.setattr(tick.handles, "ensure_handle", ensure_handle)
@@ -163,10 +177,10 @@ def test_blocked_schedule_makes_nothing(monkeypatch):
 def test_catch_up_leaves_old_drafts_and_failed_send_is_counted(monkeypatch):
     _patch(monkeypatch, set())
 
-    async def failing(db, stmt, *, user):
+    async def failing(db, stmt, *, user, again=False):
         raise ValueError("Add a valid email address for this client first.")
 
-    monkeypatch.setattr(tick.statements, "send", failing)
+    monkeypatch.setattr(tick.statements, "begin_send", failing)
     s = _schedule(anchor_date=date(2027, 1, 5), next_run_on=date(2027, 1, 5))
     got = asyncio.run(tick.run_firm(FakeDb([s], COMPANY), FIRM))
     assert got == {"created": 3, "sent": 0, "held": 2, "failed": 1}
@@ -178,6 +192,41 @@ def test_send_happens_after_commit(monkeypatch):
     _patch(monkeypatch, set(), events)
     asyncio.run(tick.run_firm(FakeDb([_schedule()], COMPANY, events), FIRM))
     assert events.index("send") > events.index("commit")
+
+
+def test_provider_refusal_writes_send_error(monkeypatch):
+    _patch(monkeypatch, set())
+    made = {}
+
+    async def refused(out):
+        made["stmt"] = out.stmt
+        return "Throttling"
+
+    monkeypatch.setattr(tick.outbox, "deliver", refused)
+    got = asyncio.run(tick.run_firm(FakeDb([_schedule()], COMPANY), FIRM))
+    assert got["failed"] == 1 and "Throttling" in made["stmt"].send_error and made["stmt"].status == "draft"
+
+
+def test_failure_after_the_provider_call_leaves_it_sending_without_an_error(monkeypatch):
+    """The provider answered but recording it failed: the statement stays "sending" (shown as "may have been
+    sent" later), no send_error claims it didn't go out, and the next run doesn't send it again."""
+    _patch(monkeypatch, set())
+    sent = []
+
+    async def deliver(out):
+        sent.append(out.stmt)
+        return None
+
+    def finish_send(db, stmt, out, error, *, user):
+        raise RuntimeError("connection lost")
+
+    monkeypatch.setattr(tick.outbox, "deliver", deliver)
+    monkeypatch.setattr(tick.statements, "finish_send", finish_send)
+    db = FakeDb([_schedule()], COMPANY)
+    got = asyncio.run(tick.run_firm(db, FIRM))
+    stmt = sent[0]
+    assert got["failed"] == 1 and stmt.sending_at is not None and stmt.send_error == "" and not db.updates
+    assert asyncio.run(tick._send(db, FIRM, stmt.id)) is False and len(sent) == 1
 
 
 def test_bad_schedule_does_not_stop_the_next(monkeypatch):
@@ -228,6 +277,8 @@ def test_billing_notifications():
         ("billing_failed", "billing:failed:1", "1 billing statement didn't send"),
         ("billing_ready", "billing:ready:3", "3 billing statements ready to send")]
     assert build(**args, billing=None) == [] and build(**args, billing={"ready": 0, "failed": 0}) == []
+    proof = build(**args, billing={"ready": 0, "failed": 0, "proof": 1})
+    assert [(n.kind, n.key, n.title) for n in proof] == [("billing_proof", "billing:proof:1", "1 payment proof to check")]
 
 
 def test_internal_tick_needs_the_secret(monkeypatch):

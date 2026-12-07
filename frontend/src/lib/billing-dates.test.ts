@@ -87,19 +87,52 @@ describe("billing date rebase", () => {
   it("re-counts a changed frequency from today, never repeating the last date", () => {
     const old = r("monthly", "2027-01-05");
     const weekly = r("weekly", "2027-02-26");
-    const offset = editedOffset(old, weekly, 3, "2027-03-05");
+    const offset = editedOffset(old, weekly, 3, "2027-03-05", "2027-03-05");
     expect(nextDates({ ...weekly, offset }, 3, 1)).toEqual(["2027-03-12"]);
   });
 
   it("keeps the offset when nothing changed and starts at the anchor before any statement", () => {
     const saved = { ...r("monthly", "2027-01-05"), offset: 3 };
-    expect(editedOffset(saved, r("monthly", "2027-01-05"), 2, "2027-06-01")).toBe(3);
-    expect(editedOffset(saved, r("monthly", "2027-06-10"), 0, "2027-06-01")).toBe(0);
+    expect(editedOffset(saved, r("monthly", "2027-01-05"), 2, "2027-06-01", "2027-02-05")).toBe(3);
+    expect(editedOffset(saved, r("monthly", "2027-06-10"), 0, "2027-06-01", null)).toBe(0);
   });
 
   it("still ends after N statements made", () => {
     const rule = r("monthly", "2027-01-05", { endKind: "count", endCount: 4 });
     const offset = rebase(rule, 2, "2027-06-01", occurrence(rule, 1));
     expect(nextDates({ ...rule, offset }, 2, 10)).toEqual(["2027-06-05", "2027-07-05"]);
+  });
+
+  describe("after the anchor moved ahead (negative offset)", () => {
+    const today = "2027-03-01";
+    const lastIssued = "2027-02-05";
+    const old = r("monthly", "2027-01-05");
+    const moved = r("monthly", "2027-06-05");
+    const offset = editedOffset(old, moved, 2, today, lastIssued);
+    const saved = { ...moved, offset };
+
+    it("goes negative and previews without throwing", () => {
+      expect(offset).toBeLessThan(0);
+      expect(() => nextDates(saved, 2, 3)).not.toThrow();
+    });
+
+    it("a frequency change and a resume stay on or after today and after the last statement", () => {
+      const weekly = r("weekly", "2027-06-05");
+      const w = editedOffset(saved, weekly, 2, today, lastIssued);
+      const first = nextDates({ ...weekly, offset: w }, 2, 1)[0];
+      expect(first >= today && first > lastIssued).toBe(true);
+      const same = editedOffset(saved, saved, 2, today, lastIssued);
+      expect(nextDates({ ...moved, offset: same }, 2, 1)[0] > lastIssued).toBe(true);
+    });
+
+    it("nextDates skips indexes before the anchor instead of throwing", () => {
+      expect(nextDates({ ...moved, offset: -5 }, 2, 2)).toEqual(["2027-06-05", "2027-07-05"]);
+    });
+
+    it("a statement made today pushes the next date past today", () => {
+      const weekly = r("weekly", "2027-01-01");
+      const w = editedOffset(r("monthly", "2027-01-05"), weekly, 3, "2027-03-05", "2027-03-05");
+      expect(nextDates({ ...weekly, offset: w }, 3, 1)[0] > "2027-03-05").toBe(true);
+    });
   });
 });

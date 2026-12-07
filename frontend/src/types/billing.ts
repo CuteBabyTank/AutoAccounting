@@ -80,6 +80,7 @@ export interface ScheduleRow {
   created_count: number;
   /** Statement k falls on anchor step k + this (moved by a resume or a rule change; see billing-dates `rebase`). */
   occurrence_offset: number;
+  last_issue_date: string | null;
   next_run_on: string | null;
   last_error: string;
   next_dates: string[];

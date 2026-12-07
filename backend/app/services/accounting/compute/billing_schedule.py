@@ -105,14 +105,15 @@ def rebase(rule: Rule, created_count: int, today: date, after: date | None = Non
     return rule.offset
 
 
-def edited_offset(old: Rule, new: Rule, created_count: int, was_active: bool, active: bool, today: date) -> int:
+def edited_offset(old: Rule, new: Rule, created_count: int, was_active: bool, active: bool, today: date,
+                  last_issued: date | None) -> int:
     """The offset after a schedule edit (Controller Ruling S): a resume, or a new frequency / anchor once statements
     exist, restarts at the first step on or after today (and after the last statement), so nothing paused or
-    re-counted is back-dated. A new rule with nothing made yet starts from its anchor (offset 0)."""
+    re-counted is back-dated. A new rule with nothing made yet starts from its anchor (offset 0).
+    ``last_issued`` is the schedule's real last statement date (any status), never a computed one."""
     rule_changed = (old.frequency, old.anchor) != (new.frequency, new.anchor)
     if (active and not was_active) or (rule_changed and created_count > 0):
-        last = occurrence(old, created_count - 1) if created_count > 0 else None
-        return rebase(new, created_count, today, last)
+        return rebase(new, created_count, today, last_issued)
     return 0 if rule_changed else old.offset
 
 

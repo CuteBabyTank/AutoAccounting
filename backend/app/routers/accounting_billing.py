@@ -404,7 +404,8 @@ def _schedule_lines(lines: list[LineIn]) -> list[dict]:
         raise _bad(exc) from None
 
 
-def schedule_row(s: AABillingSchedule, company: AACompany | None, today: date) -> dict:
+def schedule_row(s: AABillingSchedule, company: AACompany | None, today: date,
+                 last_issue: date | None = None) -> dict:
     subtotal, vat, total = statements.totals(s.lines or [], s.add_vat)
     return {
         "id": s.id, "company_id": s.company_id, "company_name": company.registered_name if company else "",
@@ -412,10 +413,21 @@ def schedule_row(s: AABillingSchedule, company: AACompany | None, today: date) -
         "total": _money(total), "frequency": s.frequency, "anchor_date": s.anchor_date, "end_kind": s.end_kind,
         "end_date": s.end_date, "end_count": s.end_count, "due_days": s.due_days, "auto_send": s.auto_send,
         "active": s.active, "created_count": s.created_count, "occurrence_offset": s.occurrence_offset or 0,
-        "next_run_on": s.next_run_on,
+        "next_run_on": s.next_run_on, "last_issue_date": last_issue,
         "last_error": s.last_error, "next_dates": sched.next_dates(_rule(s), s.created_count, today, 3),
         "blocked": blocked_reason(s, company),
     }
+
+
+async def _last_issued(db: AsyncSession, ent: uuid.UUID, schedule_ids: set[uuid.UUID]) -> dict[uuid.UUID, date]:
+    """The real last statement date per schedule (any status: void keeps its date), one grouped query."""
+    if not schedule_ids:
+        return {}
+    rows = (await db.execute(
+        select(AABillingStatement.schedule_id, func.max(AABillingStatement.issue_date))
+        .where(AABillingStatement.enterprise_id == ent, AABillingStatement.schedule_id.in_(schedule_ids))
+        .group_by(AABillingStatement.schedule_id))).all()
+    return {sid: d for sid, d in rows}
 
 
 async def _schedule(db: AsyncSession, ent: uuid.UUID, schedule_id: uuid.UUID, *,
@@ -448,7 +460,8 @@ async def list_schedules(company_id: uuid.UUID | None = None, user: User = Depen
         AABillingSchedule.created_at))).scalars().all()
     companies = await _names(db, ent, {s.company_id for s in rows})
     today = statements.today()
-    return {"schedules": [schedule_row(s, companies.get(s.company_id), today) for s in rows]}
+    last = await _last_issued(db, ent, {s.id for s in rows})
+    return {"schedules": [schedule_row(s, companies.get(s.company_id), today, last.get(s.id)) for s in rows]}
 
 
 @router.post("/billing/schedules")
@@ -475,7 +488,7 @@ async def create_schedule(body: ScheduleIn, user: User = Depends(get_current_use
     audit.record(db, ent=ent, company_id=company.id, user=user, entity="billing_schedule", entity_id=s.id,
                  action="create", before=None, after=audit.snapshot(s, _SCHEDULE_FIELDS), label="Billing schedule")
     await db.commit()
-    return schedule_row(s, company, today)
+    return schedule_row(s, company, today, None)
 
 
 @router.patch("/billing/schedules/{schedule_id}")
@@ -499,7 +512,9 @@ async def update_schedule(schedule_id: uuid.UUID, body: SchedulePatch, user: Use
         _check_anchor(body.anchor_date, today)
         s.anchor_date = body.anchor_date
     _check_rule(s)
-    s.occurrence_offset = sched.edited_offset(old_rule, _rule(s), s.created_count, was_active, s.active, today)
+    last_issued = (await _last_issued(db, ent, {s.id})).get(s.id)
+    s.occurrence_offset = sched.edited_offset(old_rule, _rule(s), s.created_count, was_active, s.active, today,
+                                              last_issued)
     _refresh_next_run(s, today)
     if s.active:
         s.last_error = ""
@@ -507,7 +522,7 @@ async def update_schedule(schedule_id: uuid.UUID, body: SchedulePatch, user: Use
     audit.record(db, ent=ent, company_id=s.company_id, user=user, entity="billing_schedule", entity_id=s.id,
                  action="update", before=before, after=audit.snapshot(s, _SCHEDULE_FIELDS), label="Billing schedule")
     await db.commit()
-    return schedule_row(s, company, today)
+    return schedule_row(s, company, today, last_issued)
 
 
 @router.delete("/billing/schedules/{schedule_id}")

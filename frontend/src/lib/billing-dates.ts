@@ -46,9 +46,15 @@ export function occurrence(rule: Rule, n: number): string {
 /** The next `n` statement dates, starting after `createdCount` already made. Honors how the schedule ends. */
 export function nextDates(rule: Rule, createdCount = 0, n = 3): string[] {
   const out: string[] = [];
-  for (let i = Math.max(createdCount, 0); out.length < n; i++) {
+  for (let i = Math.max(createdCount, 0); out.length < n && i < createdCount + 20000; i++) {
     if (rule.endKind === "count" && rule.endCount !== null && i >= rule.endCount) break;
-    const d = occurrence(rule, i);
+    let d: string;
+    try {
+      d = occurrence(rule, i);
+    } catch {
+      if (i + (rule.offset ?? 0) < 0) continue; // before the anchor: skip, as the server's `occurrences` stops
+      break;
+    }
     if (rule.endKind === "date" && rule.endDate !== null && d > rule.endDate) break;
     out.push(d);
   }
@@ -61,18 +67,24 @@ export function rebase(rule: Rule, createdCount: number, today: string, after: s
   const base: Rule = { ...rule, offset: 0 };
   const floor = after !== null && after >= today ? addDaysIso(after, 1) : today;
   for (let j = 0; j < 20000; j++) {
-    if (occurrence(base, j) >= floor) return j - createdCount;
+    let d: string;
+    try {
+      d = occurrence(base, j);
+    } catch {
+      break;
+    }
+    if (d >= floor) return j - createdCount;
   }
   return rule.offset ?? 0;
 }
 
 /** The offset after an edit, as the server's `rebased_offset`: a new frequency / first date once statements exist
- *  restarts at the first step on or after today; with none made yet it starts at the anchor. */
-export function editedOffset(old: Rule, next: Rule, createdCount: number, today: string): number {
+ *  restarts at the first step on or after today and after `lastIssued` (the real last statement date); with none made yet it starts at the anchor. */
+export function editedOffset(old: Rule, next: Rule, createdCount: number, today: string, lastIssued: string | null): number {
   const changed = old.frequency !== next.frequency || old.anchor !== next.anchor;
   if (!changed) return old.offset ?? 0;
   if (createdCount === 0) return 0;
-  return rebase(next, createdCount, today, occurrence(old, createdCount - 1));
+  return rebase(next, createdCount, today, lastIssued);
 }
 
 /** Same checks as the server's `rule_problem`; null when the rule is fine. */

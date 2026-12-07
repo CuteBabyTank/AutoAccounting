@@ -75,7 +75,7 @@ export default function ScheduleForm({ companyId, schedule, onClose, onSaved }: 
       frequency: schedule.frequency, anchor: schedule.anchor_date, endKind: schedule.end_kind, endDate: schedule.end_date,
       endCount: schedule.end_count, offset: schedule.occurrence_offset,
     };
-    const offset = editedOffset(saved, rule, schedule.created_count, manilaToday());
+    const offset = editedOffset(saved, rule, schedule.created_count, manilaToday(), schedule.last_issue_date ?? null);
     return nextDates({ ...rule, offset }, schedule.created_count, 3);
   },
     // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -19,7 +19,12 @@ def test_backfill_maps_owners_admins_and_staff():
         assert column in sql
 
 
-def test_backfill_reactivates_staff_accounts_after_moving_their_flag():
-    # Staff deactivation moves to the membership; the account itself turns back on (platform disables stay).
-    sql = "\n".join(backfill_statements())
-    assert "UPDATE users SET is_active = true" in sql and "platform_disabled_at IS NULL" in sql
+def test_backfill_reactivates_staff_accounts_only_with_the_one_time_insert():
+    # Staff deactivation moves to the membership; the account itself turns back on (platform disables stay),
+    # but only for the rows the first-run insert just copied, never on later restarts.
+    stmts = [s for s in backfill_statements() if "UPDATE users SET is_active = true" in s]
+    assert len(stmts) == 1
+    sql = stmts[0]
+    assert "INSERT INTO memberships" in sql and "RETURNING" in sql
+    assert "NOT EXISTS (SELECT 1 FROM memberships)" in sql
+    assert "platform_disabled_at IS NULL" in sql

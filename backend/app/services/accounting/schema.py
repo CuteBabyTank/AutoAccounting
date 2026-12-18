@@ -31,7 +31,10 @@ def backfill_statements() -> list[str]:
         "jsonb_array_elements_text(s.mail_handle_aliases) AS a(handle) ON CONFLICT (handle) DO NOTHING",
         # Spaces: one membership per person per firm, made once from today's users (owners and admins own their
         # own firm; staff belong to their enterprise). Later changes go through the app, never this statement.
-        "INSERT INTO memberships (id, firm_id, user_id, role, access, is_active, suspended_with_firm, created_at) "
+        # Staff deactivation then lives on the membership, so in the same one-time statement the accounts of the
+        # staff just copied turn back on (platform disables stay).
+        "WITH inserted AS (INSERT INTO memberships "
+        "(id, firm_id, user_id, role, access, is_active, suspended_with_firm, created_at) "
         "SELECT gen_random_uuid(), firm_id, user_id, role::memberrole, access, is_active, suspended_with_firm, now() "
         "FROM ("
         "SELECT u.id AS firm_id, u.id AS user_id, 'enterprise' AS role, NULL::jsonb AS access, "
@@ -39,10 +42,9 @@ def backfill_statements() -> list[str]:
         "UNION ALL "
         "SELECT u.enterprise_id, u.id, u.role::text, u.access, u.is_active, u.suspended_with_firm FROM users u "
         "WHERE u.role IN ('manager', 'employee') AND u.enterprise_id IS NOT NULL"
-        ") src WHERE NOT EXISTS (SELECT 1 FROM memberships)",
-        # Staff deactivation now lives on the membership: turn the account itself back on (platform disables stay).
-        "UPDATE users SET is_active = true WHERE role IN ('manager', 'employee') AND platform_disabled_at IS NULL "
-        "AND is_active = false AND EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = users.id)",
+        ") src WHERE NOT EXISTS (SELECT 1 FROM memberships) RETURNING user_id, role) "
+        "UPDATE users SET is_active = true WHERE id IN (SELECT user_id FROM inserted "
+        "WHERE role IN ('manager', 'employee')) AND platform_disabled_at IS NULL AND is_active = false",
     ]
 
 

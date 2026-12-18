@@ -154,7 +154,7 @@ async def _fail_upload(upload_id: uuid.UUID, user_id: str, firm_id: uuid.UUID) -
         await _bind_job_firm(db, firm_id)
 
     async def bind_initiator(db: AsyncSession) -> None:
-        await bind_session_user(db, user_id)
+        await bind_session_user(db, user_id, str(firm_id))  # the initiator acting in this upload's firm
 
     for attempt, bind in enumerate((bind_owner, bind_owner, bind_initiator), 1):
         try:

@@ -366,8 +366,8 @@ async def test_route_session_preserves_outer_transaction_and_rls_identity(monkey
             pass
         async def commit(self):
             pass
-    async def bind(db, identity):
-        identities.append(identity)
+    async def bind(db, identity, firm=None):
+        identities.append((identity, firm))
     @contextmanager
     def firm_reads(db, ent):
         yield
@@ -378,4 +378,4 @@ async def test_route_session_preserves_outer_transaction_and_rls_identity(monkey
     async with actions.route_session(Parent(), user) as child:
         await child.commit()  # existing handlers may commit and then keep reading
     assert options == {'bind': connection, 'expire_on_commit': False, 'join_transaction_mode': 'create_savepoint'}
-    assert identities == [str(user.id)]
+    assert identities == [(str(user.id), str(user.id))]  # bound in the request's space too

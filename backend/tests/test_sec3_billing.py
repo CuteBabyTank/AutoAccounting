@@ -35,7 +35,7 @@ def _extraction(monkeypatch, moved: bool):
 
     async def execute(statement, params=None):
         if isinstance(statement, TextClause):
-            assert params == {"uid": str(owner.id)}
+            assert params == {"uid": str(owner.id), "fid": ""}  # owner binds: own firm
             return None
         # The old resolver follows the uploader's new membership using this query.
         if getattr(statement, "column_descriptions", [{}])[0].get("entity") is User:

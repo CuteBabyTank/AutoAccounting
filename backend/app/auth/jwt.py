@@ -45,6 +45,7 @@ def credential_version(changed_at: datetime | None) -> int:
 def create_access_token(
     user_id: str,
     *,
+    ws: str | None = None,
     scope: str | None = None,
     expires_minutes: int | None = None,
     password_changed_at: datetime | None = None,
@@ -61,6 +62,8 @@ def create_access_token(
         "jti": str(uuid.uuid4()),
         "pwd": credential_version(password_changed_at),
     }
+    if ws is not None:
+        payload["ws"] = str(ws)  # the space (firm id) the session acts in; checked against memberships per request
     if scope is not None:
         payload["scope"] = scope
     return jwt.encode(
@@ -71,10 +74,12 @@ def create_access_token(
     )
 
 
-def create_sse_token(user_id: str, *, password_changed_at: datetime | None = None) -> str:
+def create_sse_token(
+    user_id: str, *, ws: str | None = None, password_changed_at: datetime | None = None,
+) -> str:
     """Mint a short-lived, SSE-scoped token for the realtime stream URL."""
     return create_access_token(
-        user_id, scope=_SCOPE_SSE, expires_minutes=_SSE_TOKEN_TTL_MINUTES,
+        user_id, ws=ws, scope=_SCOPE_SSE, expires_minutes=_SSE_TOKEN_TTL_MINUTES,
         password_changed_at=password_changed_at,
     )
 

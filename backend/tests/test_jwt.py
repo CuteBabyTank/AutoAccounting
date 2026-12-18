@@ -66,3 +66,19 @@ def test_missing_sub_rejected():
     }
     bad = jose_jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
     assert verify_token(bad) is None
+
+
+def test_access_token_carries_the_space():
+    tok = create_access_token(str(uuid.uuid4()), ws="0e2c9c1e-6f00-4a5e-9a7d-2c3e1f9b0a11")
+    assert verify_token(tok)["ws"] == "0e2c9c1e-6f00-4a5e-9a7d-2c3e1f9b0a11"
+
+
+def test_old_tokens_without_space_still_verify():
+    assert "ws" not in verify_token(create_access_token(str(uuid.uuid4())))
+
+
+def test_sse_token_carries_the_space():
+    from app.auth.jwt import create_sse_token
+    ws = str(uuid.uuid4())
+    payload = verify_token(create_sse_token(str(uuid.uuid4()), ws=ws))
+    assert payload["ws"] == ws and payload["scope"] == "sse"

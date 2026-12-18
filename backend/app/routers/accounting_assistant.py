@@ -65,7 +65,7 @@ async def _save_usage(ent, user: User, totals: dict) -> None:
     usage.platform.add(totals, day)
     async with async_session() as db:
         try:
-            await bind_session_user(db, str(user.id))
+            await bind_session_user(db, str(user.id), str(ent))  # the space the turn ran in
             await usage.record(db, ent, user.id, day, totals)
             await db.commit()
         except Exception:
@@ -136,7 +136,7 @@ async def assistant_chat(body: ChatIn, user: User = Depends(get_current_user), d
                     body.attachments.clear()
             # Its own session: the stream outlives the request's dependencies. RLS binds to the person, as everywhere.
             async with async_session() as db:
-                await bind_session_user(db, str(user.id))
+                await bind_session_user(db, str(user.id), str(ent))  # the request's space
                 ctx = tools.Ctx(db=db, user=user, ent=ent,
                                 write=body.write and not attachment_text and (await actions.permission(db, user))["allowed"])
                 ctx.attachment_text = attachment_text

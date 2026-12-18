@@ -25,7 +25,7 @@ async def test_detection_claim_is_durable_before_reading(monkeypatch, cancel):
 
     async def execute(statement, params=None):
         if isinstance(statement, TextClause):
-            assert params == {"uid": str(upload.enterprise_id)}
+            assert params == {"uid": str(upload.enterprise_id), "fid": ""}  # owner binds: own firm
             return None
         rows = next(results)
         return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: rows))

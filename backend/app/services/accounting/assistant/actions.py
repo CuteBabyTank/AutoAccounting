@@ -407,9 +407,10 @@ async def route_session(db: AsyncSession, user: User):
     await db.flush()
     async with AsyncSession(bind=await db.connection(), expire_on_commit=False,
                             join_transaction_mode='create_savepoint') as child:
-        await bind_session_user(child, str(user.id))
+        firm = scope_for(user)
+        await bind_session_user(child, str(user.id), str(firm))  # the request's space, as the parent session
         from app.services.accounting.assistant.scope import firm_reads
-        with firm_reads(child, scope_for(user)):
+        with firm_reads(child, firm):
             yield child
             await child.commit()
 

@@ -9,10 +9,13 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.database import async_session
 from app.auth.jwt import credential_version, verify_token
+from app.models.membership import Membership
 from app.models.user import User, UserRole
+from app.services.memberships import live_memberships, pick_space
 from app.auth.security import global_user_limiter
 
 security = HTTPBearer()
@@ -23,6 +26,8 @@ security = HTTPBearer()
 # context (``SET LOCAL`` is transaction-scoped and would otherwise vanish
 # after the first commit).
 _SESSION_USER_KEY = "rls_user_id"
+# The space (firm id) the session acts in, re-applied beside the user id. None = the user's own firm.
+_SESSION_FIRM_KEY = "rls_firm_id"
 
 
 @event.listens_for(AsyncSession.sync_session_class, "after_begin")
@@ -32,16 +37,22 @@ def _reapply_rls_guc(session, transaction, connection):
         # No bound user → policies see NULL → access denied. This is the
         # intended behaviour for anonymous / startup contexts.
         return
-    # Re-validate as UUID before interpolating; ``set_config`` requires a
+    firm_id = session.info.get(_SESSION_FIRM_KEY)
+    # Re-validate as UUIDs before interpolating; ``set_config`` requires a
     # string literal (parameter binds aren't honoured at this hook depth on
     # all drivers), so validation is the safety net against any hypothetical
-    # injection vector that mutates ``Session.info``.
+    # injection vector that mutates ``Session.info``. A bad firm id binds
+    # nothing at all rather than falling back to the user's own firm.
     try:
-        uuid.UUID(str(user_id))
+        user_id = str(uuid.UUID(str(user_id)))
+        firm_id = "" if firm_id is None else str(uuid.UUID(str(firm_id)))
     except ValueError:
         return
+    # Both in one statement, the firm always written ('' = the person's own firm) so an
+    # earlier space's value can never linger in this session.
     connection.exec_driver_sql(
-        f"SELECT set_config('app.current_user_id', '{user_id}', true)"
+        f"SELECT set_config('app.current_user_id', '{user_id}', true), "
+        f"set_config('app.current_firm_id', '{firm_id}', true)"
     )
 
 
@@ -50,22 +61,65 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
-async def bind_session_user(db: AsyncSession, user_id: str) -> None:
-    """Bind the request's user id to the SQLAlchemy session so RLS sees it.
+async def bind_session_user(db: AsyncSession, user_id: str, firm_id: str | None = None) -> None:
+    """Bind the request's user id (and the firm it acts in) to the SQLAlchemy session so RLS sees them.
 
     Stored in ``Session.info`` and re-applied via ``SET LOCAL`` on every
     transaction begin (see ``_reapply_rls_guc``). ``is_local=true`` keeps
-    the GUC scoped to the current transaction, so it cannot leak across
+    the GUCs scoped to the current transaction, so they cannot leak across
     pooled connections. Anonymous sessions (no bind) leave the GUC unset,
     ``current_setting('app.current_user_id', true)`` returns NULL and every
     RLS USING/WITH CHECK clause evaluates false, denying all access.
+
+    ``firm_id`` is the space: RLS admits it only while the user has a live,
+    active membership there. None (written as '') means the user's own firm,
+    which is what binds of a firm owner (background jobs) want.
     """
+    firm = None if firm_id is None else str(firm_id)
     db.sync_session.info[_SESSION_USER_KEY] = str(user_id)
+    db.sync_session.info[_SESSION_FIRM_KEY] = firm
     # Apply immediately for the in-flight transaction.
     await db.execute(
-        text("SELECT set_config('app.current_user_id', :uid, true)"),
-        {"uid": str(user_id)},
+        text("SELECT set_config('app.current_user_id', :uid, true), "
+             "set_config('app.current_firm_id', :fid, true)"),
+        {"uid": str(user_id), "fid": firm or ""},
     )
+
+
+SPACE_GONE = {"code": "space_gone", "message": "You're no longer in this space."}
+
+
+def _space_gone() -> HTTPException:
+    return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=dict(SPACE_GONE))
+
+
+async def apply_space(db: AsyncSession, user: User, ws: str | None) -> Membership | None:
+    """Act as the person's membership in the token's space (or the default one).
+
+    A named space must be a live, active membership right now (removed or
+    deactivated = refused at once, never a fallback to another space). The
+    membership's role / firm / access are written onto the loaded ``User`` as
+    committed values, so nothing is flushed back to ``users``. Admins keep
+    their role. No memberships and no claim: the user is left as loaded.
+    """
+    user.space_id = None
+    wanted: uuid.UUID | None = None
+    if ws is not None:
+        try:
+            wanted = uuid.UUID(str(ws))
+        except ValueError:
+            raise _space_gone()
+    picked = pick_space(user.id, await live_memberships(db, user.id), wanted)
+    if picked is None:
+        if wanted is not None:
+            raise _space_gone()
+        return None
+    if user.role != UserRole.ADMIN:
+        set_committed_value(user, "role", UserRole(picked.role.value))
+    set_committed_value(user, "enterprise_id", None if picked.firm_id == user.id else picked.firm_id)
+    set_committed_value(user, "access", picked.access)
+    user.space_id = picked.firm_id
+    return picked
 
 
 async def _get_active_user(db: AsyncSession, payload: dict) -> User:
@@ -110,11 +164,14 @@ async def get_current_user(
         )
     user = await _get_active_user(db, payload)
 
-    # Bind identity to the DB session so RLS policies on the aa_* tables
-    # can filter to the current user's firm. Done after the user lookup
-    # because we need ``user.id`` first; the users table itself is not under
-    # RLS, so the lookup above is unaffected.
-    await bind_session_user(db, str(user.id))
+    # Act in the token's space (memberships has no RLS), then bind identity
+    # and that firm to the DB session so RLS policies on the aa_* tables
+    # admit only a firm the person is a live, active member of. Done after
+    # the user lookup because we need ``user.id`` first; the users table
+    # itself is not under RLS, so the lookup above is unaffected.
+    await apply_space(db, user, payload.get("ws"))
+    space_id = user.space_id
+    await bind_session_user(db, str(user.id), str(space_id) if space_id else None)
 
     return user
 

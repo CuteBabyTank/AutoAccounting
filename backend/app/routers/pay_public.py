@@ -29,7 +29,8 @@ from app.edge import client_ip
 from app.models.accounting import (
     AABillingStatement, AAMailMessage, AAPaymentMethod, AAPayToken,
 )
-from app.models.user import User, UserRole
+from app.models.user import User
+from app.services.memberships import is_firm_owner
 from app.services import features
 from app.services.accounting import audit
 from app.services.accounting.billing import qr, statements
@@ -80,8 +81,8 @@ async def find_statement(db: AsyncSession, token: str, *, lock: bool = False) ->
     if entry is None:
         return None
     owner = await db.get(User, entry.enterprise_id)  # users is outside accounting RLS
-    if (owner is None or owner.role not in (UserRole.ENTERPRISE, UserRole.ADMIN) or not owner.is_active
-            or owner.platform_disabled_at is not None):
+    if (owner is None or not owner.is_active or owner.platform_disabled_at is not None
+            or not await is_firm_owner(db, owner)):  # ownership = own-space membership, not the role mirror
         return None
     toggles, overrides = await features.load_state(db)
     if not features.resolve(toggles, overrides.get(owner.id, {}))["billing"]:

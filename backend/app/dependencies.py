@@ -15,7 +15,7 @@ from app.database import async_session
 from app.auth.jwt import credential_version, verify_token
 from app.models.membership import Membership
 from app.models.user import User, UserRole
-from app.services.memberships import live_memberships, pick_space, unavailable_firms
+from app.services.memberships import is_firm_owner, live_memberships, pick_space, unavailable_firms
 from app.auth.security import global_user_limiter
 
 security = HTTPBearer()
@@ -131,7 +131,8 @@ async def apply_space(db: AsyncSession, user: User, ws: str | None) -> Membershi
     deactivated = refused at once, never a fallback to another space). The
     membership's role / firm / access are written onto the loaded ``User`` as
     committed values, so nothing is flushed back to ``users``. Admins keep
-    their role. No memberships and no claim: the user is left as loaded.
+    their role. No active space and no claim: the user acts as UNVERIFIED
+    (admins as loaded), whatever the mirror says.
     """
     user.space_id = None
     user.__dict__.pop(_SPACE_ATTR, None)
@@ -148,6 +149,12 @@ async def apply_space(db: AsyncSession, user: User, ws: str | None) -> Membershi
     if picked is None:
         if wanted is not None:
             raise _space_gone()
+        if user.role != UserRole.ADMIN:
+            # No active space: never act on the users row's mirror (it can still name a firm whose membership
+            # is deactivated or whose owner is suspended). The person is a plain signed-in account.
+            space = (UserRole.UNVERIFIED, None, None)
+            user.__dict__[_SPACE_ATTR] = space
+            _write_space(user, space)
         return None
     _set_space(user, picked)
     return picked
@@ -253,7 +260,8 @@ async def get_enterprise_context(
             raise HTTPException(status_code=403, detail="Manager has no enterprise assigned")
         result = await db.execute(select(User).where(User.id == user.enterprise_id))
         parent = result.scalar_one_or_none()
-        if not parent or parent.role != UserRole.ENTERPRISE:
+        # The parent's users row mirrors its own default space; ownership is its own membership.
+        if not parent or not await is_firm_owner(db, parent):
             raise HTTPException(status_code=403, detail="Manager's enterprise not found")
         return EnterpriseContext(caller=user, enterprise=parent)
     return EnterpriseContext(caller=user, enterprise=user)

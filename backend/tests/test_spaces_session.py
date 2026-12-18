@@ -353,3 +353,15 @@ async def test_unavailable_firms_query_covers_inactive_and_platform_disabled():
     await unavailable_firms(db, [uuid.uuid4()])
     sql = db.statements[0][0]
     assert "is_active" in sql and "platform_disabled_at IS NOT NULL" in sql
+
+
+@pytest.mark.asyncio
+async def test_no_active_space_never_acts_on_the_mirror():
+    # A deactivated manager's mirror still names the firm; the request must not act in it.
+    firm_a = uuid.uuid4()
+    user = _user(UserRole.MANAGER, enterprise_id=firm_a, access={"off": []})
+    db = StubDB([_m(firm_a, user.id, MemberRole.MANAGER, is_active=False)])
+    assert await apply_space(db, user, None) is None
+    assert user.role == UserRole.UNVERIFIED and user.enterprise_id is None and user.access is None
+    assert user.space_id is None
+    _not_dirty(user)

@@ -166,10 +166,15 @@ async def load_state(db: AsyncSession) -> tuple[dict[str, bool], dict[uuid.UUID,
 
 
 async def firm_effective_for(db: AsyncSession, user: User) -> dict[str, bool]:
-    """The firm's switches (platform maintenance), before the person's own access."""
+    """The caller's firm's switches (platform maintenance), before the person's own access."""
+    return await firm_switches(db, firm_of(user))
+
+
+async def firm_switches(db: AsyncSession, firm_id: uuid.UUID | None) -> dict[str, bool]:
+    """One firm's switches by its id. Use this for a loaded owner row: its role only mirrors the owner's
+    default space (an owner who also works at another firm reads EMPLOYEE there), so ``firm_of`` can't name it."""
     toggles, overrides = await load_state(db)
-    firm = firm_of(user)
-    return resolve(toggles, overrides.get(firm, {}) if firm else {})
+    return resolve(toggles, overrides.get(firm_id, {}) if firm_id else {})
 
 
 async def effective_for(db: AsyncSession, user: User) -> dict[str, bool]:

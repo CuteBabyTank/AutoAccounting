@@ -52,7 +52,10 @@ def test_mirror_matches_the_default_space():
     assert mirror_for(me, [m(firm, me, "manager")]) == (UserRole.MANAGER, firm)
     assert mirror_for(me, [m(me, me, "enterprise")]) == (UserRole.ENTERPRISE, None)
     assert mirror_for(me, []) == (UserRole.UNVERIFIED, None)
-    assert mirror_for(me, [m(firm, me, active=False)]) == (UserRole.UNVERIFIED, None)
+    # Deactivated staff keep their place in the admin list: an inactive membership still names the mirror's
+    # default when nothing active exists (the request itself never acts in it; see apply_space).
+    assert mirror_for(me, [m(firm, me, active=False)]) == (UserRole.EMPLOYEE, firm)
+    assert mirror_for(me, [m(firm, me, active=False), m(me, me, "enterprise")]) == (UserRole.ENTERPRISE, None)
 
 
 def test_space_kind():
@@ -136,3 +139,21 @@ def test_sync_user_row_applies_mirror_but_not_to_admins():
     db2 = StubDb([m(firm, a.id)])
     asyncio.run(ms.sync_user_row(db2, a))
     assert a.role == UserRole.ADMIN and a.enterprise_id is None and not db2.stmts
+
+
+def test_has_own_space_reads_the_own_live_membership():
+    me = uuid4()
+    db = StubDb(uuid4())
+    assert asyncio.run(ms.has_own_space(db, me)) is True
+    s = sql(db.stmts[0])
+    assert "memberships.firm_id =" in s and "memberships.user_id =" in s and "removed_at IS NULL" in s
+    assert asyncio.run(ms.has_own_space(StubDb(None), me)) is False
+
+
+def test_is_firm_owner_ignores_the_users_row_mirror():
+    owner_also_staff = User(id=uuid4(), role=UserRole.EMPLOYEE, enterprise_id=uuid4())
+    assert asyncio.run(ms.is_firm_owner(StubDb(uuid4()), owner_also_staff)) is True
+    mirror_says_owner = User(id=uuid4(), role=UserRole.ENTERPRISE)
+    assert asyncio.run(ms.is_firm_owner(StubDb(None), mirror_says_owner)) is False
+    admin, db = User(id=uuid4(), role=UserRole.ADMIN), StubDb(None)
+    assert asyncio.run(ms.is_firm_owner(db, admin)) is True and not db.stmts

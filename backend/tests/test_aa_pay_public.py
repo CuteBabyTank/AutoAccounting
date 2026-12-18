@@ -209,13 +209,15 @@ def test_guard_headers_and_limits(monkeypatch):
 
 def test_draft_and_disabled_firm_are_not_public(monkeypatch):
     from app.services import features
-    owner = SimpleNamespace(id=FIRM, role=pp.UserRole.ENTERPRISE, is_active=True, platform_disabled_at=None)
+    # The users row mirrors the owner's default space (here: staff at another firm); ownership is the own space.
+    owner = SimpleNamespace(id=FIRM, role="employee", is_active=True, platform_disabled_at=None)
     entry = SimpleNamespace(token=TOKEN, enterprise_id=FIRM, statement_id=uuid.uuid4())
 
-    def run(stmt, on=True, active=True):
+    def run(stmt, on=True, active=True, owns=True):
         owner.is_active = active
         db = _db([entry], [stmt] if stmt else [])
         db.get = AsyncMock(return_value=owner)
+        monkeypatch.setattr(pp, "is_firm_owner", AsyncMock(return_value=owns))
         monkeypatch.setattr(features, "load_state", AsyncMock(return_value=({"billing": on}, {})))
         monkeypatch.setattr(pp, "bind_session_user", AsyncMock())
         return asyncio.run(pp.find_statement(db, TOKEN))
@@ -225,6 +227,7 @@ def test_draft_and_disabled_firm_are_not_public(monkeypatch):
     assert run(_stmt(pay_token="other" * 8)) is None
     assert run(_stmt(), on=False) is None
     assert run(_stmt(), active=False) is None
+    assert run(_stmt(), owns=False) is None
 
 
 def test_mpo_phone_photo_accepted_as_jpeg(monkeypatch):

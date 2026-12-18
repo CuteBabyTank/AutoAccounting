@@ -17,6 +17,12 @@ from app.services.accounting import pipeline
 from tests.test_sec3_job_boundaries import JobDB, Result, session_factory
 
 
+@pytest.fixture(autouse=True)
+def _owners_by_role(monkeypatch):
+    from tests.spaces_stub import owners_by_role
+    owners_by_role(monkeypatch, pipeline)
+
+
 class FailureDB(JobDB):
     """Execute file/upload SQL against a tiny SQLite persistence double, including joins and predicates."""
 

@@ -15,6 +15,12 @@ from app.routers import accounting
 from app.services.accounting import jobs, pipeline
 
 
+@pytest.fixture(autouse=True)
+def _owners_by_role(monkeypatch):
+    from tests.spaces_stub import owners_by_role
+    owners_by_role(monkeypatch, pipeline)
+
+
 @pytest.mark.parametrize("cancel", [False, True, None], ids=["unreadable", "interrupted", "already_capped"])
 async def test_detection_claim_is_durable_before_reading(monkeypatch, cancel):
     upload = SimpleNamespace(id=uuid.uuid4(), enterprise_id=uuid.uuid4(), processed_files=0)

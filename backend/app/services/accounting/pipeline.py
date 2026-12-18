@@ -25,6 +25,7 @@ from app.database import async_session
 from app.dependencies import bind_session_user
 from app.models.accounting import AAAccount, AACompany, AADocument, AAFile, AASupplierRule, AAUpload
 from app.models.user import User, UserRole
+from app.services.memberships import is_firm_owner
 from app.services import gemini_service
 from app.services.accounting import audit, duplicates, gemini as aa_gemini
 from app.services.accounting.assignment import lock_firm
@@ -187,7 +188,8 @@ async def _fail_upload(upload_id: uuid.UUID, user_id: str, firm_id: uuid.UUID) -
 async def _bind_job_firm(db: AsyncSession, firm_id: uuid.UUID) -> User:
     """The server-supplied firm owns persistence; the initiating user is attribution only."""
     owner = await db.get(User, firm_id)  # users is outside accounting RLS
-    if owner is None or owner.role not in (UserRole.ENTERPRISE, UserRole.ADMIN):
+    # Ownership is the own-space membership (the users row only mirrors the owner's default space).
+    if owner is None or not await is_firm_owner(db, owner):
         raise ValueError("Upload firm owner is missing or invalid")
     await bind_session_user(db, str(owner.id))
     return owner
@@ -525,7 +527,7 @@ async def run_extraction(upload_id: uuid.UUID, user_id: str, firm_id: uuid.UUID)
                     f = await db.get(AAFile, file_id)
                     if not f.pages_charged and enterprise_id is not None:
                         ent = await db.get(User, enterprise_id)
-                        if ent is None or ent.role != UserRole.ENTERPRISE:
+                        if ent is None or not await is_firm_owner(db, ent):  # never an admin here (unbilled)
                             raise ValueError("Upload firm owner is missing or invalid")
                         await charge_for_pages(db, ent, page_count)
                         await increment_usage(db, enterprise_id, page_count)

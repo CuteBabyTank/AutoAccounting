@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import async_session
 from app.models.accounting import AABillingSchedule, AABillingStatement, AACompany
+from app.models.membership import Membership
 from app.models.user import User, UserRole
 from app.services import features
 from app.services.accounting.billing import statements
@@ -163,7 +164,7 @@ async def run_firm(db: AsyncSession, ent: uuid.UUID, *, limit: int | None = None
     owner = await db.get(User, ent)
     if owner is None:
         return out
-    on = await features.firm_effective_for(db, owner)
+    on = await features.firm_switches(db, owner.id)
     if not on.get("billing", False):
         return out
     can_send = on.get("mail", False)
@@ -203,10 +204,13 @@ async def run_firm(db: AsyncSession, ent: uuid.UUID, *, limit: int | None = None
 
 
 async def firm_owner_ids() -> list[uuid.UUID]:
-    """Active firm owners (the ``users`` table is outside accounting RLS)."""
+    """Active firm owners, admins aside (``users`` / ``memberships`` are outside accounting RLS). Ownership is the
+    own-space membership: the users row only mirrors a person's default space."""
+    own = select(Membership.user_id).where(Membership.firm_id == Membership.user_id, Membership.removed_at.is_(None))
     async with async_session() as db:
         return list((await db.execute(select(User.id).where(
-            User.role == UserRole.ENTERPRISE, User.is_active.is_(True), User.platform_disabled_at.is_(None)
+            User.id.in_(own), User.role != UserRole.ADMIN, User.is_active.is_(True),
+            User.platform_disabled_at.is_(None),
         ))).scalars().all())
 
 

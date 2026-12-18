@@ -114,7 +114,7 @@ def _patch(monkeypatch, made, events=None, features_on=None):
         else:
             stmt.send_error = f"The email didn't go out ({error})."
 
-    async def firm_effective_for(db, user):
+    async def firm_switches(db, firm_id):
         return features_on if features_on is not None else {"billing": True, "mail": True}
 
     async def ensure_handle(db, ent):
@@ -126,7 +126,7 @@ def _patch(monkeypatch, made, events=None, features_on=None):
     monkeypatch.setattr(tick.statements, "finish_send", finish_send)
     monkeypatch.setattr(tick.outbox, "deliver", deliver)
     monkeypatch.setattr(tick, "_lock_statement", lock)
-    monkeypatch.setattr(tick.features, "firm_effective_for", firm_effective_for)
+    monkeypatch.setattr(tick.features, "firm_switches", firm_switches)
     monkeypatch.setattr(tick.handles, "ensure_handle", ensure_handle)
 
 

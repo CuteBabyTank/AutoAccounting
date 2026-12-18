@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import async_session
 from app.models.accounting import EXTRACT_FILE_PENDING, AAExtractFile, AAExtractRecord, AAExtractRun
 from app.models.user import User, UserRole
+from app.services.memberships import is_firm_owner
 from app.services.accounting import gemini, pipeline
 from app.services.accounting.extract import checks, prompts, spec
 from app.services.accounting.jobs import (
@@ -526,7 +527,8 @@ async def _process(db: AsyncSession, f: AAExtractFile, snapshots: dict, user_id:
         # Lock order: run (above), then the firm owner (charge), then the file, then its records.
         f = await _file(db, file_id, firm_id)
         owner = await db.get(User, firm_id)  # users is outside accounting RLS
-        if chargeable(True, f.pages_charged, owner is not None and owner.role == UserRole.ENTERPRISE):
+        billable = (owner is not None and owner.role != UserRole.ADMIN and await is_firm_owner(db, owner))
+        if chargeable(True, f.pages_charged, billable):
             await charge_for_pages(db, owner, page_count)  # locks the owner row first, then the month's usage row
             await increment_usage(db, firm_id, page_count)
             f.pages_charged = True

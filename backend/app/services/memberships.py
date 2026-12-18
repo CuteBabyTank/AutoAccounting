@@ -25,15 +25,25 @@ def pick_space(user_id: uuid.UUID, live: list[Membership], ws: uuid.UUID | None)
     active = [m for m in live if m.is_active and m.removed_at is None]
     if ws is not None:
         return next((m for m in active if m.firm_id == ws), None)
-    companies = sorted((m for m in active if m.firm_id != user_id), key=lambda m: m.created_at)
+    return _default(user_id, active)
+
+
+def _default(user_id: uuid.UUID, rows: list[Membership]) -> Membership | None:
+    """The oldest company the person doesn't own, else their own, else None."""
+    companies = sorted((m for m in rows if m.firm_id != user_id), key=lambda m: m.created_at)
     if companies:
         return companies[0]
-    return next((m for m in active if m.firm_id == user_id), None)
+    return next((m for m in rows if m.firm_id == user_id), None)
 
 
 def mirror_for(user_id: uuid.UUID, live: list[Membership]) -> tuple[UserRole, uuid.UUID | None]:
-    """`users.role` / `users.enterprise_id` for the default space. Never apply to admins."""
+    """`users.role` / `users.enterprise_id` for the default space. Never apply to admins.
+
+    With nothing active, an inactive membership still names it (by the same rule), so deactivated staff stay
+    listed as staff of their firm. Only a display mirror: a request never acts in an inactive space."""
     m = pick_space(user_id, live, None)
+    if m is None:
+        m = _default(user_id, [x for x in live if x.removed_at is None])
     if m is None:
         return UserRole.UNVERIFIED, None
     if m.firm_id == user_id:
@@ -69,6 +79,21 @@ async def membership_or_none(
         stmt = stmt.with_for_update()
     res = await db.execute(stmt)
     return res.scalar_one_or_none()
+
+
+async def has_own_space(db, user_id: uuid.UUID) -> bool:
+    """Whether the person owns a firm: a live membership in their own space (firm id = their user id)."""
+    res = await db.execute(select(Membership.id).where(
+        Membership.firm_id == user_id, Membership.user_id == user_id, Membership.removed_at.is_(None)).limit(1))
+    return res.scalar_one_or_none() is not None
+
+
+async def is_firm_owner(db, user: User) -> bool:
+    """Whether a loaded (non-caller) user owns a firm. The users row only mirrors the default space, so an owner
+    who also works at another firm reads EMPLOYEE there: never decide ownership from ``user.role``."""
+    if user.role == UserRole.ADMIN:
+        return True
+    return await has_own_space(db, user.id)
 
 
 async def add_member(db, firm_id: uuid.UUID, user: User, role: MemberRole) -> Membership:

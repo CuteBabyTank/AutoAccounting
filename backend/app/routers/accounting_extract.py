@@ -25,6 +25,7 @@ from app.config import settings
 from app.dependencies import get_current_user, get_db
 from app.models.accounting import AAExtractDraft, AAExtractFile, AAExtractFormat, AAExtractRecord, AAExtractRun
 from app.models.user import User, UserRole
+from app.services.memberships import is_firm_owner
 from app.routers.accounting_scope import MANAGER_ROLES, scope_for
 from app.services.accounting import audit, gemini
 from app.services.accounting.assignment import lock_firm
@@ -84,7 +85,7 @@ async def _precheck_budget(db: AsyncSession, user: User) -> None:
 async def _charge(db: AsyncSession, ent: uuid.UUID, pages: int) -> None:
     """Bill the sample's pages to the firm like upload pages (a platform-admin scope is never billed)."""
     owner = await db.get(User, ent)  # users is outside accounting RLS
-    if owner is None or owner.role != UserRole.ENTERPRISE:
+    if owner is None or owner.role == UserRole.ADMIN or not await is_firm_owner(db, owner):
         return
     await charge_for_pages(db, owner, pages)  # locks the owner row first, then the month's usage row
     await increment_usage(db, ent, pages)

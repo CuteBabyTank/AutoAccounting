@@ -12,6 +12,12 @@ from app.models.user import User, UserRole
 from app.services.accounting import pipeline
 
 
+@pytest.fixture(autouse=True)
+def _owners_by_role(monkeypatch):
+    from tests.spaces_stub import owners_by_role
+    owners_by_role(monkeypatch, pipeline)
+
+
 def _extraction(monkeypatch, moved: bool):
     owner = User(id=uuid.uuid4(), role=UserRole.ENTERPRISE, is_active=True)
     other = User(id=uuid.uuid4(), role=UserRole.ENTERPRISE, is_active=True)

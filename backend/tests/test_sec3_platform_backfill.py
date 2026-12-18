@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from sqlalchemy.sql.elements import TextClause
 
 from app.models.accounting import AAAuditEvent
+from app.models.membership import MemberRole, Membership
 from app.models.user import User, UserRole
 from app.routers import admin, team
 from app.schemas.auth import UpdateMemberRequest
@@ -31,6 +32,11 @@ class Rows:
 class Db:
     def __init__(self, user: User, events: list[AAAuditEvent]):
         self.user, self.events = user, events
+        # The spaces backfill copied the legacy account flags onto the membership.
+        self.membership = Membership(id=uuid.uuid4(), firm_id=user.enterprise_id, user_id=user.id,
+                                     role=MemberRole.EMPLOYEE, access=None, is_active=user.is_active,
+                                     suspended_with_firm=user.suspended_with_firm,
+                                     created_at=datetime.now(timezone.utc), removed_at=None)
         self.sync_session = SimpleNamespace(info={})
         self.bound: uuid.UUID | None = None
         self.added: list[AAAuditEvent] = []
@@ -41,6 +47,8 @@ class Db:
             self.bound = uuid.UUID(params["uid"])
             return Rows([])
         entity = stmt.column_descriptions[0]["entity"]
+        if entity is Membership:  # the person's staff membership; select(Membership.id) = has_own_space: none
+            return Rows([] if stmt.column_descriptions[0]["name"] == "id" else [self.membership])
         if entity is AAAuditEvent:
             # No bound principal can read another ledger. Unbound queries see nothing.
             return Rows([e for e in self.events if e.enterprise_id == self.bound])
@@ -112,7 +120,7 @@ async def test_backfill_preserves_proven_firm_only_suspensions(history: str) -> 
     db.bound = firm
     ctx = SimpleNamespace(enterprise=SimpleNamespace(id=firm), caller=SimpleNamespace(role=UserRole.ENTERPRISE))
     await team.update_member(user.id, UpdateMemberRequest(is_active=True), db=db, ctx=ctx)
-    assert user.is_active and db.commits == 1
+    assert db.membership.is_active and db.commits == 1
 
 
 async def test_cascade_marker_does_not_override_proven_individual_platform_disable() -> None:

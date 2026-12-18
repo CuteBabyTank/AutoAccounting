@@ -27,7 +27,7 @@ from app.config import settings
 from app.database import async_session
 from app.models.accounting import AACompany, AAMailMessage, AAMailThread
 from app.models.user import User, UserRole
-from app.services import features, usage_service
+from app.services import features, memberships, usage_service
 from app.services.accounting import audit, pipeline, upload_ingest
 from app.services.accounting.mail import compose
 from app.services.accounting.mail.handles import RESERVED, firm_for_handle
@@ -247,7 +247,7 @@ async def firm_mail_off(db: AsyncSession, owner: User) -> bool:
         return True
     if owner.role == UserRole.ADMIN:  # feature_gate lets the platform admin through
         return False
-    firm_on = await features.firm_effective_for(db, owner)
+    firm_on = await features.firm_switches(db, owner.id)
     return not (firm_on.get("mail", True) and firm_on.get("upload", True))
 
 
@@ -440,13 +440,12 @@ async def _file_attachments(db: AsyncSession, firm_id: uuid.UUID, owner: User, m
 
 
 async def is_firm_member(db: AsyncSession, firm_id: uuid.UUID, user_id: uuid.UUID | None) -> bool:
-    """The firm owner, or someone whose firm is still this one (a thread's creator may have left)."""
+    """The firm owner, or someone with a live membership of this firm (a thread's creator may have left)."""
     if user_id is None:
         return False
     if user_id == firm_id:
         return True
-    row = (await db.execute(select(User.enterprise_id).where(User.id == user_id))).first()
-    return row is not None and row[0] == firm_id
+    return await memberships.membership_or_none(db, firm_id, user_id) is not None
 
 
 async def ingest_skipping_bad(db: AsyncSession, *, firm_id: uuid.UUID, company: AACompany, uploaded_by: uuid.UUID,

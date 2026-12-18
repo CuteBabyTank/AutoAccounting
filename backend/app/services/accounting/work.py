@@ -8,28 +8,43 @@ import uuid
 from collections import defaultdict
 from datetime import date
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.accounting import (
     AABankLine, AABankReconciliation, AABookClose, AACompany, AADocument, AAEmployee, AAOutput, AAPeriod, AAWorkItem,
 )
+from app.models.membership import Membership
 from app.models.user import User, UserRole
+from app.services.memberships import member_ids
 from app.services.accounting.compute.health import months_not_closed, unreconciled_months
 from app.services.accounting.compute.work import PeriodFacts, card, obligations, skip_obligation, year_bounds
 
 
 async def firm_people(db: AsyncSession, ent: uuid.UUID, *, lock: bool = False) -> list[User]:
-    """The firm owner and active staff. Assignment writers lock these rows until commit so removal waits."""
-    stmt = select(User).where(
-        (((User.id == ent) & User.role.in_((UserRole.ADMIN, UserRole.ENTERPRISE))) |
-         ((User.enterprise_id == ent) & User.role.in_((UserRole.MANAGER, UserRole.EMPLOYEE)))),
-        User.is_active.is_(True),
-    ).order_by(User.id)
+    """The firm owner and active staff (live, active memberships of this firm; active accounts). Each row gets
+    ``firm_role``, the person's role in *this* firm (the users row only mirrors their default space).
+    Assignment writers lock the firm's membership rows, then these user rows, until commit so removal waits."""
     if lock:
-        stmt = stmt.with_for_update().execution_options(populate_existing=True)
-    rows = (await db.execute(stmt)).scalars().all()
-    return sorted(rows, key=lambda u: (u.id != ent, (u.nickname or u.email).lower()))
+        await db.execute(select(Membership.id).where(Membership.firm_id == ent, Membership.removed_at.is_(None))
+                         .order_by(Membership.id).with_for_update())
+    stmt = (
+        select(User, Membership.role)
+        .outerjoin(Membership, (Membership.user_id == User.id) & (Membership.firm_id == ent)
+                   & Membership.removed_at.is_(None))
+        .where(or_(User.id == ent, User.id.in_(member_ids(ent))), User.is_active.is_(True))
+        .order_by(User.id)
+    )
+    if lock:
+        stmt = stmt.with_for_update(of=User).execution_options(populate_existing=True)
+    people = []
+    for u, role in (await db.execute(stmt)).all():
+        if u.id == ent:
+            u.firm_role = UserRole.ADMIN if u.role == UserRole.ADMIN else UserRole.ENTERPRISE
+        else:
+            u.firm_role = UserRole(role.value)
+        people.append(u)
+    return sorted(people, key=lambda u: (u.id != ent, (u.nickname or u.email).lower()))
 
 
 def person_name(u: User | None) -> str:

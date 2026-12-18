@@ -13,12 +13,13 @@ from app.dependencies import get_db, require_admin
 from app.models.accounting import AAExtractFormat
 from app.models.api_usage import ApiUsage
 from app.models.feature_toggle import FeatureToggle, FirmFeatureOverride
+from app.models.membership import MemberRole, Membership
 from app.models.user import User, UserRole
 from app.schemas.auth import (
     AccountOverview, AdjustBudgetRequest, BudgetResponse, PageRateResponse, PromoteFirmRequest,
     SetPageRateRequest, SetUserRoleRequest,
 )
-from app.services import features
+from app.services import features, memberships
 from app.services.accounting import audit
 from app.services.accounting.extract import formats as extract_formats
 from app.services.accounting.extract import prompts as extract_prompts
@@ -27,6 +28,7 @@ from app.services.budget_service import compute_new_budget
 router = APIRouter()
 
 _MEMBER_ROLES = (UserRole.EMPLOYEE, UserRole.MANAGER)
+_STAFF = (MemberRole.EMPLOYEE, MemberRole.MANAGER)
 _ACCOUNT_FIELDS = ("email", "role", "enterprise_id", "organization_name", "is_active", "platform_disabled_at")
 
 
@@ -39,10 +41,9 @@ async def _user_or_404(db: AsyncSession, user_id: uuid.UUID) -> User:
 
 
 async def _firm_or_404(db: AsyncSession, firm_id: uuid.UUID) -> User:
-    firm = (await db.execute(
-        select(User).where(User.id == firm_id, User.role == UserRole.ENTERPRISE)
-    )).scalar_one_or_none()
-    if firm is None:
+    """A firm owner's row. Ownership is the own-space membership: the users row only mirrors the default space."""
+    firm = (await db.execute(select(User).where(User.id == firm_id))).scalar_one_or_none()
+    if firm is None or firm.role == UserRole.ADMIN or not await memberships.has_own_space(db, firm.id):
         raise HTTPException(status_code=404, detail="Firm not found")
     return firm
 
@@ -86,21 +87,19 @@ async def promote_to_firm(
     db: AsyncSession = Depends(get_db),
     _admin: User = Depends(require_admin),
 ):
-    """Make an UNVERIFIED signup the owner of a new accounting firm."""
+    """Give a person their own accounting firm (space). Spaces they already work in are kept."""
     target = await _user_or_404(db, user_id)
-    if target.role != UserRole.UNVERIFIED:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Only unverified users can be promoted. User is currently {target.role.value}.",
-        )
+    if target.role == UserRole.ADMIN or await memberships.has_own_space(db, target.id):
+        raise HTTPException(status_code=400, detail="This person already has their own firm.")
     before = audit.snapshot(target, _ACCOUNT_FIELDS)
-    target.role = UserRole.ENTERPRISE
     if req.organization_name is not None:
         target.organization_name = req.organization_name.strip() or None
+    await memberships.create_own_space(db, target)  # own membership + firm settings, then the mirror
     # Platform operations live in the acting admin's ledger: inserting into another firm's audit ledger
     # would violate FORCE RLS for a NOBYPASSRLS admin. The target identity is preserved in the event.
     audit.record(db, ent=_admin.id, company_id=None, user=_admin, entity="platform_account", entity_id=target.id,
-                 action="update", before=before, after=audit.snapshot(target, _ACCOUNT_FIELDS), label=target.email)
+                 action="update", before=before, after=audit.snapshot(target, _ACCOUNT_FIELDS), label=target.email,
+                 reason="Made a firm owner", always=True)  # the mirror may not change (they work elsewhere too)
     await db.commit()
     return {"id": str(target.id), "role": target.role.value}
 
@@ -120,30 +119,43 @@ async def set_user_role(
         raise HTTPException(status_code=400, detail="Cannot change role of an admin")
 
     new_role = UserRole(req.role)
-    if target.role == UserRole.ENTERPRISE and new_role != UserRole.ENTERPRISE:
+    owner = await memberships.has_own_space(db, target.id)
+    if owner and new_role != UserRole.ENTERPRISE:
         raise HTTPException(status_code=409, detail="A firm owner's role must stay intact to retain access to tax "
                             "records. Deactivate the firm instead.")
-    before = audit.snapshot(target, _ACCOUNT_FIELDS)
-    before_firm = target.enterprise_id
     if new_role == target.role and not req.enterprise_id:
         return {"id": str(target.id), "role": target.role.value}
+    before = audit.snapshot(target, _ACCOUNT_FIELDS)
+    now = datetime.now(timezone.utc)
+    staff = [m for m in await memberships.live_memberships(db, target.id) if m.firm_id != target.id]
 
-    if new_role in _MEMBER_ROLES:
+    if new_role == UserRole.ENTERPRISE:
+        if not owner:
+            await memberships.create_own_space(db, target)  # their other memberships are kept
+    elif new_role in _MEMBER_ROLES:
         if req.enterprise_id:
             try:
                 firm_id = uuid.UUID(req.enterprise_id)
             except ValueError:
                 raise HTTPException(status_code=400, detail="Invalid enterprise_id")
-            target.enterprise_id = (await _firm_or_404(db, firm_id)).id
-        elif target.enterprise_id is None:
+            firm_id = (await _firm_or_404(db, firm_id)).id
+        elif target.enterprise_id is not None:
+            firm_id = target.enterprise_id  # the firm they already default to
+        else:
             raise HTTPException(status_code=400, detail="Pick the firm this user belongs to.")
-
-    target.role = new_role
-    if new_role not in _MEMBER_ROLES:
-        target.enterprise_id = None
-    if target.enterprise_id != before_firm or target.role not in _MEMBER_ROLES:
-        target.access = None  # per-person access was granted by the old firm; the new one starts from its defaults
-        target.suspended_with_firm = False
+        keep = next((m for m in staff if m.firm_id == firm_id), None)
+        for m in staff:  # one staff place, in that firm; per-person access goes with each ended membership
+            if m is not keep:
+                await memberships.remove_member(db, m, now)
+        if keep is None:
+            await memberships.add_member(db, firm_id, target, MemberRole(new_role.value))
+        else:
+            keep.role = MemberRole(new_role.value)
+    else:  # unverified: out of every firm they worked in (an own space is never touched here)
+        for m in staff:
+            await memberships.remove_member(db, m, now)
+    await db.flush()
+    await memberships.sync_user_row(db, target)
     audit.record(db, ent=admin.id, company_id=None, user=admin, entity="platform_account", entity_id=target.id,
                  action="update", before=before, after=audit.snapshot(target, _ACCOUNT_FIELDS), label=target.email)
     await db.commit()
@@ -156,7 +168,8 @@ async def toggle_active(
     db: AsyncSession = Depends(get_db),
     admin: User = Depends(require_admin),
 ):
-    """Activate/deactivate an account. Deactivating a firm deactivates its members too."""
+    """Activate/deactivate an account. Deactivating a firm owner turns off the firm's memberships too (never the
+    members' accounts, which may work in other spaces); a staff account's restriction blocks every space."""
     if user_id == admin.id:
         raise HTTPException(status_code=400, detail="Cannot deactivate yourself")
     target = await _user_or_404(db, user_id)
@@ -165,23 +178,27 @@ async def toggle_active(
     target.is_active = target.platform_disabled_at is not None or not target.is_active
     target.platform_disabled_at = None if target.is_active else datetime.now(timezone.utc)
     members_updated = 0
-    if target.role == UserRole.ENTERPRISE:
-        members = (User.enterprise_id == target.id, User.role.in_(_MEMBER_ROLES))
-        if target.is_active:  # back on: only the members the suspension turned off
+    if target.role != UserRole.ADMIN and await memberships.has_own_space(db, target.id):
+        firm = Membership.firm_id == target.id  # written into each statement: memberships has no RLS
+        members = (Membership.user_id != target.id, Membership.removed_at.is_(None), Membership.role.in_(_STAFF))
+        if target.is_active:  # back on: only the memberships the suspension turned off
             # The owner's own flag says this suspension was recorded (even when it turned off nobody). Only a firm
             # suspended before suspensions were recorded lacks it, and gets its members back as it used to.
             # Member marks also count: a firm suspended while only members were marked (the first version of this
             # fix) is a recorded suspension too.
-            marked = (await db.execute(select(func.count()).select_from(User)
-                                       .where(*members, User.suspended_with_firm.is_(True)))).scalar_one()
+            marked = (await db.execute(select(func.count()).select_from(Membership)
+                                       .where(firm, *members, Membership.suspended_with_firm.is_(True)))).scalar_one()
             recorded = bool(target.suspended_with_firm) or marked > 0
-            only = (User.suspended_with_firm.is_(True),) if recorded else (User.is_active.is_(False),)
-            stmt = (update(User).where(*members, *only, User.platform_disabled_at.is_(None))
+            only = ((Membership.suspended_with_firm.is_(True),) if recorded
+                    else (Membership.is_active.is_(False),))
+            disabled = select(User.id).where(User.platform_disabled_at.is_not(None))
+            stmt = (update(Membership).where(Membership.firm_id == target.id, *members, *only,
+                                             Membership.user_id.not_in(disabled))
                     .values(is_active=True, suspended_with_firm=False))
             target.suspended_with_firm = False
         else:  # suspended: remember who was on, so members the firm deactivated stay off afterwards
             target.suspended_with_firm = True
-            stmt = (update(User).where(*members, User.is_active.is_(True))
+            stmt = (update(Membership).where(Membership.firm_id == target.id, *members, Membership.is_active.is_(True))
                     .values(is_active=False, suspended_with_firm=True))
         members_updated = (await db.execute(stmt)).rowcount
     audit.record(db, ent=admin.id, company_id=None, user=admin, entity="platform_account", entity_id=target.id,

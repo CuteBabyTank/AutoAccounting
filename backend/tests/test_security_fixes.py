@@ -6,6 +6,7 @@ import random
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -14,6 +15,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.config import settings
+from app.models.membership import MemberRole, Membership
 from app.models.user import User, UserRole
 from app.services import avatar_service, features
 from app.services.accounting import duplicates, jobs, pipeline, schema
@@ -242,22 +244,64 @@ class _OneUserDb:
         pass
 
 
+class _MembershipsDb:
+    """A person's memberships as the app's queries see them (has_own_space: none owned)."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def execute(self, stmt):
+        desc = (getattr(stmt, "column_descriptions", None) or [{}])[0]
+        if desc.get("name") == "id":
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
+        live = [m for m in self.rows if m.removed_at is None]
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: live),
+                               scalar_one_or_none=lambda: live[0] if live else None)
+
+    def add(self, obj):
+        if isinstance(obj, Membership):
+            self.rows.append(obj)
+
+    async def flush(self):
+        pass
+
+    async def commit(self):
+        pass
+
+    async def refresh(self, obj):
+        pass
+
+
+def _membership(firm, user_id, access=None):
+    return Membership(id=uuid.uuid4(), firm_id=firm, user_id=user_id, role=MemberRole.EMPLOYEE, access=access,
+                      is_active=True, suspended_with_firm=False, created_at=datetime.now(timezone.utc),
+                      removed_at=None)
+
+
 async def test_removing_a_member_drops_access_their_firm_set(monkeypatch):
     from app.routers import team
+    from app.services import memberships
     firm = uuid.uuid4()
     member = User(id=uuid.uuid4(), email="x@example.test", role=UserRole.EMPLOYEE, enterprise_id=firm,
-                  is_active=True, access={"off": ["reports"], "assistant": "write"})
+                  is_active=True)
+    here = _membership(firm, member.id, {"off": ["reports"], "assistant": "write"})
+    monkeypatch.setattr(team, "_member_or_404", AsyncMock(return_value=(here, member)))
     monkeypatch.setattr(team.audit, "record", lambda *a, **k: None)
+    db = _MembershipsDb([here])
     ctx = SimpleNamespace(enterprise=SimpleNamespace(id=firm), caller=SimpleNamespace(role=UserRole.ENTERPRISE))
-    await team.remove_member(member.id, db=_OneUserDb(member), ctx=ctx)
-    assert member.access is None and member.enterprise_id is None
+    await team.remove_member(member.id, db=db, ctx=ctx)
+    # The access lived on the ended membership; joining again starts a new one from the firm's defaults.
+    assert here.removed_at is not None and member.enterprise_id is None
+    again = await memberships.add_member(db, firm, member, MemberRole.EMPLOYEE)
+    assert again is not here and again.access is None
 
 
 async def test_admin_move_to_another_firm_drops_access(monkeypatch):
     from app.routers import admin
     a, b = uuid.uuid4(), uuid.uuid4()
     member = User(id=uuid.uuid4(), email="y@example.test", role=UserRole.EMPLOYEE, enterprise_id=a,
-                  is_active=True, access={"off": [], "assistant": "write"})
+                  is_active=True)
+    old = _membership(a, member.id, {"off": [], "assistant": "write"})
 
     async def firm(db, firm_id):
         return SimpleNamespace(id=firm_id)
@@ -268,9 +312,12 @@ async def test_admin_move_to_another_firm_drops_access(monkeypatch):
     monkeypatch.setattr(admin, "_firm_or_404", firm)
     monkeypatch.setattr(admin, "_user_or_404", target)
     monkeypatch.setattr(admin.audit, "record", lambda *a, **k: None)
+    db = _MembershipsDb([old])
     req = admin.SetUserRoleRequest(role="employee", enterprise_id=str(b))
-    await admin.set_user_role(member.id, req, db=_OneUserDb(member), admin=SimpleNamespace(id=uuid.uuid4()))
-    assert member.enterprise_id == b and member.access is None
+    await admin.set_user_role(member.id, req, db=db, admin=SimpleNamespace(id=uuid.uuid4()))
+    new = [m for m in db.rows if m.removed_at is None]
+    assert old.removed_at is not None and [m.firm_id for m in new] == [b] and new[0].access is None
+    assert member.enterprise_id == b and member.role == UserRole.EMPLOYEE
 
 
 async def test_firm_reactivation_only_restores_members_the_suspension_turned_off(monkeypatch):
@@ -282,15 +329,16 @@ async def test_firm_reactivation_only_restores_members_the_suspension_turned_off
 
     monkeypatch.setattr(admin, "_user_or_404", target)
     monkeypatch.setattr(admin.audit, "record", lambda *a, **k: None)
+    monkeypatch.setattr(admin.memberships, "has_own_space", AsyncMock(return_value=True))
     for expect in ("suspended_with_firm", "suspended_with_firm"):
         db = _OneUserDb(owner)
         await admin.toggle_active(owner.id, db=db, admin=SimpleNamespace(id=uuid.uuid4()))
         sql = str(db.statements[-1].compile(compile_kwargs={"literal_binds": True}))
         assert expect in sql
         if owner.is_active:  # reactivated: only rows the suspension marked
-            assert "users.suspended_with_firm IS true" in sql
+            assert "memberships.suspended_with_firm IS true" in sql
         else:  # suspended: only members still active
-            assert "users.is_active IS true" in sql
+            assert "memberships.is_active IS true" in sql
 
 
 # ── auth ─────────────────────────────────────────────────────────────────────
@@ -366,10 +414,11 @@ async def test_a_recorded_suspension_that_turned_off_nobody_restores_nobody(monk
 
     monkeypatch.setattr(admin, "_user_or_404", target)
     monkeypatch.setattr(admin.audit, "record", lambda *a, **k: None)
+    monkeypatch.setattr(admin.memberships, "has_own_space", AsyncMock(return_value=True))
     db = _OneUserDb(owner)
     await admin.toggle_active(owner.id, db=db, admin=SimpleNamespace(id=uuid.uuid4()))
     sql = str(db.statements[-1].compile(compile_kwargs={"literal_binds": True}))
-    assert "users.suspended_with_firm IS true" in sql and owner.is_active and owner.suspended_with_firm is False
+    assert "memberships.suspended_with_firm IS true" in sql and owner.is_active and owner.suspended_with_firm is False
 
 
 async def test_a_firm_suspended_before_the_fix_gets_its_members_back(monkeypatch):
@@ -382,10 +431,11 @@ async def test_a_firm_suspended_before_the_fix_gets_its_members_back(monkeypatch
 
     monkeypatch.setattr(admin, "_user_or_404", target)
     monkeypatch.setattr(admin.audit, "record", lambda *a, **k: None)
+    monkeypatch.setattr(admin.memberships, "has_own_space", AsyncMock(return_value=True))
     db = _OneUserDb(owner)
     await admin.toggle_active(owner.id, db=db, admin=SimpleNamespace(id=uuid.uuid4()))
     sql = str(db.statements[-1].compile(compile_kwargs={"literal_binds": True}))
-    assert "users.is_active IS false" in sql
+    assert "memberships.is_active IS false" in sql
 
 
 async def test_members_marked_by_the_first_version_count_as_recorded(monkeypatch):
@@ -398,10 +448,11 @@ async def test_members_marked_by_the_first_version_count_as_recorded(monkeypatch
 
     monkeypatch.setattr(admin, "_user_or_404", target)
     monkeypatch.setattr(admin.audit, "record", lambda *a, **k: None)
+    monkeypatch.setattr(admin.memberships, "has_own_space", AsyncMock(return_value=True))
     db = _OneUserDb(owner, marked=2)
     await admin.toggle_active(owner.id, db=db, admin=SimpleNamespace(id=uuid.uuid4()))
     sql = str(db.statements[-1].compile(compile_kwargs={"literal_binds": True}))
-    assert "users.suspended_with_firm IS true" in sql
+    assert "memberships.suspended_with_firm IS true" in sql
 
 
 async def test_one_file_never_holds_more_than_one_builder(tmp_path, monkeypatch):

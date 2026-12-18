@@ -167,3 +167,52 @@ def test_board_queries_cover_every_obligation_year_in_the_window():
             years = {o.year for o in obligations(facts, start, end, {(y, q) for y in (2025, 2026, 2027)
                                                                      for q in (1, 2, 3, 4)}, {2025, 2026, 2027})}
             assert years and all(lo <= y <= hi for y in years), (fye, start, end, years, lo, hi)
+
+
+def test_firm_people_reads_memberships():
+    import asyncio
+    import uuid
+    from types import SimpleNamespace
+
+    from sqlalchemy.dialects import postgresql
+
+    from app.services.accounting import work
+
+    seen = []
+
+    class Db:
+        async def execute(self, stmt):
+            seen.append(str(stmt.compile(dialect=postgresql.dialect())))
+            return SimpleNamespace(all=lambda: [])
+
+    ent = uuid.uuid4()
+    assert asyncio.run(work.firm_people(Db(), ent)) == []
+    where = seen[0].split("WHERE", 1)[1]
+    assert "memberships" in where and "users.enterprise_id" not in where
+    seen.clear()
+    asyncio.run(work.firm_people(Db(), ent, lock=True))
+    # Assignment writers lock the firm's membership rows first, then the people.
+    assert seen[0].startswith("SELECT memberships.id") and "FOR UPDATE" in seen[0]
+    assert "memberships.firm_id =" in seen[0]
+    assert "FOR UPDATE OF users" in seen[1]
+
+
+def test_firm_people_role_is_the_role_in_this_firm():
+    import asyncio
+    import uuid
+    from types import SimpleNamespace
+
+    from app.models.membership import MemberRole
+    from app.models.user import User, UserRole
+    from app.services.accounting import work
+
+    ent = uuid.uuid4()
+    owner = User(id=ent, role=UserRole.EMPLOYEE, email="o@example.test")  # owner who is staff elsewhere
+    staff = User(id=uuid.uuid4(), role=UserRole.EMPLOYEE, enterprise_id=uuid.uuid4(), email="s@example.test")
+
+    class Db:
+        async def execute(self, stmt):
+            return SimpleNamespace(all=lambda: [(owner, MemberRole.ENTERPRISE), (staff, MemberRole.MANAGER)])
+
+    people = asyncio.run(work.firm_people(Db(), ent))
+    assert [p.firm_role for p in people] == [UserRole.ENTERPRISE, UserRole.MANAGER]

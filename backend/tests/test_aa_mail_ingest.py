@@ -114,7 +114,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(mail_ingest, "lock_message", lock_message)
     monkeypatch.setattr(mail_ingest.usage_service, "upload_budget_refusal", AsyncMock(side_effect=lambda *a: state.refusal))
     monkeypatch.setattr(upload_ingest, "ingest_files", state.ingest)
-    monkeypatch.setattr(mail_ingest.features, "firm_effective_for", AsyncMock(side_effect=lambda *a: state.switches))
+    monkeypatch.setattr(mail_ingest.features, "firm_switches", AsyncMock(side_effect=lambda *a: state.switches))
     monkeypatch.setattr(mail_ingest, "inbound_firm_limiter", RateLimiter(max_attempts=200, window_seconds=3600))
     state.root = tmp_path
     return state

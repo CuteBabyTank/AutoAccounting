@@ -11,6 +11,7 @@ from sqlalchemy import Date, DateTime, Uuid, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import bind_session_user
+from app.services.memberships import member_ids
 from app.models.accounting import AAAccount, AAAssistantAction, AACompany, AADocument, AAFile, AATask, AAWorkItem
 from app.models.user import User
 from app.routers.accounting_scope import MANAGER_ROLES, company_or_404, firm_settings, scope_for
@@ -375,7 +376,7 @@ async def action_out(db: AsyncSession, row: AAAssistantAction, user: User, allow
     company = (await db.execute(select(AACompany).where(AACompany.enterprise_id == row.enterprise_id,
         AACompany.id == row.company_id))).scalar_one_or_none() if row.company_id else None
     person = (await db.execute(select(User).where(User.id == row.user_id,
-        (User.id == row.enterprise_id) | (User.enterprise_id == row.enterprise_id)))).scalar_one_or_none()
+        (User.id == row.enterprise_id) | User.id.in_(member_ids(row.enterprise_id))))).scalar_one_or_none()
     allowed = (await permission(db, user))['allowed'] if allowed is None else allowed
     own = row.user_id == user.id
     return ActionOut(id=row.id, kind=row.kind, summary=row.summary, details=row.details,
@@ -579,7 +580,7 @@ async def execute_undo(db: AsyncSession, action: AAAssistantAction, user: User) 
         for key in ('created_by', 'completed_by'):
             if values[key] is not None:
                 person = (await db.execute(select(User.id).where(User.id == values[key],
-                    (User.id == action.enterprise_id) | (User.enterprise_id == action.enterprise_id)))).first()
+                    (User.id == action.enterprise_id) | User.id.in_(member_ids(action.enterprise_id))))).first()
                 if person is None:
                     raise HTTPException(409, 'A person linked to this task has left the firm. Use the Tasks screen.')
         row = AATask(**values)

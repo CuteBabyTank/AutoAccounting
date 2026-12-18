@@ -200,10 +200,12 @@ def test_member_selection_locks_active_rows_against_removal():
     from app.services.accounting.work import firm_people
     db, ent = Db(), uuid.uuid4()
     assert asyncio.run(firm_people(db, ent, lock=True)) == []
-    statement = db.statements[0]
-    assert "FOR UPDATE" in statement and "users.is_active IS true" in statement
-    assert f"users.id = '{ent}'" in statement and f"users.enterprise_id = '{ent}'" in statement
-    assert "'manager', 'employee'" in statement
+    memberships, statement = db.statements[0], db.statements[1]
+    # The firm's membership rows are locked first (removal waits), then the people.
+    assert "FOR UPDATE" in memberships and f"memberships.firm_id = '{ent}'" in memberships
+    assert "FOR UPDATE OF users" in statement and "users.is_active IS true" in statement
+    assert f"users.id = '{ent}'" in statement and f"memberships.firm_id = '{ent}'" in statement
+    assert "memberships.removed_at IS NULL" in statement and "memberships.is_active IS true" in statement
 
 
 def test_task_create_auto_assigns_only_without_a_manual_assignee(monkeypatch):

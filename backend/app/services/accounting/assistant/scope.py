@@ -20,6 +20,7 @@ from app.models.accounting import (
     AABankLine, AACompany, AAContact, AADocument, AAJournalEntry, AATask,
 )
 from app.models.user import User
+from app.services.memberships import member_ids
 
 if TYPE_CHECKING:
     from app.services.accounting.assistant.tools import Ctx
@@ -38,9 +39,9 @@ def scoped_statement(statement: Select, ent: uuid.UUID) -> Select:
         else:
             continue
         statement = statement.options(with_loader_criteria(model, criterion, include_aliases=True))
-    # Work board assignees are also private to the firm (owner + staff).
+    # Work board assignees are also private to the firm (owner + live, active memberships).
     return statement.options(with_loader_criteria(
-        User, or_(User.id == ent, User.enterprise_id == ent), include_aliases=True))
+        User, or_(User.id == ent, User.id.in_(member_ids(ent))), include_aliases=True))
 
 
 @contextmanager

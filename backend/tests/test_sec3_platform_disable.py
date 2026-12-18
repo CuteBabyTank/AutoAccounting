@@ -3,11 +3,13 @@
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
 
 from app.dependencies import _get_active_user
+from app.models.membership import MemberRole, Membership
 from app.models.user import User, UserRole
 from app.routers import admin, team
 from app.schemas.auth import AddMemberRequest, UpdateMemberRequest
@@ -15,18 +17,38 @@ from app.services import auth_service, password_auth
 from app.services.accounting import schema
 
 
+def _is_membership(statement) -> bool:
+    descriptions = getattr(statement, "column_descriptions", None) or [{}]
+    return descriptions[0].get("entity") is Membership
+
+
 class Session:
-    def __init__(self, user: User):
+    """Answers a users query with the account and a memberships query with the person's membership."""
+
+    def __init__(self, user: User, membership: Membership | None = None):
         self.user, self.statements, self.commits = user, [], 0
+        self.membership = membership or Membership(
+            id=uuid.uuid4(), firm_id=uuid.uuid4(), user_id=user.id, role=MemberRole.EMPLOYEE, access=None,
+            is_active=user.is_active, suspended_with_firm=bool(user.suspended_with_firm),
+            created_at=datetime.now(timezone.utc), removed_at=None)
 
     async def execute(self, statement):
         self.statements.append(statement)
-        return SimpleNamespace(scalar_one_or_none=lambda: self.user, scalar_one=lambda: 1, rowcount=1)
+        if _is_membership(statement):  # select(Membership.id) is has_own_space: these staff own no firm
+            own_check = statement.column_descriptions[0]["name"] == "id"
+            rows = [None if own_check else self.membership]
+        else:
+            rows = [self.user]
+        return SimpleNamespace(scalar_one_or_none=lambda: rows[0], scalar_one=lambda: 1, rowcount=1,
+                               scalars=lambda: SimpleNamespace(all=lambda: rows))
 
     async def commit(self):
         self.commits += 1
 
-    async def refresh(self, user):
+    async def refresh(self, row):
+        pass
+
+    async def flush(self):
         pass
 
     def add(self, row):
@@ -61,7 +83,7 @@ async def test_team_cannot_reactivate_a_platform_disabled_employee(caller_role):
     ctx = SimpleNamespace(enterprise=SimpleNamespace(id=uuid.uuid4()), caller=SimpleNamespace(role=caller_role))
     with pytest.raises(HTTPException) as exc:
         await team.update_member(user.id, UpdateMemberRequest(is_active=True), db=db, ctx=ctx)
-    assert exc.value.status_code == 403 and not user.is_active and db.commits == 0
+    assert exc.value.status_code == 403 and not user.is_active and not db.membership.is_active and db.commits == 0
 
 
 async def test_platform_restriction_is_enforced_even_if_membership_sets_active():
@@ -96,9 +118,12 @@ async def test_firm_reactivation_excludes_individually_disabled_members(monkeypa
     owner = disabled_user(UserRole.ENTERPRISE)
     db = Session(owner)
     monkeypatch.setattr(admin.audit, "record", lambda *args, **kwargs: None)
+    monkeypatch.setattr(admin.memberships, "has_own_space", AsyncMock(return_value=True))
     await admin.toggle_active(owner.id, db=db, admin=SimpleNamespace(id=uuid.uuid4()))
     sql = str(db.statements[-1].compile(compile_kwargs={"literal_binds": True}))
-    assert "users.platform_disabled_at IS NULL" in sql
+    # Memberships come back on, but never for an account the platform restricted.
+    assert sql.startswith("UPDATE memberships") and "users.platform_disabled_at IS NOT NULL" in sql
+    assert "memberships.user_id NOT IN" in sql
 
 
 async def test_removing_a_member_preserves_platform_restriction(monkeypatch):
@@ -106,7 +131,9 @@ async def test_removing_a_member_preserves_platform_restriction(monkeypatch):
     stamp = user.platform_disabled_at
     monkeypatch.setattr(team.audit, "record", lambda *args, **kwargs: None)
     ctx = SimpleNamespace(enterprise=SimpleNamespace(id=uuid.uuid4()), caller=SimpleNamespace(role=UserRole.ENTERPRISE))
-    await team.remove_member(user.id, db=Session(user), ctx=ctx)
+    db = Session(user)
+    await team.remove_member(user.id, db=db, ctx=ctx)
+    assert db.membership.removed_at is not None
     # Removal must never turn a platform-disabled account into an addable signup.
     with pytest.raises(HTTPException) as exc:
         await team.add_member(AddMemberRequest(email=user.email), db=Session(user), ctx=ctx)

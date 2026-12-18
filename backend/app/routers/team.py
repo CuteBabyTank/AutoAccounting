@@ -1,49 +1,61 @@
 """Firm staff management: the firm owner (and managers) add, deactivate and remove members."""
 
 import uuid
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dependencies import EnterpriseContext, get_db, get_enterprise_context, require_enterprise_owner
+from app.models.membership import MemberRole, Membership
 from app.models.user import User, UserRole
 from app.schemas.auth import AddMemberRequest, FirmUsageResponse, MemberAccess, MemberResponse, UpdateMemberRequest
 from app.services import access as access_rules
-from app.services import features
+from app.services import features, memberships
 from app.services.usage_service import get_effective_rate_config, get_usage_stats
 from app.services.accounting import audit
 
 router = APIRouter()
 
-# Roles that belong to a firm as members (the firm owner manages them).
-_MEMBER_ROLES = (UserRole.EMPLOYEE, UserRole.MANAGER)
-_AUDIT_FIELDS = ("email", "role", "enterprise_id", "is_active")
+# Roles that belong to a firm as members (the firm owner manages them; the owner's own membership is not listed).
+_MEMBER_ROLES = (MemberRole.EMPLOYEE, MemberRole.MANAGER)
+# team_member audit rows snapshot the person's membership in this firm (entity id = their user id).
+_AUDIT_FIELDS = ("firm_id", "role", "is_active", "access")
 
 
-def _member_response(member: User, caller: User | None = None) -> MemberResponse:
-    access = access_rules.clean(member.access)
+def _member_response(membership: Membership, member: User, caller: User | None = None) -> MemberResponse:
+    access = access_rules.clean(membership.access)
     return MemberResponse(
         id=str(member.id),
         email=member.email,
         nickname=member.nickname,
-        role=member.role.value,
-        is_active=member.is_active,
-        created_at=member.created_at,
+        role=membership.role.value,
+        is_active=membership.is_active,
+        created_at=membership.created_at,
         access=MemberAccess(**access),
         access_summary=access_rules.summary(access, features.LABELS),
-        can_edit_access=caller is not None and access_rules.can_manage(caller.role.value, member.role.value),
+        can_edit_access=caller is not None and access_rules.can_manage(caller.role.value, membership.role.value),
     )
 
 
-async def _member_or_404(db: AsyncSession, firm_id: uuid.UUID, member_id: uuid.UUID, roles=_MEMBER_ROLES) -> User:
-    member = (await db.execute(
-        select(User).where(User.id == member_id, User.enterprise_id == firm_id, User.role.in_(roles))
+async def _member_or_404(db: AsyncSession, firm_id: uuid.UUID, member_id: uuid.UUID,
+                         roles=_MEMBER_ROLES) -> tuple[Membership, User]:
+    """The person's live membership of this firm (``role in roles``) and their account, both locked: the
+    membership first, then the user row (the order the work board's people lock takes)."""
+    membership = (await db.execute(
+        select(Membership).where(Membership.firm_id == firm_id, Membership.user_id == member_id,
+                                 Membership.removed_at.is_(None), Membership.role.in_(roles))
         .with_for_update().execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+    if membership is None:
+        raise HTTPException(status_code=404, detail="Member not found")
+    member = (await db.execute(
+        select(User).where(User.id == membership.user_id).with_for_update().execution_options(populate_existing=True)
     )).scalar_one_or_none()
     if member is None:
         raise HTTPException(status_code=404, detail="Member not found")
-    return member
+    return membership, member
 
 
 @router.get("/usage", response_model=FirmUsageResponse)
@@ -70,12 +82,13 @@ async def list_members(
     db: AsyncSession = Depends(get_db),
     ctx: EnterpriseContext = Depends(get_enterprise_context),
 ):
-    members = (await db.execute(
-        select(User)
-        .where(User.enterprise_id == ctx.enterprise.id, User.role.in_(_MEMBER_ROLES))
-        .order_by(User.created_at.desc())
-    )).scalars().all()
-    return [_member_response(m, ctx.caller) for m in members]
+    rows = (await db.execute(
+        select(Membership, User).join(User, User.id == Membership.user_id)
+        .where(Membership.firm_id == ctx.enterprise.id, Membership.removed_at.is_(None),
+               Membership.role.in_(_MEMBER_ROLES))
+        .order_by(Membership.created_at.desc())
+    )).all()
+    return [_member_response(m, u, ctx.caller) for m, u in rows]
 
 
 _NOT_ADDABLE = ("We couldn't add that person. Ask them to sign up (Google or email), confirm their email, "
@@ -88,25 +101,26 @@ async def add_member(
     db: AsyncSession = Depends(get_db),
     ctx: EnterpriseContext = Depends(get_enterprise_context),
 ):
-    """Attach an existing UNVERIFIED signup to this firm as an employee."""
+    """Attach an existing UNVERIFIED signup to this firm as an employee (a membership; Task 6 replaces this
+    with invites)."""
     target = (await db.execute(select(User).where(func.lower(User.email) == req.email.strip().lower())
                               .with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
     # One answer for every target that isn't an addable signup, so a firm can't learn whether an
     # address has an account, which firm role it holds, or whether the platform disabled it.
     if (target is None or target.platform_disabled_at is not None or target.email_verified_at is None
-            or target.role != UserRole.UNVERIFIED):
+            or target.role != UserRole.UNVERIFIED
+            or await memberships.membership_or_none(db, ctx.enterprise.id, target.id) is not None):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_NOT_ADDABLE)
-    target.role = UserRole.EMPLOYEE
-    target.enterprise_id = ctx.enterprise.id
-    target.is_active = True
-    target.access = None  # per-person access belongs to the firm that set it; this firm starts from its defaults
-    target.suspended_with_firm = False
+    # A new membership starts from the firm's defaults (no per-person access carried over).
+    membership = await memberships.add_member(db, ctx.enterprise.id, target, MemberRole.EMPLOYEE)
+    await memberships.sync_user_row(db, target)
     audit.record(db, ent=ctx.enterprise.id, company_id=None, user=ctx.caller, entity="team_member",
-                 entity_id=target.id, action="create", after=audit.snapshot(target, _AUDIT_FIELDS),
+                 entity_id=target.id, action="create", after=audit.snapshot(membership, _AUDIT_FIELDS),
                  label=target.email)
     await db.commit()
+    await db.refresh(membership)
     await db.refresh(target)
-    return _member_response(target)
+    return _member_response(membership, target)
 
 
 @router.put("/members/{member_id}", response_model=MemberResponse)
@@ -116,21 +130,23 @@ async def update_member(
     db: AsyncSession = Depends(get_db),
     ctx: EnterpriseContext = Depends(get_enterprise_context),
 ):
-    """Activate/deactivate a member. Managers cannot modify other managers."""
-    member = await _member_or_404(db, ctx.enterprise.id, member_id)
-    if ctx.caller.role == UserRole.MANAGER and member.role == UserRole.MANAGER:
+    """Activate/deactivate a member in this firm only (their account and other spaces are untouched).
+    Managers cannot modify other managers."""
+    membership, member = await _member_or_404(db, ctx.enterprise.id, member_id)
+    if ctx.caller.role == UserRole.MANAGER and membership.role == MemberRole.MANAGER:
         raise HTTPException(status_code=403, detail="Managers cannot modify other managers")
     if req.is_active is not None:
         if req.is_active and member.platform_disabled_at is not None:
             raise HTTPException(status_code=403, detail="Account is deactivated by the platform administrator")
-        before = audit.snapshot(member, _AUDIT_FIELDS)
-        member.is_active = req.is_active
+        before = audit.snapshot(membership, _AUDIT_FIELDS)
+        membership.is_active = req.is_active
         audit.record(db, ent=ctx.enterprise.id, company_id=None, user=ctx.caller, entity="team_member",
-                     entity_id=member.id, action="update", before=before, after=audit.snapshot(member, _AUDIT_FIELDS),
-                     label=member.email)
+                     entity_id=member.id, action="update", before=before,
+                     after=audit.snapshot(membership, _AUDIT_FIELDS), label=member.email)
     await db.commit()
+    await db.refresh(membership)
     await db.refresh(member)
-    return _member_response(member)
+    return _member_response(membership, member)
 
 
 @router.get("/access-catalog")
@@ -175,23 +191,24 @@ async def set_member_access(
     db: AsyncSession = Depends(get_db),
     ctx: EnterpriseContext = Depends(get_enterprise_context),
 ):
-    """What one person can use. The owner sets anyone's; a manager sets employees' only. Audited."""
-    member = await _member_or_404(db, ctx.enterprise.id, member_id)
-    if not access_rules.can_manage(ctx.caller.role.value, member.role.value):
+    """What one person can use in this firm. The owner sets anyone's; a manager sets employees' only. Audited."""
+    membership, member = await _member_or_404(db, ctx.enterprise.id, member_id)
+    if not access_rules.can_manage(ctx.caller.role.value, membership.role.value):
         raise HTTPException(status_code=403, detail="Only the firm owner can change a manager's access")
     unknown = set(req.off) - set(access_rules.PERSONAL_KEYS)
     if unknown:
         raise HTTPException(status_code=400, detail="Unknown area: " + ", ".join(sorted(unknown)))
-    before = access_rules.clean(member.access)
+    before = access_rules.clean(membership.access)
     after = access_rules.clean(req.model_dump())
     if before != after:
-        member.access = after
+        membership.access = after
         audit.record(db, ent=ctx.enterprise.id, company_id=None, user=ctx.caller, entity="team_member",
                      entity_id=member.id, action="access", before={"access": before}, after={"access": after},
                      label=member.email)
         await db.commit()
+        await db.refresh(membership)
         await db.refresh(member)
-    return _member_response(member, ctx.caller)
+    return _member_response(membership, member, ctx.caller)
 
 
 @router.delete("/members/{member_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -200,20 +217,33 @@ async def remove_member(
     db: AsyncSession = Depends(get_db),
     ctx: EnterpriseContext = Depends(get_enterprise_context),
 ):
-    """Unlink a member from the firm (back to UNVERIFIED). Their account stays, so
-    they can be re-added later. Managers cannot remove other managers."""
-    member = await _member_or_404(db, ctx.enterprise.id, member_id)
-    if ctx.caller.role == UserRole.MANAGER and member.role == UserRole.MANAGER:
+    """End the person's membership of this firm. Their account, own space and other spaces stay, so they
+    can be added again later (as a new membership). Managers cannot remove other managers."""
+    membership, member = await _member_or_404(db, ctx.enterprise.id, member_id)
+    if ctx.caller.role == UserRole.MANAGER and membership.role == MemberRole.MANAGER:
         raise HTTPException(status_code=403, detail="Managers cannot remove other managers")
-    before = audit.snapshot(member, _AUDIT_FIELDS)
-    member.enterprise_id = None
-    member.role = UserRole.UNVERIFIED
-    member.access = None  # set by this firm; it must not follow them into another one
-    member.suspended_with_firm = False
+    before = audit.snapshot(membership, _AUDIT_FIELDS)
+    await memberships.remove_member(db, membership, datetime.now(timezone.utc))
+    await memberships.sync_user_row(db, member)
     audit.record(db, ent=ctx.enterprise.id, company_id=None, user=ctx.caller, entity="team_member",
-                 entity_id=member.id, action="delete", before=before, after=audit.snapshot(member, _AUDIT_FIELDS),
+                 entity_id=member.id, action="delete", before=before, after=None, label=member.email)
+    await db.commit()
+
+
+async def _set_role(db: AsyncSession, owner: User, member_id: uuid.UUID, frm: MemberRole,
+                    to: MemberRole) -> MemberResponse:
+    membership, member = await _member_or_404(db, owner.id, member_id, roles=(frm,))
+    before = audit.snapshot(membership, _AUDIT_FIELDS)
+    membership.role = to
+    await db.flush()
+    await memberships.sync_user_row(db, member)  # the mirror follows if this is their default space
+    audit.record(db, ent=owner.id, company_id=None, user=owner, entity="team_member", entity_id=member.id,
+                 action="update", before=before, after=audit.snapshot(membership, _AUDIT_FIELDS),
                  label=member.email)
     await db.commit()
+    await db.refresh(membership)
+    await db.refresh(member)
+    return _member_response(membership, member)
 
 
 @router.post("/members/{member_id}/promote-manager", response_model=MemberResponse)
@@ -223,14 +253,7 @@ async def promote_to_manager(
     owner: User = Depends(require_enterprise_owner),
 ):
     """Firm owner only: employee → manager."""
-    member = await _member_or_404(db, owner.id, member_id, roles=(UserRole.EMPLOYEE,))
-    before = audit.snapshot(member, _AUDIT_FIELDS)
-    member.role = UserRole.MANAGER
-    audit.record(db, ent=owner.id, company_id=None, user=owner, entity="team_member", entity_id=member.id,
-                 action="update", before=before, after=audit.snapshot(member, _AUDIT_FIELDS), label=member.email)
-    await db.commit()
-    await db.refresh(member)
-    return _member_response(member)
+    return await _set_role(db, owner, member_id, MemberRole.EMPLOYEE, MemberRole.MANAGER)
 
 
 @router.post("/members/{member_id}/demote", response_model=MemberResponse)
@@ -240,11 +263,4 @@ async def demote_to_employee(
     owner: User = Depends(require_enterprise_owner),
 ):
     """Firm owner only: manager → employee."""
-    member = await _member_or_404(db, owner.id, member_id, roles=(UserRole.MANAGER,))
-    before = audit.snapshot(member, _AUDIT_FIELDS)
-    member.role = UserRole.EMPLOYEE
-    audit.record(db, ent=owner.id, company_id=None, user=owner, entity="team_member", entity_id=member.id,
-                 action="update", before=before, after=audit.snapshot(member, _AUDIT_FIELDS), label=member.email)
-    await db.commit()
-    await db.refresh(member)
-    return _member_response(member)
+    return await _set_role(db, owner, member_id, MemberRole.MANAGER, MemberRole.EMPLOYEE)

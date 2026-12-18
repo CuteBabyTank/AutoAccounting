@@ -48,7 +48,7 @@ async def assignee_or_400(db: AsyncSession, ent: uuid.UUID, assignee_id: uuid.UU
 
 
 def _person_out(u: User) -> PersonOut:
-    return PersonOut(id=u.id, name=person_name(u), email=u.email, role=u.role.value)
+    return PersonOut(id=u.id, name=person_name(u), email=u.email, role=u.firm_role.value)  # role in this firm
 
 
 @router.get("/work/people", response_model=list[PersonOut])

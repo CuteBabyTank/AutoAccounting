@@ -47,8 +47,9 @@ async def assignment_facts(db: AsyncSession, ent: uuid.UUID, start: date, end: d
         AAAuditEvent.after.op("?")("assignee_id"),
     ))).scalars()
     recent = Counter(str(e["assignee_id"]) for e in events if e.get("assignee_id"))
-    members = [Member(str(p.id), person_name(p), str(p.enterprise_id) if p.enterprise_id else None,
-                      p.role.value, p.is_active) for p in people]
+    # Roles in this firm (firm_people's ``firm_role``), never the users row's default-space mirror.
+    members = [Member(str(p.id), person_name(p), None if p.id == ent else str(ent),
+                      p.firm_role.value, p.is_active) for p in people]
     handlers = {str(c.id): str(c.handler_id) if c.handler_id else None for c in companies}
     return companies, people, tasks, cards, items, members, handlers, loads, recent
 

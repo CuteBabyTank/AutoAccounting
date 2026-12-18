@@ -129,6 +129,7 @@ class _SpacesDb:
 
     def __init__(self, rows, users):
         self.rows, self.users, self.events, self.commits = rows, users, [], 0
+        self.pending = []  # audit rows not yet written: RLS checks them against the binding at flush time
         self.sync_session = SimpleNamespace(info={})
         self.bound = None
 
@@ -151,12 +152,14 @@ class _SpacesDb:
             row.created_at = row.created_at or T0 + timedelta(days=30)
             self.rows.append(row)
         elif isinstance(row, AAAuditEvent):
-            self.events.append((row, self.bound))
+            self.pending.append(row)
 
     async def flush(self):
-        pass
+        self.events += [(row, self.bound) for row in self.pending]
+        self.pending = []
 
     async def commit(self):
+        await self.flush()
         self.commits += 1
 
 
@@ -172,6 +175,7 @@ def _owner(name):
 def _run_set_role(monkeypatch, db, person, req):
     admin = User(id=uuid.uuid4(), role=UserRole.ADMIN, email="admin@example.test")
     db.sync_session.info.update({"rls_user_id": str(admin.id), "rls_firm_id": str(admin.id)})
+    db.bound = (str(admin.id), str(admin.id))  # get_current_user bound the admin's request
     monkeypatch.setattr(r, "_user_or_404", AsyncMock(return_value=person))
 
     async def firm(db_, firm_id):
@@ -179,6 +183,11 @@ def _run_set_role(monkeypatch, db, person, req):
 
     monkeypatch.setattr(r, "_firm_or_404", firm)
     asyncio.run(r.set_user_role(person.id, req, db=db, admin=admin))
+    # RLS (aa_audit_events WITH CHECK enterprise_id = bound firm): each row flushed under its own ledger's binding.
+    for event, bound in db.events:
+        assert bound is not None and bound[1] == str(event.enterprise_id), (event.entity, bound)
+    platform = [bound for event, bound in db.events if event.entity == "platform_account"]
+    assert platform == [(str(admin.id), str(admin.id))]
     return admin
 
 

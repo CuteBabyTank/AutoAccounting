@@ -37,6 +37,28 @@ def run(coro):
     return asyncio.run(coro)
 
 
+class BindingDb:
+    """Audit rows are checked by RLS against the binding when they are flushed, not when they are added."""
+
+    def __init__(self, bound):
+        self.bound, self.pending, self.written = bound, [], []
+        self.commit, self.refresh = AsyncMock(side_effect=self.flush), AsyncMock()
+
+    async def bind(self, db, user_id, firm_id=None):
+        self.bound = str(firm_id) if firm_id else str(user_id)
+
+    def add(self, row):
+        self.pending.append(row)
+
+    async def flush(self):
+        self.written += [(row, self.bound) for row in self.pending]
+        self.pending = []
+
+    def check(self):
+        assert self.written and all(bound == str(row.enterprise_id) for row, bound in self.written), self.written
+        return [row for row, _ in self.written]
+
+
 def test_sign_in_token_opens_the_company_by_default(monkeypatch):
     u = person()
     company = uuid.uuid4()
@@ -113,12 +135,15 @@ def test_leaving_a_company_removes_membership_and_audits(monkeypatch):
     events = []
     monkeypatch.setattr(memberships, "membership_or_none", AsyncMock(return_value=row))
     monkeypatch.setattr(memberships, "sync_user_row", AsyncMock())
-    monkeypatch.setattr(spaces, "bind_session_user", AsyncMock())
-    db = SimpleNamespace(add=events.append, commit=AsyncMock(), flush=AsyncMock())
-    u.space_id = firm
+    other = uuid.uuid4()  # the request acts in another space
+    db = BindingDb(str(other))
+    monkeypatch.setattr(spaces, "bind_session_user", db.bind)
+    u.space_id = other
     res = run(spaces.leave_space(firm, user=u, db=db))
     assert res.status_code == 204
     assert row.removed_at is not None
+    events = db.check()  # the row was written while bound to the space being left
+    assert db.bound == str(other)
     assert events[0].enterprise_id == firm and events[0].entity == "team_member"
     assert events[0].action == "delete" and events[0].reason == "left" and events[0].entity_id == str(u.id)
     memberships.sync_user_row.assert_awaited_once()
@@ -164,10 +189,14 @@ def test_own_space_happy_path_creates_membership_settings_and_audit(monkeypatch)
     monkeypatch.setattr(memberships, "membership_or_none", AsyncMock(return_value=None))
     create = AsyncMock(return_value=created)
     monkeypatch.setattr(memberships, "create_own_space", create)
-    monkeypatch.setattr(spaces, "bind_session_user", AsyncMock())
     monkeypatch.setattr(spaces, "apply_space", AsyncMock())
-    db = SimpleNamespace(add=events.append, commit=AsyncMock(), flush=AsyncMock(), refresh=AsyncMock())
+    company = uuid.uuid4()
+    db = BindingDb(str(company))
+    monkeypatch.setattr(spaces, "bind_session_user", db.bind)
+    u.space_id = company
     res = run(spaces.start_own_space(user=u, db=db))
+    events = db.check()  # written under the new space's binding, then the company binding is back
+    assert db.bound == str(company)
     create.assert_awaited_once()  # membership + aa_firm_settings row
     assert verify_token(res.token)["ws"] == str(u.id)
     assert events[0].enterprise_id == u.id and events[0].entity == "team_member"

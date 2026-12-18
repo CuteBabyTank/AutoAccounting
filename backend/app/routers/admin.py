@@ -167,6 +167,7 @@ async def set_user_role(
                  action="update", before=before | {"memberships": _places(places_before, names)},
                  after=audit.snapshot(target, _ACCOUNT_FIELDS) | {"memberships": _places(places_after, names)},
                  label=target.email)
+    await db.flush()  # the platform row is the admin's ledger: written now, before any firm binding below
     for firm_id in places_before.keys() | places_after.keys():
         old, new = places_before.get(firm_id), places_after.get(firm_id)
         if old != new:
@@ -196,6 +197,7 @@ def _places(places: dict[uuid.UUID, dict], names: dict[uuid.UUID, str]) -> list[
 async def _record_in_firm(db: AsyncSession, firm_id: uuid.UUID, *, admin: User, **event) -> None:
     """A team_member event in the firm's own ledger. FORCE RLS admits an insert only into the bound firm, so the
     event is flushed bound as that firm's owner (in their own space), then the admin's binding is put back."""
+    await db.flush()  # anything pending belongs to the current binding's firm: never let it ride on this one
     info = db.sync_session.info
     previous = (info.get(_SESSION_USER_KEY), info.get(_SESSION_FIRM_KEY))
     await bind_session_user(db, str(firm_id), str(firm_id))

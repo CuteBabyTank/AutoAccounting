@@ -91,6 +91,7 @@ async def leave_space(firm_id: uuid.UUID, user: User = Depends(get_current_user)
     before = audit.snapshot(row, _MEMBERSHIP_FIELDS)
     # The audit row belongs to the space being left: write it while still a member there, then restore the bind.
     prev_firm = getattr(user, "space_id", None)
+    await db.flush()  # nothing pending may be written under the space being left
     await bind_session_user(db, str(user.id), str(firm_id))
     audit.record(db, ent=firm_id, company_id=None, user=user, entity="team_member", entity_id=user.id,
                  action="delete", before=before, after=None, reason="left", label=user.email)
@@ -116,6 +117,7 @@ async def start_own_space(user: User = Depends(get_current_user), db: AsyncSessi
     row = await memberships.create_own_space(db, user)
     # Written while bound to the new firm (the audit table only takes rows for the bound space).
     prev_firm = getattr(user, "space_id", None)
+    await db.flush()  # nothing pending may be written under the new space's binding
     await bind_session_user(db, str(user.id), str(user.id))
     audit.record(db, ent=user.id, company_id=None, user=user, entity="team_member", entity_id=user.id,
                  action="create", before=None, after=audit.snapshot(row, _MEMBERSHIP_FIELDS), label=user.email)

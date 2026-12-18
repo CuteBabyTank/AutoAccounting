@@ -137,7 +137,7 @@ async def create_own_space(db, user: User) -> Membership:
     from app.dependencies import _SESSION_FIRM_KEY, _SESSION_USER_KEY, bind_session_user
     from app.models.accounting import AAFirmSettings
 
-    row = await add_member(db, user.id, user, MemberRole.ENTERPRISE)
+    row = await add_member(db, user.id, user, MemberRole.ENTERPRISE)  # flushes: pending rows go under the caller
     info = db.sync_session.info
     previous = (info.get(_SESSION_USER_KEY), info.get(_SESSION_FIRM_KEY))
     # aa_* rows are only writable in the bound space: bind the new one for this insert, then put the caller's back.

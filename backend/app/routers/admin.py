@@ -9,7 +9,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.dependencies import get_db, require_admin
+from app.dependencies import _SESSION_FIRM_KEY, _SESSION_USER_KEY, bind_session_user, get_db, require_admin
 from app.models.accounting import AAExtractFormat
 from app.models.api_usage import ApiUsage
 from app.models.feature_toggle import FeatureToggle, FirmFeatureOverride
@@ -127,7 +127,9 @@ async def set_user_role(
         return {"id": str(target.id), "role": target.role.value}
     before = audit.snapshot(target, _ACCOUNT_FIELDS)
     now = datetime.now(timezone.utc)
-    staff = [m for m in await memberships.live_memberships(db, target.id) if m.firm_id != target.id]
+    live_before = await memberships.live_memberships(db, target.id)
+    places_before = {m.firm_id: audit.snapshot(m, _TEAM_FIELDS) for m in live_before}
+    staff = [m for m in live_before if m.firm_id != target.id]
 
     if new_role == UserRole.ENTERPRISE:
         if not owner:
@@ -156,10 +158,54 @@ async def set_user_role(
             await memberships.remove_member(db, m, now)
     await db.flush()
     await memberships.sync_user_row(db, target)
+    places_after = {m.firm_id: audit.snapshot(m, _TEAM_FIELDS)
+                    for m in await memberships.live_memberships(db, target.id)}
+    # The mirror alone can hide a change (a new own firm, a dropped second firm): the platform event lists the
+    # person's firms before and after, and each firm that gained, lost or re-roled them gets its own team event.
+    names = await _firm_names(db, places_before.keys() | places_after.keys())
     audit.record(db, ent=admin.id, company_id=None, user=admin, entity="platform_account", entity_id=target.id,
-                 action="update", before=before, after=audit.snapshot(target, _ACCOUNT_FIELDS), label=target.email)
+                 action="update", before=before | {"memberships": _places(places_before, names)},
+                 after=audit.snapshot(target, _ACCOUNT_FIELDS) | {"memberships": _places(places_after, names)},
+                 label=target.email)
+    for firm_id in places_before.keys() | places_after.keys():
+        old, new = places_before.get(firm_id), places_after.get(firm_id)
+        if old != new:
+            action = "create" if old is None else "delete" if new is None else "update"
+            await _record_in_firm(db, firm_id, admin=admin, entity_id=target.id, action=action, before=old,
+                                  after=new, label=target.email)
     await db.commit()
     return {"id": str(target.id), "role": target.role.value}
+
+
+_TEAM_FIELDS = ("firm_id", "role", "is_active", "access")  # the team_member snapshot the Team routes write
+
+
+async def _firm_names(db: AsyncSession, firm_ids) -> dict[uuid.UUID, str]:
+    ids = list(firm_ids)
+    if not ids:
+        return {}
+    owners = (await db.execute(select(User).where(User.id.in_(ids)))).scalars().all()
+    return {o.id: memberships.firm_name(o) for o in owners}
+
+
+def _places(places: dict[uuid.UUID, dict], names: dict[uuid.UUID, str]) -> list[str]:
+    """The person's firms as the audit trail shows them: "Acme (employee)", sorted."""
+    return sorted(f"{names.get(f, str(f))} ({p['role']})" for f, p in places.items())
+
+
+async def _record_in_firm(db: AsyncSession, firm_id: uuid.UUID, *, admin: User, **event) -> None:
+    """A team_member event in the firm's own ledger. FORCE RLS admits an insert only into the bound firm, so the
+    event is flushed bound as that firm's owner (in their own space), then the admin's binding is put back."""
+    info = db.sync_session.info
+    previous = (info.get(_SESSION_USER_KEY), info.get(_SESSION_FIRM_KEY))
+    await bind_session_user(db, str(firm_id), str(firm_id))
+    try:
+        audit.record(db, ent=firm_id, company_id=None, user=admin, entity="team_member",
+                     reason="Changed by the platform admin", **event)
+        await db.flush()
+    finally:
+        if previous[0] is not None:
+            await bind_session_user(db, previous[0], previous[1])
 
 
 @router.put("/users/{user_id}/toggle-active")

@@ -110,3 +110,113 @@ def test_admin_make_firm_refuses_someone_who_already_owns_one(monkeypatch):
         asyncio.run(r.promote_to_firm(person.id, PromoteFirmRequest(), db=db, _admin=admin))
     assert exc.value.status_code == 400
     db.commit.assert_not_awaited()
+
+
+# ---- set_user_role records membership changes the mirror can hide ----------------------------------------------
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+from sqlalchemy.sql.elements import TextClause  # noqa: E402
+
+from app.models.accounting import AAAuditEvent  # noqa: E402
+from app.models.membership import MemberRole, Membership  # noqa: E402
+
+T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+class _SpacesDb:
+    """Memberships, users and audit rows as the app's queries see them, with the RLS binding tracked."""
+
+    def __init__(self, rows, users):
+        self.rows, self.users, self.events, self.commits = rows, users, [], 0
+        self.sync_session = SimpleNamespace(info={})
+        self.bound = None
+
+    async def execute(self, stmt, params=None):
+        if isinstance(stmt, TextClause):
+            self.bound = (params["uid"], params["fid"])
+            return None
+        if getattr(stmt, "is_insert", False):
+            return None
+        desc = stmt.column_descriptions[0]
+        live = [m for m in self.rows if m.removed_at is None]
+        if desc["entity"] is Membership and desc["name"] == "id":  # has_own_space
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
+        if desc["entity"] is Membership:
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: live))
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: list(self.users.values())))
+
+    def add(self, row):
+        if isinstance(row, Membership):
+            row.created_at = row.created_at or T0 + timedelta(days=30)
+            self.rows.append(row)
+        elif isinstance(row, AAAuditEvent):
+            self.events.append((row, self.bound))
+
+    async def flush(self):
+        pass
+
+    async def commit(self):
+        self.commits += 1
+
+
+def _staff(firm, user, days):
+    return Membership(id=uuid.uuid4(), firm_id=firm, user_id=user, role=MemberRole.EMPLOYEE, access=None,
+                      is_active=True, suspended_with_firm=False, created_at=T0 + timedelta(days=days), removed_at=None)
+
+
+def _owner(name):
+    return User(id=uuid.uuid4(), role=UserRole.ENTERPRISE, email=f"{name.lower()}@example.test", organization_name=name)
+
+
+def _run_set_role(monkeypatch, db, person, req):
+    admin = User(id=uuid.uuid4(), role=UserRole.ADMIN, email="admin@example.test")
+    db.sync_session.info.update({"rls_user_id": str(admin.id), "rls_firm_id": str(admin.id)})
+    monkeypatch.setattr(r, "_user_or_404", AsyncMock(return_value=person))
+
+    async def firm(db_, firm_id):
+        return db.users[firm_id]
+
+    monkeypatch.setattr(r, "_firm_or_404", firm)
+    asyncio.run(r.set_user_role(person.id, req, db=db, admin=admin))
+    return admin
+
+
+def test_making_staff_an_owner_is_audited_though_the_mirror_stays(monkeypatch):
+    a = _owner("Acme")
+    person = User(id=uuid.uuid4(), role=UserRole.EMPLOYEE, enterprise_id=a.id, email="p@example.test",
+                  organization_name="Mine", is_active=True, platform_disabled_at=None)
+    db = _SpacesDb([_staff(a.id, person.id, 1)], {a.id: a, person.id: person})
+    admin = _run_set_role(monkeypatch, db, person, SetUserRoleRequest(role="enterprise"))
+    assert (person.role, person.enterprise_id) == (UserRole.EMPLOYEE, a.id)  # default space is still Acme
+    platform = [(e, b) for e, b in db.events if e.entity == "platform_account"]
+    assert len(platform) == 1 and platform[0][0].enterprise_id == admin.id
+    assert platform[0][0].before["memberships"] == ["Acme (employee)"]
+    assert platform[0][0].after["memberships"] == ["Acme (employee)", "Mine (enterprise)"]
+    team = [(e, b) for e, b in db.events if e.entity == "team_member"]
+    assert len(team) == 1
+    event, bound = team[0]
+    assert event.enterprise_id == person.id and event.action == "create" and event.after["role"] == "enterprise"
+    assert bound == (str(person.id), str(person.id))  # inserted bound as that firm (RLS), not as the admin
+    assert db.bound == (str(admin.id), str(admin.id)) and db.commits == 1  # the admin's binding is restored
+
+
+def test_dropping_a_second_firm_is_audited_in_both_ledgers(monkeypatch):
+    a, b = _owner("Acme"), _owner("Bravo")
+    person = User(id=uuid.uuid4(), role=UserRole.EMPLOYEE, enterprise_id=a.id, email="p@example.test",
+                  is_active=True, platform_disabled_at=None)
+    in_a, in_b = _staff(a.id, person.id, 1), _staff(b.id, person.id, 5)
+    db = _SpacesDb([in_a, in_b], {a.id: a, b.id: b, person.id: person})
+    admin = _run_set_role(monkeypatch, db, person, SetUserRoleRequest(role="employee", enterprise_id=str(a.id)))
+    assert in_b.removed_at is not None and in_a.removed_at is None
+    assert (person.role, person.enterprise_id) == (UserRole.EMPLOYEE, a.id)  # mirror unchanged
+    platform = next(e for e, _ in db.events if e.entity == "platform_account")
+    assert platform.before["memberships"] == ["Acme (employee)", "Bravo (employee)"]
+    assert platform.after["memberships"] == ["Acme (employee)"]
+    team = [(e, bound) for e, bound in db.events if e.entity == "team_member"]
+    assert len(team) == 1  # nothing changed in Acme, so Acme's ledger gets nothing
+    event, bound = team[0]
+    assert event.enterprise_id == b.id and event.action == "delete" and event.entity_id == str(person.id)
+    assert event.before["role"] == "employee" and event.after == {} and event.user_id == admin.id
+    assert bound == (str(b.id), str(b.id))
+    assert db.bound == (str(admin.id), str(admin.id))

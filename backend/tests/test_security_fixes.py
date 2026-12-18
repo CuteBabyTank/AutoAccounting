@@ -15,6 +15,8 @@ import pytest
 from fastapi import HTTPException
 
 from app.config import settings
+from sqlalchemy.sql.elements import TextClause
+
 from app.models.membership import MemberRole, Membership
 from app.models.user import User, UserRole
 from app.services import avatar_service, features
@@ -249,11 +251,16 @@ class _MembershipsDb:
 
     def __init__(self, rows):
         self.rows = rows
+        self.sync_session = SimpleNamespace(info={})
 
-    async def execute(self, stmt):
+    async def execute(self, stmt, params=None):
+        if isinstance(stmt, TextClause):  # RLS binding for an audit row in a firm's ledger
+            return None
         desc = (getattr(stmt, "column_descriptions", None) or [{}])[0]
         if desc.get("name") == "id":
             return SimpleNamespace(scalar_one_or_none=lambda: None)
+        if desc.get("entity") is User:  # firm names for the audit trail
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
         live = [m for m in self.rows if m.removed_at is None]
         return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: live),
                                scalar_one_or_none=lambda: live[0] if live else None)

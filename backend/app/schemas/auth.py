@@ -1,8 +1,8 @@
 """Auth, team and platform-admin request/response schemas."""
 
 from datetime import datetime
-from typing import Optional
-from pydantic import BaseModel, EmailStr, Field
+from typing import Literal, Optional
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 
 class GoogleAuthRequest(BaseModel):
@@ -67,9 +67,15 @@ class UpdateMeRequest(BaseModel):
 
 
 # --- Team (firm staff) ---
-class AddMemberRequest(BaseModel):
-    """Attach an existing UNVERIFIED signup to the calling firm as an employee."""
+class InviteRequest(BaseModel):
+    """Email someone a link to join the calling firm (``services/invites.py``)."""
     email: EmailStr
+    role: Literal["manager", "employee"] = "employee"
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _trim(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
 
 class UpdateMemberRequest(BaseModel):

@@ -33,7 +33,7 @@ ENTITIES = frozenset({
     "company", "document", "account", "journal_entry", "books_month", "period", "output", "asset", "employee",
     "atc", "upload", "bank_statement", "bank_line", "bank_rule", "bank_reconciliation", "contact",
     "work_item", "task", "firm_settings", "coa_template", "opening_item", "recurring_entry", "checklist_template",
-    "import_batch", "team_member", "platform_account", "platform_settings",
+    "import_batch", "team_member", "team_invite", "platform_account", "platform_settings",
     "extract_format", "extract_run",
     "mail_thread", "mail_message", "billing_schedule", "billing_statement", "payment_method",
     "billing_settings",

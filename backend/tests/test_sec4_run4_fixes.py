@@ -187,32 +187,6 @@ async def test_revoked_token_is_rate_limited_before_the_user_lookup(monkeypatch)
     assert statuses == [401, 401, 401, 429, 429] and len(lookups) == 3
 
 
-# --- team add-member gives one answer ---------------------------------------------------------------------------------
-
-@pytest.mark.parametrize("target", [
-    None,
-    dict(role=UserRole.MANAGER), dict(role=UserRole.ENTERPRISE), dict(role=UserRole.ADMIN),
-    dict(role=UserRole.UNVERIFIED, email_verified_at=None),
-    dict(role=UserRole.UNVERIFIED, platform_disabled_at=datetime.now(timezone.utc)),
-])
-async def test_add_member_answers_every_non_addable_target_the_same(target):
-    """team.add_member/distinct-errors-disclose-other-firms-member-role-and-platform-disable"""
-    from app.routers import team
-    from app.schemas.auth import AddMemberRequest
-    user = None
-    if target is not None:
-        values = dict(email_verified_at=datetime.now(timezone.utc), platform_disabled_at=None) | target
-        user = SimpleNamespace(id=uuid.uuid4(), email="x@example.com", **values)
-
-    class DB:
-        async def execute(self, stmt):
-            return SimpleNamespace(scalar_one_or_none=lambda: user)
-    ctx = SimpleNamespace(enterprise=SimpleNamespace(id=uuid.uuid4()), caller=SimpleNamespace(role=UserRole.MANAGER))
-    with pytest.raises(HTTPException) as exc:
-        await team.add_member(AddMemberRequest(email="x@example.com"), db=DB(), ctx=ctx)
-    assert (exc.value.status_code, exc.value.detail) == (400, team._NOT_ADDABLE)
-
-
 # --- password sign-in: unknown addresses lock like real ones -------------------------------------------------------
 
 async def test_unknown_address_locks_like_a_real_account(monkeypatch):

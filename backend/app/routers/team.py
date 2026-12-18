@@ -1,18 +1,22 @@
-"""Firm staff management: the firm owner (and managers) add, deactivate and remove members."""
+"""Firm staff management: the firm owner (and managers) invite, deactivate and remove members.
+
+People join only through an emailed invite (``services/invites.py``); accepting lives in ``routers/invites.py``.
+"""
 
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func, select
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.dependencies import EnterpriseContext, get_db, get_enterprise_context, require_enterprise_owner
 from app.models.membership import MemberRole, Membership
 from app.models.user import User, UserRole
-from app.schemas.auth import AddMemberRequest, FirmUsageResponse, MemberAccess, MemberResponse, UpdateMemberRequest
+from app.schemas.auth import FirmUsageResponse, InviteRequest, MemberAccess, MemberResponse, UpdateMemberRequest
 from app.services import access as access_rules
-from app.services import features, memberships
+from app.services import features, invites, memberships
 from app.services.usage_service import get_effective_rate_config, get_usage_stats
 from app.services.accounting import audit
 
@@ -89,38 +93,6 @@ async def list_members(
         .order_by(Membership.created_at.desc())
     )).all()
     return [_member_response(m, u, ctx.caller) for m, u in rows]
-
-
-_NOT_ADDABLE = ("We couldn't add that person. Ask them to sign up (Google or email), confirm their email, "
-                "then try again. People who already belong to a firm can't be added.")
-
-
-@router.post("/members", response_model=MemberResponse, status_code=status.HTTP_201_CREATED)
-async def add_member(
-    req: AddMemberRequest,
-    db: AsyncSession = Depends(get_db),
-    ctx: EnterpriseContext = Depends(get_enterprise_context),
-):
-    """Attach an existing UNVERIFIED signup to this firm as an employee (a membership; Task 6 replaces this
-    with invites)."""
-    target = (await db.execute(select(User).where(func.lower(User.email) == req.email.strip().lower())
-                              .with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
-    # One answer for every target that isn't an addable signup, so a firm can't learn whether an
-    # address has an account, which firm role it holds, or whether the platform disabled it.
-    if (target is None or target.platform_disabled_at is not None or target.email_verified_at is None
-            or target.role != UserRole.UNVERIFIED
-            or await memberships.membership_or_none(db, ctx.enterprise.id, target.id) is not None):
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_NOT_ADDABLE)
-    # A new membership starts from the firm's defaults (no per-person access carried over).
-    membership = await memberships.add_member(db, ctx.enterprise.id, target, MemberRole.EMPLOYEE)
-    await memberships.sync_user_row(db, target)
-    audit.record(db, ent=ctx.enterprise.id, company_id=None, user=ctx.caller, entity="team_member",
-                 entity_id=target.id, action="create", after=audit.snapshot(membership, _AUDIT_FIELDS),
-                 label=target.email)
-    await db.commit()
-    await db.refresh(membership)
-    await db.refresh(target)
-    return _member_response(membership, target)
 
 
 @router.put("/members/{member_id}", response_model=MemberResponse)
@@ -264,3 +236,68 @@ async def demote_to_employee(
 ):
     """Firm owner only: manager → employee."""
     return await _set_role(db, owner, member_id, MemberRole.MANAGER, MemberRole.EMPLOYEE)
+
+
+# --- Invites ------------------------------------------------------------------------------------------------------
+
+def _invite_out(row, *, sent: bool, raw: str) -> dict:
+    out = {"id": str(row.id), "email": row.email, "role": row.role.value, "expires_at": row.expires_at, "sent": sent}
+    if not sent and settings.environment == "development":
+        out["link"] = invites.invite_link(raw)  # dev without email: the owner copies the link
+    return out
+
+
+async def _send(row, raw: str, ctx: EnterpriseContext) -> bool:
+    return await invites.send_invite(row, raw, memberships.firm_name(ctx.enterprise), invites.person_name(ctx.caller))
+
+
+@router.get("/invites")
+async def list_invites(
+    db: AsyncSession = Depends(get_db),
+    ctx: EnterpriseContext = Depends(get_enterprise_context),
+) -> list[dict]:
+    """The firm's invites still waiting to be accepted."""
+    return await invites.firm_list(db, ctx.enterprise.id, datetime.now(timezone.utc))
+
+
+@router.post("/invites", status_code=status.HTTP_201_CREATED)
+async def create_invite(
+    req: InviteRequest,
+    db: AsyncSession = Depends(get_db),
+    ctx: EnterpriseContext = Depends(get_enterprise_context),
+) -> dict:
+    """Email someone a link to join this firm. A new invite to the same address cancels the earlier one."""
+    role = MemberRole(req.role)
+    if not invites.can_invite(ctx.caller.role, role):
+        raise HTTPException(status_code=403, detail="Managers can invite employees only.")
+    invites.require_sendable(ctx.enterprise)
+    row, raw = await invites.create_invite(db, firm=ctx.enterprise, caller=ctx.caller, email=req.email, role=role,
+                                           now=datetime.now(timezone.utc))
+    await db.commit()
+    return _invite_out(row, sent=await _send(row, raw, ctx), raw=raw)
+
+
+@router.post("/invites/{invite_id}/resend")
+async def resend_invite(
+    invite_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    ctx: EnterpriseContext = Depends(get_enterprise_context),
+) -> dict:
+    """A new link and a fresh 7 days; the old link stops working."""
+    invites.require_sendable(ctx.enterprise)
+    row, raw = await invites.resend_invite(db, firm=ctx.enterprise, caller=ctx.caller, invite_id=invite_id,
+                                           now=datetime.now(timezone.utc))
+    await db.commit()
+    return _invite_out(row, sent=await _send(row, raw, ctx), raw=raw)
+
+
+@router.delete("/invites/{invite_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def revoke_invite(
+    invite_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    ctx: EnterpriseContext = Depends(get_enterprise_context),
+):
+    await invites.revoke_invite(db, firm=ctx.enterprise, caller=ctx.caller, invite_id=invite_id,
+                                now=datetime.now(timezone.utc))
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

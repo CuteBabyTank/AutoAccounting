@@ -12,7 +12,7 @@ from app.dependencies import _get_active_user
 from app.models.membership import MemberRole, Membership
 from app.models.user import User, UserRole
 from app.routers import admin, team
-from app.schemas.auth import AddMemberRequest, UpdateMemberRequest
+from app.schemas.auth import UpdateMemberRequest
 from app.services import auth_service, password_auth
 from app.services.accounting import schema
 
@@ -64,16 +64,6 @@ def disabled_user(role=UserRole.EMPLOYEE) -> User:
     # Setting the attribute also lets the pre-fix model reach the vulnerable decision.
     user.platform_disabled_at = datetime.now(timezone.utc)
     return user
-
-
-async def test_team_cannot_add_a_platform_disabled_signup():
-    user = disabled_user(UserRole.UNVERIFIED)
-    db = Session(user)
-    ctx = SimpleNamespace(enterprise=SimpleNamespace(id=uuid.uuid4()), caller=SimpleNamespace(role=UserRole.ENTERPRISE))
-    with pytest.raises(HTTPException) as exc:
-        await team.add_member(AddMemberRequest(email=user.email), db=db, ctx=ctx)
-    assert exc.value.status_code == 400 and exc.value.detail == team._NOT_ADDABLE  # same answer as any other target
-    assert user.role == UserRole.UNVERIFIED and not user.is_active and db.commits == 0
 
 
 @pytest.mark.parametrize("caller_role", [UserRole.ENTERPRISE, UserRole.MANAGER])
@@ -134,10 +124,8 @@ async def test_removing_a_member_preserves_platform_restriction(monkeypatch):
     db = Session(user)
     await team.remove_member(user.id, db=db, ctx=ctx)
     assert db.membership.removed_at is not None
-    # Removal must never turn a platform-disabled account into an addable signup.
-    with pytest.raises(HTTPException) as exc:
-        await team.add_member(AddMemberRequest(email=user.email), db=Session(user), ctx=ctx)
-    assert exc.value.status_code == 400 and user.platform_disabled_at == stamp
+    # Removal must never lift the platform restriction on the account.
+    assert user.platform_disabled_at == stamp and not user.is_active
 
 
 @pytest.mark.parametrize("issuer", ["password", "google", "dev"])

@@ -75,7 +75,9 @@ def test_every_membership_and_invite_query_filters_by_firm_or_person():
             model = m.group(2)
             _, chain = _statement(code, m.start())
             filters = " ".join(args for name, args in chain if name in ("where", "filter", "filter_by"))
-            if not re.search(rf"\b{model}\.(firm_id|user_id)\b|\b(firm_id|user_id)\s*=", filters):
+            # An invite is also found by its token hash, or by the signed-in person's own (verified) address.
+            keys = "firm_id|user_id|token_hash|email" if model == "Invite" else "firm_id|user_id"
+            if not re.search(rf"\b{model}\.({keys})\b|\b(firm_id|user_id)\s*=", filters):
                 bad.append(f"{rel}:{code[:m.start()].count(chr(10)) + 1}")
     assert seen, "the scan found no membership queries at all"
     assert not bad, "unfiltered memberships/invites query: " + ", ".join(bad)

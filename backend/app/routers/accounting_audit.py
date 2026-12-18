@@ -40,7 +40,7 @@ ENTITY_AREA: dict[str, str] = {
     "bank_statement": "bank", "bank_line": "bank", "bank_rule": "bank", "bank_reconciliation": "bank",
     "contact": "subledgers",
     "work_item": "work", "task": "work", "checklist_template": "work",
-    "firm_settings": "team", "team_member": "team",
+    "firm_settings": "team", "team_member": "team", "team_invite": "team",
     "opening_item": "imports", "import_batch": "imports",
     "recurring_entry": "recurring",
     "extract_format": "extract", "extract_run": "extract",

@@ -91,3 +91,35 @@ async def sync_user_row(db, user: User) -> None:
     role, firm = mirror_for(user.id, await live_memberships(db, user.id))
     user.role = role
     user.enterprise_id = firm
+
+
+async def default_ws(db, user: User) -> str | None:
+    """The space a fresh sign-in opens (the token's `ws`), or None when the person has no space yet."""
+    picked = pick_space(user.id, await live_memberships(db, user.id), None)
+    return str(picked.firm_id) if picked else None
+
+
+def firm_name(owner: User) -> str:
+    """A space's display name: the owner's organization name, else the part of their email before the @."""
+    return (owner.organization_name or "").strip() or owner.email.split("@", 1)[0]
+
+
+async def create_own_space(db, user: User) -> Membership:
+    """Make `user` the owner of their own space: an enterprise membership (firm id = their user id) and the
+    firm settings row. Their other memberships are untouched; the caller commits."""
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+    from app.dependencies import _SESSION_FIRM_KEY, _SESSION_USER_KEY, bind_session_user
+    from app.models.accounting import AAFirmSettings
+
+    row = await add_member(db, user.id, user, MemberRole.ENTERPRISE)
+    info = db.sync_session.info
+    previous = (info.get(_SESSION_USER_KEY), info.get(_SESSION_FIRM_KEY))
+    # aa_* rows are only writable in the bound space: bind the new one for this insert, then put the caller's back.
+    await bind_session_user(db, str(user.id), str(user.id))
+    await db.execute(pg_insert(AAFirmSettings).values(id=uuid.uuid4(), enterprise_id=user.id)
+                     .on_conflict_do_nothing(index_elements=["enterprise_id"]))
+    if previous[0] is not None:
+        await bind_session_user(db, previous[0], previous[1])
+    await sync_user_row(db, user)
+    return row

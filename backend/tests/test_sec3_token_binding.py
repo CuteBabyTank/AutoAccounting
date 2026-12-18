@@ -29,6 +29,15 @@ class Session:
         pass
 
 
+@pytest.fixture(autouse=True)
+def no_spaces(monkeypatch):
+    async def none(_db, _user):
+        return None  # the stub session has no memberships to read
+
+    monkeypatch.setattr(auth_service, "default_ws", none)
+    monkeypatch.setattr(password_auth, "default_ws", none)
+
+
 def account() -> User:
     return User(id=uuid.uuid4(), email="binding@example.test", role=UserRole.EMPLOYEE,
                 is_active=True, password_hash="old", failed_logins=0,

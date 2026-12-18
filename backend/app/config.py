@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     # Passwordless email sign-in for local development, standing in for Google
     # SSO. Off unless set explicitly, and also refused outside development.
     enable_dev_login: bool = False
+    # Lets a signed-in person start their own space (POST /api/auth/spaces/own). Off by default.
+    self_serve_spaces: bool = False
     # Shared with the Cloudflare Worker, which adds it as the X-AA-Origin header. With it, the Worker's
     # X-AA-Client-IP is trusted; with origin_lock too, requests without it (direct run.app calls) are refused.
     origin_secret: str = ""

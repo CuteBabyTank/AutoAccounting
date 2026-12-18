@@ -14,6 +14,7 @@ from sqlalchemy import func, inspect as sa_inspect, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.jwt import create_access_token
+from app.services.memberships import default_ws
 from app.config import settings
 from app.models.auth_token import AuthToken
 from app.models.user import User, UserRole
@@ -138,7 +139,8 @@ async def google_login(
         if user.role == UserRole.UNVERIFIED:
             await _maybe_bootstrap_admin(db, user)
 
-        token = create_access_token(str(user.id), password_changed_at=user.password_changed_at)
+        token = create_access_token(str(user.id), ws=await default_ws(db, user),
+                                    password_changed_at=user.password_changed_at)
         return user, token
     except _AccountDeactivated:
         raise HTTPException(status_code=403, detail="Account is deactivated")
@@ -189,7 +191,8 @@ async def dev_login(db: AsyncSession, email: str | None) -> tuple[User, str]:
             logger.info("dev_bootstrap_admin_granted user_id=%s email=%s", user.id, email)
 
     logger.info("dev_login_success user_id=%s email=%s", user.id, email)
-    return user, create_access_token(str(user.id), password_changed_at=user.password_changed_at)
+    return user, create_access_token(str(user.id), ws=await default_ws(db, user),
+                                     password_changed_at=user.password_changed_at)
 
 
 async def _maybe_bootstrap_admin(db: AsyncSession, user: User) -> None:
@@ -227,5 +230,6 @@ def user_to_response(user: User) -> dict:
         "organization_name": user.organization_name,
         "is_active": user.is_active,
         "enterprise_id": str(user.enterprise_id) if user.enterprise_id else None,
+        "space_id": str(getattr(user, "space_id", None) or "") or None,
         "created_at": user.created_at,
     }

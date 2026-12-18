@@ -52,6 +52,11 @@ def google_says(monkeypatch):
     )
     monkeypatch.setattr(auth_service.settings, "bootstrap_admin_email", "")
 
+    async def no_space(_db, _user):
+        return None
+
+    monkeypatch.setattr(auth_service, "default_ws", no_space)  # the stub session has no memberships to read
+
 
 def _login(db, accept: bool):
     return asyncio.run(auth_service.google_login(db, "token", "client-id", accept))

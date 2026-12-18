@@ -22,6 +22,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.jwt import create_access_token
+from app.services.memberships import default_ws
 from app.auth.security import email_address_limiter, unknown_login_limiter
 from app.config import settings
 from app.models.auth_token import AuthToken
@@ -173,7 +174,8 @@ async def verify_email(db: AsyncSession, token: str) -> tuple[User, str]:
             user.password_hash = link.pending_password_hash
             user.password_changed_at = now
     link.pending_password_hash = None
-    access_token = create_access_token(str(user.id), password_changed_at=user.password_changed_at)
+    access_token = create_access_token(str(user.id), ws=await default_ws(db, user),
+                                      password_changed_at=user.password_changed_at)
     await db.commit()
     await db.refresh(user)
     logger.info("email_verified user_id=%s", user.id)
@@ -223,7 +225,8 @@ async def login(db: AsyncSession, email: str, password: str) -> tuple[User, str]
     user.failed_logins, user.locked_until = 0, None
     if passwords.needs_rehash(user.password_hash):
         user.password_hash = await passwords.hash_password(password)
-    token = create_access_token(str(user.id), password_changed_at=user.password_changed_at)  # under the row lock
+    token = create_access_token(str(user.id), ws=await default_ws(db, user),
+                                      password_changed_at=user.password_changed_at)  # under the row lock
     await db.commit()
     await db.refresh(user)
     logger.info("password_login_success user_id=%s", user.id)
@@ -282,7 +285,8 @@ async def reset_password(db: AsyncSession, token: str, password: str) -> tuple[U
     user.failed_logins, user.locked_until = 0, None
     await db.execute(update(AuthToken).where(AuthToken.user_id == user.id)
                      .values(used_at=func.coalesce(AuthToken.used_at, now), pending_password_hash=None))
-    access_token = create_access_token(str(user.id), password_changed_at=user.password_changed_at)
+    access_token = create_access_token(str(user.id), ws=await default_ws(db, user),
+                                      password_changed_at=user.password_changed_at)
     await db.commit()
     await db.refresh(user)
     logger.info("password_reset_done user_id=%s", user.id)

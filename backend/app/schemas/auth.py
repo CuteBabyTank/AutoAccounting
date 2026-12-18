@@ -49,6 +49,7 @@ class UserResponse(BaseModel):
     organization_name: Optional[str] = None
     is_active: bool = True
     enterprise_id: Optional[str] = None
+    space_id: Optional[str] = None  # the firm (space) this session acts in
     pages_used: Optional[int] = None
     budget: Optional[float] = None
     created_at: datetime

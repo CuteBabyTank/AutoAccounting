@@ -1,6 +1,7 @@
 """Auth routes: Google SSO + profile."""
 
 import asyncio
+import uuid
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from sqlalchemy import select
@@ -16,6 +17,7 @@ from app.schemas.auth import (DevLoginRequest, EmailRequest, GoogleAuthRequest, 
 from app.services import email_service, password_auth
 from app.services.avatar_service import MAX_UPLOAD_BYTES, make_avatar
 from app.services.auth_service import _record_consent, dev_login, dev_login_enabled, google_login, user_to_response
+from app.services.memberships import default_ws
 from app.services.usage_service import get_enterprise_for_user, get_usage_stats
 
 router = APIRouter()
@@ -23,6 +25,9 @@ router = APIRouter()
 
 async def _response(db: AsyncSession, user: User) -> dict:
     await db.refresh(user, ["avatar"])
+    if getattr(user, "space_id", None) is None:  # a sign-in response: report the space the token opens
+        ws = await default_ws(db, user)
+        user.space_id = uuid.UUID(ws) if ws else None
     return user_to_response(user)
 
 

@@ -67,11 +67,25 @@ def test_switch_returns_a_token_for_the_space(monkeypatch):
     assert res.user.id == str(u.id)
 
 
+def test_spaces_list_omits_suspended_and_disabled_firms(monkeypatch):
+    u = person()
+    f1, f2, f3 = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    ok = User(id=f1, email="ok@x.test", role=UserRole.ENTERPRISE, is_active=True)
+    suspended = User(id=f2, email="s@x.test", role=UserRole.ENTERPRISE, is_active=False)
+    disabled = User(id=f3, email="d@x.test", role=UserRole.ENTERPRISE, is_active=True, platform_disabled_at=NOW)
+    live = [mem(f1, u), mem(f2, u), mem(f3, u), mem(u.id, u, MemberRole.ENTERPRISE)]
+    monkeypatch.setattr(memberships, "live_memberships", AsyncMock(return_value=live))
+    db = SimpleNamespace(execute=AsyncMock(side_effect=[FakeResult([ok, suspended, disabled, u]),
+                                                        FakeResult([(f1, 1), (u.id, 1)])]))
+    out = run(spaces.list_spaces(user=u, db=db))
+    assert [r["firm_id"] for r in out] == [str(u.id), str(f1)]
+
+
 def test_spaces_list_marks_current_and_own_first(monkeypatch):
     u = person(email="pat@example.test")
     f1, f2 = uuid.uuid4(), uuid.uuid4()
-    owner1 = User(id=f1, email="boss@x.test", organization_name="Boss & Co", role=UserRole.ENTERPRISE)
-    owner2 = User(id=f2, email="second@x.test", role=UserRole.ENTERPRISE)
+    owner1 = User(id=f1, email="boss@x.test", organization_name="Boss & Co", role=UserRole.ENTERPRISE, is_active=True)
+    owner2 = User(id=f2, email="second@x.test", role=UserRole.ENTERPRISE, is_active=True)
     live = [mem(f2, u, days=2), mem(f1, u, MemberRole.MANAGER, days=1), mem(u.id, u, MemberRole.ENTERPRISE, days=3)]
     monkeypatch.setattr(memberships, "live_memberships", AsyncMock(return_value=live))
     u.space_id = f1
@@ -139,3 +153,23 @@ def test_user_response_carries_the_space():
     assert auth_service.user_to_response(u)["space_id"] == str(u.space_id)
     u.space_id = None
     assert auth_service.user_to_response(u)["space_id"] is None
+
+
+def test_own_space_happy_path_creates_membership_settings_and_audit(monkeypatch):
+    monkeypatch.setattr(settings, "self_serve_spaces", True)
+    u = person()
+    u.created_at = NOW
+    events = []
+    created = mem(u.id, u, MemberRole.ENTERPRISE)
+    monkeypatch.setattr(memberships, "membership_or_none", AsyncMock(return_value=None))
+    create = AsyncMock(return_value=created)
+    monkeypatch.setattr(memberships, "create_own_space", create)
+    monkeypatch.setattr(spaces, "bind_session_user", AsyncMock())
+    monkeypatch.setattr(spaces, "apply_space", AsyncMock())
+    db = SimpleNamespace(add=events.append, commit=AsyncMock(), flush=AsyncMock(), refresh=AsyncMock())
+    res = run(spaces.start_own_space(user=u, db=db))
+    create.assert_awaited_once()  # membership + aa_firm_settings row
+    assert verify_token(res.token)["ws"] == str(u.id)
+    assert events[0].enterprise_id == u.id and events[0].entity == "team_member"
+    assert events[0].action == "create" and events[0].entity_id == str(u.id)
+    db.commit.assert_awaited_once()

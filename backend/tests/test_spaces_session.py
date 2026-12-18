@@ -35,8 +35,9 @@ class _Result:
 class StubDB:
     """execute() returns the memberships the query would: live rows (removed_at NULL) for the user."""
 
-    def __init__(self, memberships):
+    def __init__(self, memberships, blocked=()):
         self.memberships = memberships
+        self.blocked = list(blocked)  # firm ids whose owner is suspended / platform-disabled
         self.statements = []
         self.sync_session = SimpleNamespace(info={})
 
@@ -44,6 +45,8 @@ class StubDB:
         self.statements.append((str(stmt), params))
         if isinstance(stmt, sqlalchemy.TextClause):
             return _Result([])
+        if "FROM users" in str(stmt):
+            return _Result(self.blocked)
         return _Result([m for m in self.memberships if m.removed_at is None])
 
 
@@ -320,3 +323,33 @@ def test_space_is_never_flushed_to_the_row(space_session):
     assert row.role == UserRole.MANAGER.name or row.role == UserRole.MANAGER.value
     assert uuid.UUID(row.enterprise_id) == space_session.firm_b
     _acts_in_c(space_session)
+
+
+@pytest.mark.asyncio
+async def test_named_space_of_a_suspended_firm_is_refused():
+    firm_x = uuid.uuid4()
+    user = _user(UserRole.ENTERPRISE)
+    db = StubDB([_m(user.id, user.id, MemberRole.ENTERPRISE), _m(firm_x, user.id, MemberRole.MANAGER)],
+                blocked=[firm_x])
+    with pytest.raises(HTTPException) as exc:
+        await apply_space(db, user, str(firm_x))
+    assert exc.value.status_code == 403 and exc.value.detail["code"] == "space_gone"
+
+
+@pytest.mark.asyncio
+async def test_default_skips_a_suspended_or_disabled_company_and_lands_on_own():
+    firm_x = uuid.uuid4()
+    user = _user(UserRole.ENTERPRISE)
+    db = StubDB([_m(user.id, user.id, MemberRole.ENTERPRISE, created=T0 + timedelta(days=5)),
+                 _m(firm_x, user.id, MemberRole.EMPLOYEE, created=T0)], blocked=[firm_x])
+    picked = await apply_space(db, user, None)
+    assert picked is not None and picked.firm_id == user.id and user.space_id == user.id
+
+
+@pytest.mark.asyncio
+async def test_unavailable_firms_query_covers_inactive_and_platform_disabled():
+    from app.services.memberships import unavailable_firms
+    db = StubDB([])
+    await unavailable_firms(db, [uuid.uuid4()])
+    sql = db.statements[0][0]
+    assert "is_active" in sql and "platform_disabled_at IS NOT NULL" in sql

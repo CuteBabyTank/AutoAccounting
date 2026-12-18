@@ -15,7 +15,7 @@ from app.database import async_session
 from app.auth.jwt import credential_version, verify_token
 from app.models.membership import Membership
 from app.models.user import User, UserRole
-from app.services.memberships import live_memberships, pick_space
+from app.services.memberships import live_memberships, pick_space, unavailable_firms
 from app.auth.security import global_user_limiter
 
 security = HTTPBearer()
@@ -141,7 +141,10 @@ async def apply_space(db: AsyncSession, user: User, ws: str | None) -> Membershi
             wanted = uuid.UUID(str(ws))
         except ValueError:
             raise _space_gone()
-    picked = pick_space(user.id, await live_memberships(db, user.id), wanted)
+    live = await live_memberships(db, user.id)
+    # A firm whose owner is suspended or platform-disabled is not a space anyone can act in (named or default).
+    blocked = await unavailable_firms(db, [m.firm_id for m in live])
+    picked = pick_space(user.id, [m for m in live if m.firm_id not in blocked], wanted)
     if picked is None:
         if wanted is not None:
             raise _space_gone()

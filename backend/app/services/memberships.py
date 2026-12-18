@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from app.models.membership import MemberRole, Membership
 from app.models.user import User, UserRole
@@ -123,3 +123,18 @@ async def create_own_space(db, user: User) -> Membership:
         await bind_session_user(db, previous[0], previous[1])
     await sync_user_row(db, user)
     return row
+
+
+def owner_available(owner: User) -> bool:
+    """A space is reachable only while its owner's account is active and not platform-disabled."""
+    return bool(owner.is_active) and owner.platform_disabled_at is None
+
+
+async def unavailable_firms(db, firm_ids) -> set[uuid.UUID]:
+    """Of `firm_ids`, the firms whose owner row is inactive or platform-disabled (one query)."""
+    ids = list(set(firm_ids))
+    if not ids:
+        return set()
+    res = await db.execute(select(User.id).where(
+        User.id.in_(ids), or_(User.is_active.is_(False), User.platform_disabled_at.is_not(None))))
+    return set(res.scalars().all())

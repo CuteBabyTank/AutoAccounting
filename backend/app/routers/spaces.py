@@ -58,6 +58,7 @@ async def list_spaces(user: User = Depends(get_current_user), db: AsyncSession =
         select(Membership.firm_id, func.count()).where(
             Membership.firm_id.in_(firm_ids), Membership.removed_at.is_(None), Membership.is_active.is_(True))
         .group_by(Membership.firm_id))).all())
+    live = [m for m in live if m.firm_id in owners and memberships.owner_available(owners[m.firm_id])]
     current = getattr(user, "space_id", None)
     live.sort(key=lambda m: (m.firm_id != user.id, m.created_at))
     return [
@@ -112,7 +113,14 @@ async def start_own_space(user: User = Depends(get_current_user), db: AsyncSessi
         raise HTTPException(403, "Confirm your email first.")
     if await memberships.membership_or_none(db, user.id, user.id, lock=True) is not None:
         raise HTTPException(409, "You already have your own space.")
-    await memberships.create_own_space(db, user)
+    row = await memberships.create_own_space(db, user)
+    # Written while bound to the new firm (the audit table only takes rows for the bound space).
+    prev_firm = getattr(user, "space_id", None)
+    await bind_session_user(db, str(user.id), str(user.id))
+    audit.record(db, ent=user.id, company_id=None, user=user, entity="team_member", entity_id=user.id,
+                 action="create", before=None, after=audit.snapshot(row, _MEMBERSHIP_FIELDS), label=user.email)
+    await db.flush()
+    await bind_session_user(db, str(user.id), str(prev_firm) if prev_firm else None)
     await db.commit()
     logger.info("space.own_created user=%s", user.id)
     return await _token_response(db, user, user.id)

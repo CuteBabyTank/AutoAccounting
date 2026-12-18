@@ -1,16 +1,20 @@
 """Row-level security for the aa_* tables (defence in depth behind the router's scoping).
 
 Every row belongs to a firm (the enterprise owner's user id). The policy admits
-rows of the firm of the user bound via ``app.current_user_id`` (set per request
-and per background job by ``bind_session_user``). Unbound sessions see nothing.
+rows of the space bound via ``app.current_firm_id`` (default: the user's own firm) when the user bound via
+``app.current_user_id`` holds a live, active membership there (``memberships``, a platform table without RLS).
+Unbound sessions, and people with no membership in the bound space, see nothing.
 
 Applied from ``startup_migrations`` after ``create_all`` rather than alembic:
 ``start.sh`` runs alembic before the app creates these tables.
 """
 
 _FIRM_EXPR = (
-    "(SELECT CASE WHEN u.role IN ('admin', 'enterprise') THEN u.id ELSE u.enterprise_id END "
-    "FROM users u WHERE u.id = NULLIF(current_setting('app.current_user_id', true), '')::uuid)"
+    "(SELECT m.firm_id FROM memberships m "
+    "WHERE m.user_id = NULLIF(current_setting('app.current_user_id', true), '')::uuid "
+    "AND m.firm_id = COALESCE(NULLIF(current_setting('app.current_firm_id', true), '')::uuid, "
+    "NULLIF(current_setting('app.current_user_id', true), '')::uuid) "
+    "AND m.removed_at IS NULL AND m.is_active)"
 )
 
 _FIRM_TABLES = ("aa_companies", "aa_uploads", "aa_files", "aa_documents", "aa_periods", "aa_outputs", "aa_assets",

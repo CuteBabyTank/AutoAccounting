@@ -41,3 +41,15 @@ def test_audit_events_are_append_only_for_the_firm():
     assert not any("FOR ALL" in s or "FOR UPDATE" in s or "FOR DELETE" in s for s in audit)
     assert all(f"enterprise_id = " in s for s in audit)
     assert AAAuditEvent.__tablename__ == "aa_audit_events"
+
+
+def test_firm_expression_requires_a_live_membership_of_the_bound_space():
+    sql = "\n".join(rls_statements())
+    assert "FROM memberships m" in sql
+    assert "current_setting('app.current_firm_id', true)" in sql
+    assert "m.removed_at IS NULL" in sql and "m.is_active" in sql
+
+
+def test_memberships_and_invites_have_no_policies():
+    sql = "\n".join(rls_statements())
+    assert "ON memberships" not in sql and "ON invites" not in sql

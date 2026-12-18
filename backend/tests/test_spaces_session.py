@@ -225,3 +225,98 @@ def test_reapply_clears_the_firm_when_none():
 def test_reapply_refuses_a_bad_firm_id():
     uid = str(uuid.uuid4())
     assert _reapply({_SESSION_USER_KEY: uid, _SESSION_FIRM_KEY: "x', 'y"}) == []
+
+
+# --- The space survives reloads of the caller's row (real SQLAlchemy Session on in-memory SQLite) -----------
+
+def _sqlite_users():
+    from sqlalchemy import create_engine
+    from sqlalchemy.dialects.postgresql import JSONB
+    from sqlalchemy.ext.compiler import compiles
+
+    @compiles(JSONB, "sqlite")
+    def _jsonb_on_sqlite(type_, compiler, **kw):  # test only: the users table needs JSON storage
+        return "JSON"
+
+    engine = create_engine("sqlite://")
+    User.__table__.create(engine)
+    return engine
+
+
+@pytest.fixture
+def space_session():
+    """A row whose mirror says MANAGER of firm B, loaded and set to act as EMPLOYEE of firm C."""
+    from sqlalchemy.orm import Session
+
+    from app.dependencies import _set_space
+
+    engine = _sqlite_users()
+    firm_b, firm_c = uuid.uuid4(), uuid.uuid4()
+    uid = uuid.uuid4()
+    with Session(engine) as setup:
+        setup.add_all([
+            User(id=firm_b, email="b@example.com", role=UserRole.ENTERPRISE, is_active=True),
+            User(id=firm_c, email="c@example.com", role=UserRole.ENTERPRISE, is_active=True),
+            User(id=uid, email="p@example.com", role=UserRole.MANAGER, enterprise_id=firm_b,
+                 access={"off": []}, is_active=True),
+        ])
+        setup.commit()
+    session = Session(engine, expire_on_commit=False)
+    user = session.get(User, uid)
+    access = {"off": ["books"]}
+    membership = _m(firm_c, uid, MemberRole.EMPLOYEE, access=access)
+    _set_space(user, membership)
+    yield SimpleNamespace(session=session, user=user, firm_b=firm_b, firm_c=firm_c, membership=membership)
+    session.close()
+    engine.dispose()
+
+
+def _acts_in_c(ns):
+    from app.routers.accounting_scope import scope_for
+
+    user = ns.user
+    assert user.role == UserRole.EMPLOYEE
+    assert user.enterprise_id == ns.firm_c
+    assert user.access == {"off": ["books"]}
+    assert user.space_id == ns.firm_c
+    assert scope_for(user) == ns.firm_c
+    assert sqlalchemy.inspect(user).modified is False
+
+
+def test_space_is_set_and_access_is_a_copy(space_session):
+    _acts_in_c(space_session)
+    assert space_session.user.access is not space_session.membership.access
+
+
+def test_space_survives_rollback(space_session):
+    space_session.session.rollback()  # expires every instance, whatever expire_on_commit says
+    _acts_in_c(space_session)
+
+
+def test_space_survives_refresh_and_refresh_for_update(space_session):
+    space_session.session.refresh(space_session.user, with_for_update=True)  # as usage_service does
+    _acts_in_c(space_session)
+    space_session.session.refresh(space_session.user, attribute_names=["role", "budget"])
+    _acts_in_c(space_session)
+
+
+def test_space_survives_expire_and_populate_existing(space_session):
+    s, user = space_session.session, space_session.user
+    s.expire(user)
+    _acts_in_c(space_session)
+    from sqlalchemy import select
+
+    again = s.execute(select(User).where(User.id == user.id).execution_options(populate_existing=True)).scalar_one()
+    assert again is user
+    _acts_in_c(space_session)
+
+
+def test_space_is_never_flushed_to_the_row(space_session):
+    s, user = space_session.session, space_session.user
+    user.nickname = "Changed"  # an unrelated real edit on the caller's row
+    s.commit()
+    row = s.execute(sqlalchemy.text("SELECT role, enterprise_id FROM users WHERE id = :i"),
+                    {"i": user.id.hex}).one()
+    assert row.role == UserRole.MANAGER.name or row.role == UserRole.MANAGER.value
+    assert uuid.UUID(row.enterprise_id) == space_session.firm_b
+    _acts_in_c(space_session)

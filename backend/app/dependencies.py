@@ -86,6 +86,37 @@ async def bind_session_user(db: AsyncSession, user_id: str, firm_id: str | None 
     )
 
 
+# Plain (unmapped) attribute holding the space's (role, enterprise_id, access): it survives expiry, so the
+# refresh hook below can put them back whenever the caller's row is reloaded.
+_SPACE_ATTR = "_aa_space"
+
+
+def _write_space(user: User, space: tuple) -> None:
+    role, enterprise_id, access = space
+    set_committed_value(user, "role", role)
+    set_committed_value(user, "enterprise_id", enterprise_id)
+    set_committed_value(user, "access", dict(access) if access is not None else None)
+
+
+def _set_space(user: User, picked: Membership) -> None:
+    """Act as ``picked`` on this loaded User: committed values only, so nothing is flushed to ``users``."""
+    role = user.role if user.role == UserRole.ADMIN else UserRole(picked.role.value)
+    space = (role, None if picked.firm_id == user.id else picked.firm_id,
+             dict(picked.access) if picked.access is not None else None)
+    user.__dict__[_SPACE_ATTR] = space
+    _write_space(user, space)
+    user.space_id = picked.firm_id
+
+
+@event.listens_for(User, "refresh")
+def _reapply_space(user, context, attrs):
+    """A rollback / refresh / expired-attribute load / populate_existing select reloads the users row's
+    mirror (the default space); put the request's space back so role, firm and access never drift."""
+    space = user.__dict__.get(_SPACE_ATTR)
+    if space is not None:
+        _write_space(user, space)
+
+
 SPACE_GONE = {"code": "space_gone", "message": "You're no longer in this space."}
 
 
@@ -103,6 +134,7 @@ async def apply_space(db: AsyncSession, user: User, ws: str | None) -> Membershi
     their role. No memberships and no claim: the user is left as loaded.
     """
     user.space_id = None
+    user.__dict__.pop(_SPACE_ATTR, None)
     wanted: uuid.UUID | None = None
     if ws is not None:
         try:
@@ -114,11 +146,7 @@ async def apply_space(db: AsyncSession, user: User, ws: str | None) -> Membershi
         if wanted is not None:
             raise _space_gone()
         return None
-    if user.role != UserRole.ADMIN:
-        set_committed_value(user, "role", UserRole(picked.role.value))
-    set_committed_value(user, "enterprise_id", None if picked.firm_id == user.id else picked.firm_id)
-    set_committed_value(user, "access", picked.access)
-    user.space_id = picked.firm_id
+    _set_space(user, picked)
     return picked
 
 

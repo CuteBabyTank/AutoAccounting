@@ -17,6 +17,9 @@ def scope_for(user: User) -> uuid.UUID:
     """The firm (enterprise owner id) every AutoAccounting row is scoped to."""
     if user.role not in MEMBER_ROLES:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Your account cannot use AutoAccounting")
+    space = getattr(user, "space_id", None)
+    if space is not None:
+        return space  # the request's space (get_current_user checked the membership); survives reloads
     if user.role in (UserRole.ADMIN, UserRole.ENTERPRISE):
         return user.id
     if user.enterprise_id is None:

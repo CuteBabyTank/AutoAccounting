@@ -196,7 +196,7 @@ free plan, Pro = one person, Company priced per seat with each seat its own allo
   the owner is offered "Add a seat ($22/mo, prorated)" (project 3). Downgrading below the member count is refused
   until members are removed.
 - Lapsed / trial over: see "Lapsed" above. Gate in the same function (uploads, Extract runs, email attachments
-  held with reason `plan_inactive`, Casper 402-style message "Your trial has ended. Choose a plan to keep reading
+  held with reason `plan_lapsed`, Casper 402-style message "Your trial has ended. Choose a plan to keep reading
   documents."). The books, filings and downloads never check the plan.
 
 ### Trial anti-spam (owner's requirement: verified email)

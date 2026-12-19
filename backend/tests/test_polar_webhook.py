@@ -23,7 +23,7 @@ from app.services.plans import compute
 from app.services.plans.allowance import plan_view, sub_view
 from app.services.polar import apply as polar_apply
 from app.services.polar import webhook
-from app.services.polar.client import PolarClient
+from app.services.polar.client import PolarClient, PolarUnavailable
 
 NOW = datetime(2026, 12, 19, 3, tzinfo=timezone.utc)
 
@@ -103,25 +103,28 @@ _real_apply_event = billing.apply_event
 
 
 class Events:
-    """polar_events in memory, and what was applied."""
+    """polar_events in memory, and what was applied. `attempts[id]` counts claims."""
 
     def __init__(self):
-        self.rows, self.applied = {}, []
+        self.rows, self.applied, self.attempts, self.payloads = {}, [], {}, {}
 
     def install(self, monkeypatch, outcome=(None, True)):
-        async def store(event_id, etype):
+        async def store(event_id, etype, payload=None):
             row = self.rows.get(event_id)
             if row is not None:
                 if row["processed"]:
-                    return billing.DUPLICATE, None
+                    return billing.DUPLICATE, None, self.attempts.get(event_id, 1)
                 if row["error"] is None:
-                    return billing.IN_PROGRESS, None
+                    return billing.IN_PROGRESS, None, self.attempts.get(event_id, 1)
                 row["error"] = None  # a failed apply is claimed again
-                return billing.CLAIMED, NOW
+                self.attempts[event_id] = self.attempts.get(event_id, 0) + 1
+                return billing.CLAIMED, NOW, self.attempts[event_id]
             self.rows[event_id] = {"type": etype, "error": None, "processed": False}
-            return billing.CLAIMED, NOW
+            self.attempts[event_id] = self.attempts.get(event_id, 0) + 1
+            self.payloads[event_id] = payload
+            return billing.CLAIMED, NOW, self.attempts[event_id]
 
-        async def apply(event_id, event, now):
+        async def apply(event_id, event, now, orphans=None):
             self.applied.append(event_id)
             return outcome
 
@@ -191,7 +194,7 @@ async def test_unknown_customer_is_200_and_kept_as_an_error(client, monkeypatch)
     assert events.rows["msg_unknown"] == {"type": "order.paid", "error": "unknown_customer", "processed": True}
 
 
-async def test_apply_crash_is_200_kept_unprocessed(client, monkeypatch):
+async def test_a_retryable_failure_is_503_kept_unprocessed_then_retried(client, monkeypatch):
     events = Events()
     events.install(monkeypatch)
 
@@ -200,9 +203,9 @@ async def test_apply_crash_is_200_kept_unprocessed(client, monkeypatch):
         async def __aexit__(self, *a): return False
     monkeypatch.setattr(billing, "apply_event", _real_apply_event)
     monkeypatch.setattr(billing, "async_session", Session)
-    monkeypatch.setattr(polar_apply, "handle", AsyncMock(side_effect=KeyError("boom")))
+    monkeypatch.setattr(polar_apply, "handle", AsyncMock(side_effect=PolarUnavailable("Polar answered 503")))
     assert (await post(client, event_body("subscription.updated"), "msg_crash")).status_code == 503
-    assert events.rows["msg_crash"]["error"] == "KeyError" and events.rows["msg_crash"]["processed"] is False
+    assert events.rows["msg_crash"]["error"] == "PolarUnavailable" and events.rows["msg_crash"]["processed"] is False
     # Polar's retry claims it again and applies it.
     monkeypatch.setattr(polar_apply, "handle", AsyncMock(return_value="applied"))
     assert (await post(client, event_body("subscription.updated"), "msg_crash")).status_code == 200

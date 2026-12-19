@@ -20,15 +20,19 @@ TIMEOUT_SECONDS = 15.0
 
 
 class PolarUnavailable(Exception):
-    """Polar can't be used right now: a transport error, a 5xx or a 401 (bad token)."""
+    """Polar can't be used right now (worth retrying): a transport error, a 5xx, a 429 (rate limited), a 401 (bad
+    token) or an answer that isn't JSON. ``status`` is the HTTP status when there was one."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class PolarRejected(PolarUnavailable):
-    """Polar refused the request (any other 4xx). ``status`` is the HTTP status."""
+    """Polar refused the request (any other 4xx): retrying the same request won't help."""
 
     def __init__(self, status: int, path: str) -> None:
-        super().__init__(f"Polar refused {path} ({status})")
-        self.status = status
+        super().__init__(f"Polar refused {path} ({status})", status)
 
 
 class PolarClient:
@@ -46,9 +50,9 @@ class PolarClient:
         except httpx.HTTPError as e:
             logger.warning("polar.transport_error method=%s path=%s error=%s", method, path, type(e).__name__)
             raise PolarUnavailable(f"Polar unreachable ({type(e).__name__})") from e
-        if resp.status_code == 401 or resp.status_code >= 500:
+        if resp.status_code in (401, 429) or resp.status_code >= 500:
             logger.warning("polar.unavailable method=%s path=%s status=%d", method, path, resp.status_code)
-            raise PolarUnavailable(f"Polar answered {resp.status_code}")
+            raise PolarUnavailable(f"Polar answered {resp.status_code}", resp.status_code)
         if resp.status_code >= 400:
             logger.warning("polar.rejected method=%s path=%s status=%d", method, path, resp.status_code)
             raise PolarRejected(resp.status_code, path)

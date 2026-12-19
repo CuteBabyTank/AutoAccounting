@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,6 +24,7 @@ from app.models.accounting import AAPagePool, AAPagePoolEntry, AAPageUsage, AASu
 from app.models.membership import Membership
 from app.models.plans import Plan
 from app.models.user import User, UserRole
+from app.routers import billing
 from app.routers.admin import _firm_or_404
 from app.services import memberships
 from app.services.accounting import audit
@@ -341,3 +342,32 @@ async def grant_pool_pages(firm_id: uuid.UUID, req: PoolIn, db: AsyncSession = D
                      reason=req.reason.strip(), label=memberships.firm_name(firm))
     await db.commit()
     return {"firm_id": str(firm.id), "pool_pages": pool.pages}
+
+
+# --- Polar webhook events -----------------------------------------------------------------------------------------
+
+@router.get("/polar-events")
+async def list_polar_events(failed: bool = True, limit: int = Query(100, ge=1, le=100),
+                            db: AsyncSession = Depends(get_db), admin: User = Depends(require_admin)):
+    """Billing webhook events that carry an error (failed, given up, or unappliable), newest first."""
+    return await billing.failed_events(db, limit)
+
+
+@router.post("/polar-events/{event_id}/replay")
+async def replay_polar_event(event_id: str, db: AsyncSession = Depends(get_db),
+                             admin: User = Depends(require_admin)):
+    """Reset one stored event (unprocessed, no error, 0 attempts) and apply it once now; returns the outcome.
+    Audited in the admin's own ledger."""
+    if len(event_id) > 100:
+        raise HTTPException(status_code=404, detail="Event not found")
+    out = await billing.replay_event(event_id, datetime.now(timezone.utc))
+    if out is None:
+        raise HTTPException(status_code=404, detail="Event not found or stored before replays existed")
+    audit.record(db, ent=admin.id, company_id=None, user=admin, entity="platform_settings",
+                 entity_id=f"polar_event:{event_id}", action="polar_replay",
+                 before={"error": out.get("previous_error")}, after={"error": out["error"],
+                                                                      "processed": out["processed"]},
+                 label="Billing event replay", always=True)
+    await db.commit()
+    logger.info("admin.polar_replay event=%s processed=%s", event_id, out["processed"])
+    return {"id": event_id, "processed": out["processed"], "error": out["error"]}

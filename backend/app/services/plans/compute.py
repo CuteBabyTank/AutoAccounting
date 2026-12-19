@@ -142,9 +142,11 @@ def plan_state(sub: SubView | None, now: datetime) -> str:
 
 
 def _pending_at(sub: SubView) -> datetime | None:
-    raw = (sub.pending_change or {}).get("at")
-    if not raw:
+    if not sub.pending_change:
         return None
+    raw = sub.pending_change.get("at") if isinstance(sub.pending_change, dict) else None
+    if not raw:
+        return datetime.min.replace(tzinfo=timezone.utc)  # a notice without a date: over (fail closed)
     if isinstance(raw, datetime):
         return _utc(raw)
     try:

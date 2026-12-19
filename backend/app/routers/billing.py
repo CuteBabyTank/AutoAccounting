@@ -15,16 +15,17 @@ and answers 503, as does a repeat that another delivery is still applying, and a
 (Polar retries all of these).
 """
 
+import asyncio
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -45,7 +46,7 @@ from app.services.plans.compute import plan_state, used_pct
 from app.services.polar import apply as polar_apply
 from app.services.polar import client as polar_client
 from app.services.polar import webhook as polar_webhook
-from app.services.polar.client import PolarUnavailable
+from app.services.polar.client import PolarRejected, PolarUnavailable
 
 logger = logging.getLogger("auth.audit")
 billing_log = logging.getLogger("billing")
@@ -416,6 +417,8 @@ async def status(user: User = Depends(get_current_user), db: AsyncSession = Depe
     if owner:
         row = await _subscription(db, firm)
         out["orphans"] = len(polar_apply.orphan_ids(row.polar_state)) if row is not None else 0
+        if out["orphans"] and polar_client.configured_for(firm) and orphan_kick_due(firm, now):
+            spawn_orphan_cancels([firm])  # resumes cancels a lost task or a failed Polar call left behind
         out["prices"] = [
             {"key": p.key, "name": p.name, "kind": p.kind, "price_month_cents": p.price_month_cents,
              "price_year_cents": p.price_year_cents, "pages": p.pages, "casper_tokens": p.casper_tokens,
@@ -485,12 +488,50 @@ async def usage(user: User = Depends(get_current_user), db: AsyncSession = Depen
 # --- Polar: webhook ----------------------------------------------------------------------------------------------
 
 RECLAIM_AFTER = timedelta(minutes=10)
+MAX_ATTEMPTS = 5          # a retryable failure on this claim (or later) gives up: 200, so Polar keeps the endpoint
+ORPHAN_RETRY = timedelta(minutes=10)
 CLAIMED, DUPLICATE, IN_PROGRESS = "claimed", "duplicate", "in_progress"
+_RETRY_SQLSTATES = frozenset({"40001", "40P01"})  # serialization failure, deadlock
 
 
-async def claim_event(db: AsyncSession, event_id: str, event_type: str) -> tuple[str, datetime | None]:
-    """Claim the event id (no commit): (CLAIMED, token) when this delivery should apply it, else (DUPLICATE, None)
-    for an event already processed, or (IN_PROGRESS, None) for one another delivery is applying right now.
+def stored_payload(event: dict) -> dict:
+    """What `polar_apply.handle` reads from an event, and nothing else (no customer email, name or address): kept
+    on the event row so the platform admin can replay it."""
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    keep = {k: data[k] for k in ("id", "product_id", "units", "seats", "quantity") if k in data}
+    customer = data.get("customer")
+    if isinstance(customer, dict) and "external_id" in customer:
+        keep["customer"] = {"external_id": customer["external_id"]}
+    return {"type": event.get("type"), "timestamp": event.get("timestamp"), "data": keep}
+
+
+def classify(exc: Exception) -> tuple[str, bool]:
+    """(error, retryable) for an apply failure. Retryable (503, Polar resends): Polar unavailable (transport, 5xx,
+    429, 401, not JSON), database connection trouble, deadlocks and serialization failures. Everything else is
+    permanent (recorded, 200): Polar refusing the request (`polar_<status>`), an integrity error or any other bug
+    (`failed:<class>`)."""
+    if isinstance(exc, PolarRejected):
+        return f"polar_{exc.status}", False
+    if isinstance(exc, PolarUnavailable):
+        return "PolarUnavailable", True
+    if isinstance(exc, IntegrityError):
+        return "failed:IntegrityError", False
+    if isinstance(exc, OperationalError):
+        return type(exc).__name__, True
+    if isinstance(exc, DBAPIError):
+        code = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+        if exc.connection_invalidated or code in _RETRY_SQLSTATES:
+            return type(exc).__name__, True
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return type(exc).__name__, True
+    return f"failed:{type(exc).__name__}"[:100], False
+
+
+async def claim_event(db: AsyncSession, event_id: str, event_type: str,
+                      payload: dict | None = None) -> tuple[str, datetime | None, int]:
+    """Claim the event id (no commit): (CLAIMED, token, attempts) when this delivery should apply it, else
+    (DUPLICATE, None, n) for an event already processed, or (IN_PROGRESS, None, n) for one another delivery is
+    applying right now. `attempts` counts claims (this one included).
 
     A repeat of an event that never finished is claimed again so the redelivery applies it: one whose apply failed
     (unprocessed with an error, e.g. Polar was down for the re-fetch), or one left unprocessed for `RECLAIM_AFTER`
@@ -498,37 +539,41 @@ async def claim_event(db: AsyncSession, event_id: str, event_type: str) -> tuple
     `received_at` to the statement's clock: that value is the claim's token (`mark_finished` writes only while the
     row still carries it, so a slow instance can't overwrite whoever re-claimed after it) and restarts the stale
     check, so one claimant wins."""
-    found = await db.execute(pg_insert(PolarEvent).values(id=event_id, type=event_type[:100],
-                                                          received_at=func.clock_timestamp())
-                             .on_conflict_do_nothing(index_elements=["id"]).returning(PolarEvent.received_at))
-    token = found.scalar_one_or_none()
-    if token is not None:
-        return CLAIMED, token
+    found = await db.execute(pg_insert(PolarEvent).values(id=event_id, type=event_type[:100], attempts=1,
+                                                          payload=payload, received_at=func.clock_timestamp())
+                             .on_conflict_do_nothing(index_elements=["id"])
+                             .returning(PolarEvent.received_at, PolarEvent.attempts))
+    got = found.one_or_none()
+    if got is not None:
+        return CLAIMED, got[0], int(got[1])
     again = await db.execute(update(PolarEvent).where(
         PolarEvent.id == event_id, PolarEvent.processed_at.is_(None),
         or_(PolarEvent.error.is_not(None), PolarEvent.received_at < func.now() - RECLAIM_AFTER),
-    ).values(error=None, received_at=func.clock_timestamp()).returning(PolarEvent.received_at))
-    token = again.scalar_one_or_none()
-    if token is not None:
-        return CLAIMED, token
-    processed = (await db.execute(select(PolarEvent.processed_at).where(PolarEvent.id == event_id))).scalar()
-    return (DUPLICATE if processed is not None else IN_PROGRESS), None
+    ).values(error=None, received_at=func.clock_timestamp(), attempts=PolarEvent.attempts + 1)
+        .returning(PolarEvent.received_at, PolarEvent.attempts))
+    got = again.one_or_none()
+    if got is not None:
+        return CLAIMED, got[0], int(got[1])
+    row = (await db.execute(select(PolarEvent.processed_at, PolarEvent.attempts)
+                            .where(PolarEvent.id == event_id))).one_or_none()
+    attempts = int(row[1] or 0) if row else 0
+    return (DUPLICATE if row is not None and row[0] is not None else IN_PROGRESS), None, attempts
 
 
-async def store_event(event_id: str, event_type: str) -> tuple[str, datetime | None]:
+async def store_event(event_id: str, event_type: str, payload: dict | None = None) -> tuple[str, datetime | None, int]:
     """`claim_event` in its own transaction."""
     async with async_session() as db:
-        stored = await claim_event(db, event_id, event_type)
+        stored = await claim_event(db, event_id, event_type, payload)
         await db.commit()
     return stored
 
 
-async def apply_event(event_id: str, event: dict, now: datetime) -> tuple[str | None, bool]:
+async def apply_event(event_id: str, event: dict, now: datetime, orphans: list | None = None) -> tuple[str | None, bool]:
     """(error, processed): apply under its own session. `Unapplied` events are processed with their code as the
-    error; any other failure keeps the exception's class name and stays unprocessed (the route answers 503 so Polar
-    retries). After the commit, Polar subscriptions the apply left behind are cancelled (`polar_apply.cancel_orphans`,
-    outside any lock)."""
-    orphans: list = []
+    error. Other failures go through `classify`: permanent ones are processed with their error (logged at error
+    level), retryable ones stay unprocessed (the route answers 503 so Polar resends, up to `MAX_ATTEMPTS`).
+    `orphans` collects (firm id, new) pairs whose stored orphan subscriptions should be cancelled after the response
+    (`run_orphan_cancels`)."""
     client = polar_client.get_client()
     async with async_session() as db:
         try:
@@ -537,15 +582,15 @@ async def apply_event(event_id: str, event: dict, now: datetime) -> tuple[str | 
         except polar_apply.Unapplied as e:
             await db.rollback()
             return e.code, True
-        except Exception as e:  # noqa: BLE001 - kept on the event row; Polar's retry claims it again
-            billing_log.exception("polar.apply_failed event=%s type=%s", event_id, event.get("type"))
+        except Exception as e:  # noqa: BLE001 - classified and kept on the event row
             await db.rollback()
-            return type(e).__name__[:100], False
-    if orphans:
-        try:
-            await polar_apply.cancel_orphans(client, orphans, async_session)
-        except Exception:  # noqa: BLE001 - the apply is committed; a later event retries the cancel
-            billing_log.exception("polar.orphan_cancel_failed event=%s", event_id)
+            error, retry = classify(e)
+            if retry:
+                billing_log.warning("polar.apply_retry event=%s type=%s error=%s", event_id, event.get("type"), error)
+                return error[:100], False
+            billing_log.error("polar.apply_permanent event=%s type=%s error=%s", event_id, event.get("type"), error,
+                              exc_info=e)
+            return error[:100], True
     return None, True
 
 
@@ -568,10 +613,49 @@ async def finish_event(event_id: str, token: datetime | None, error: str | None,
     return owned
 
 
+# Orphan cancels: run after the response, resumable (the ids live in polar_state["orphans"]). In-memory throttle,
+# per instance: at most one attempt per firm per ORPHAN_RETRY unless the event added new candidates.
+_orphan_kicks: dict[uuid.UUID, datetime] = {}
+_orphan_tasks: set = set()
+
+
+def orphan_kick_due(firm: uuid.UUID, now: datetime, force: bool = False) -> bool:
+    last = _orphan_kicks.get(firm)
+    if not force and last is not None and now - last < ORPHAN_RETRY:
+        return False
+    _orphan_kicks[firm] = now
+    return True
+
+
+def due_firms(orphans: list, now: datetime) -> list[uuid.UUID]:
+    """The firms (from `apply_event`'s (firm id, new) pairs) whose cancels should run now."""
+    out: list[uuid.UUID] = []
+    for firm, new in orphans:
+        if firm not in out and orphan_kick_due(firm, now, force=new):
+            out.append(firm)
+    return out
+
+
+async def run_orphan_cancels(firms: list[uuid.UUID]) -> None:
+    if not firms:
+        return
+    try:
+        await polar_apply.cancel_orphans(polar_client.get_client(), firms, async_session)
+    except Exception:  # noqa: BLE001 - the ids stay stored; the next status read or event tries again
+        billing_log.exception("polar.orphan_cancel_failed firms=%d", len(firms))
+
+
+def spawn_orphan_cancels(firms: list[uuid.UUID]) -> None:
+    task = asyncio.create_task(run_orphan_cancels(firms))
+    _orphan_tasks.add(task)
+    task.add_done_callback(_orphan_tasks.discard)
+
+
 @webhook_router.post("/webhook")
-async def polar_webhook_route(request: Request):
-    """200 only when the event is done (applied, or recorded as unappliable, or a processed duplicate); 503 when the
-    apply didn't finish or another delivery is still applying it, so Polar sends it again later."""
+async def polar_webhook_route(request: Request, background: BackgroundTasks):
+    """200 only when the event is done (applied, recorded as unappliable or permanently failed, a processed
+    duplicate, or given up after `MAX_ATTEMPTS`); 503 when a retryable apply failed or another delivery is still
+    applying it, so Polar sends it again later. Orphan cancels run after the response."""
     secret = settings.polar_webhook_secret
     if not secret:
         raise HTTPException(503, NOT_SET_UP)
@@ -585,7 +669,7 @@ async def polar_webhook_route(request: Request):
     if len(event_id) > 100:
         raise HTTPException(400, "Bad webhook id")
     try:
-        claim, token = await store_event(event_id, str(event.get("type")))
+        claim, token, attempts = await store_event(event_id, str(event.get("type")), stored_payload(event))
     except Exception:
         billing_log.exception("polar.store_failed event=%s", event_id)
         raise HTTPException(500, "Could not store the event") from None
@@ -595,14 +679,70 @@ async def polar_webhook_route(request: Request):
     if claim == IN_PROGRESS:
         billing_log.info("polar.in_progress event=%s", event_id)
         raise HTTPException(503, "Still applying this event")
-    error, processed = await apply_event(event_id, event, now)
-    if error and processed:
+    orphans: list = []
+    error, processed = await apply_event(event_id, event, now, orphans)
+    if not processed and attempts >= MAX_ATTEMPTS:
+        billing_log.error("polar.gave_up event=%s type=%s attempts=%d error=%s", event_id, event.get("type"),
+                          attempts, error)
+        error, processed = f"gave_up:{error}"[:100], True
+    elif error and processed:
         billing_log.warning("polar.unapplied event=%s type=%s reason=%s", event_id, event.get("type"), error)
     try:
         await finish_event(event_id, token, error, processed, now)
     except Exception:
         billing_log.exception("polar.finish_failed event=%s", event_id)
         raise HTTPException(503, "Could not record the event") from None
+    firms = due_firms(orphans, now)
+    if firms:
+        background.add_task(run_orphan_cancels, firms)
     if not processed:
         raise HTTPException(503, "Could not apply the event")
     return {"ok": True}
+
+
+# --- Polar: admin view and replay (routes in admin_plans) --------------------------------------------------------
+
+async def failed_events(db: AsyncSession, limit: int = 100) -> list[dict]:
+    """Events carrying an error (failed, given up or unappliable), newest first."""
+    rows = (await db.execute(select(PolarEvent.id, PolarEvent.type, PolarEvent.error, PolarEvent.received_at,
+                                    PolarEvent.processed_at, PolarEvent.attempts)
+                             .where(PolarEvent.error.is_not(None))
+                             .order_by(PolarEvent.received_at.desc()).limit(limit))).all()
+    return [{"id": r[0], "type": r[1], "error": r[2], "received_at": _iso(r[3]), "processed_at": _iso(r[4]),
+             "attempts": int(r[5] or 0)} for r in rows]
+
+
+async def reset_row(db: AsyncSession, event_id: str) -> tuple[datetime, dict, str | None] | None:
+    """Reset an event for a replay (unprocessed, no error, 0 attempts) and claim it: (token, payload, old error);
+    None when there is no such event or it has no stored payload (stored before replays existed)."""
+    old = (await db.execute(select(PolarEvent.error).where(PolarEvent.id == event_id)
+                            .with_for_update())).one_or_none()
+    if old is None:
+        return None
+    got = (await db.execute(update(PolarEvent).where(PolarEvent.id == event_id, PolarEvent.payload.is_not(None))
+                            .values(processed_at=None, error=None, attempts=0, received_at=func.clock_timestamp())
+                            .returning(PolarEvent.received_at, PolarEvent.payload))).one_or_none()
+    return (got[0], dict(got[1]), old[0]) if got is not None else None
+
+
+async def reset_event(event_id: str) -> tuple[datetime, dict, str | None] | None:
+    async with async_session() as db:
+        got = await reset_row(db, event_id)
+        await db.commit()
+    return got
+
+
+async def replay_event(event_id: str, now: datetime) -> dict | None:
+    """Reset the event and apply it once, now. None when it can't be replayed."""
+    got = await reset_event(event_id)
+    if got is None:
+        return None
+    token, payload, previous = got
+    orphans: list = []
+    error, processed = await apply_event(event_id, payload, now, orphans)
+    await finish_event(event_id, token, error, processed, now)
+    firms = due_firms(orphans, now)
+    if firms:
+        spawn_orphan_cancels(firms)
+    billing_log.info("polar.replayed event=%s processed=%s error=%s", event_id, processed, error)
+    return {"id": event_id, "processed": processed, "error": error, "previous_error": previous}

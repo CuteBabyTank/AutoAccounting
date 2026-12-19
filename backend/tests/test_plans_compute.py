@@ -157,3 +157,10 @@ def test_malformed_pending_at_fails_closed():
     assert plan_state(moved, NOW) == "lapsed"
     paid = SubView("pro", "active", custom_limits=CL, pending_change={"plan_key": "pro", "at": "garbage"})
     assert seat_limits(paid, PRO, "pro", NOW) == (2000, 600000)
+
+
+def test_a_notice_without_a_date_fails_closed():
+    for at in ("", 0, None):
+        moved = SubView("pro", "custom", custom_limits=CL, pending_change={"plan_key": "pro", "at": at})
+        assert pending_due(moved, NOW) is True and plan_state(moved, NOW) == "lapsed"
+    assert pending_due(SubView("pro", "custom", custom_limits=CL, pending_change=None), NOW) is False

@@ -23,4 +23,10 @@ describe("bannerFor", () => {
     const moving = { ...base, state: "custom" as const, status: "custom", pending_change: { to: "pro", at: "2027-01-18T03:00:00Z" } };
     expect(bannerFor(moving, true, NOW)).toEqual({ text: "Your plan changes on Jan 18, 2027", tone: "info", link: { sep: ": ", label: "choose a plan" } });
   });
+  it("drops the change notice once a paid plan is active or the date has passed", () => {
+    const paid = { ...base, state: "active" as const, status: "active", pending_change: { to: "pro", at: "2027-01-18T03:00:00Z" } };
+    expect(bannerFor(paid, true, NOW)).toBeNull();
+    const past = { ...base, state: "custom" as const, status: "custom", pending_change: { to: "pro", at: "2026-12-01T03:00:00Z" } };
+    expect(bannerFor(past, true, NOW)).toBeNull();
+  });
 });

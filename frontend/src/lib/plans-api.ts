@@ -20,7 +20,7 @@ export const plansApi = {
 };
 
 export const PLANS_PATH = "/accounting/plans";
-export const OLD_PLAN_NOTICE = "Your old plan is still billed by Polar until you cancel it. Manage billing → cancel it.";
+export const OLD_PLAN_NOTICE = "An old Polar plan is still billing. Manage billing to cancel it.";
 const MANILA = "Asia/Manila";
 
 /** The space has a Polar plan still running (active, past due, or cancelled until its period end). */
@@ -36,12 +36,26 @@ export function ownsSpace(user: User | null | undefined): boolean {
   return user?.role === "enterprise";
 }
 
-/** Follow a billing URL our API returned (Polar checkout / portal): https only, or this site. */
+/** The notice date of a move off Custom ("Your plan changes on <date>"), only while the space is still on Custom
+ * and the date is ahead; a paid plan (status no longer custom), a past or unreadable date means no notice. */
+export function pendingChangeAt(s: BillingStatus, now: number = Date.now()): string | null {
+  const at = s.pending_change?.at;
+  if (s.status !== "custom" || !at) return null;
+  const when = new Date(at).getTime();
+  return Number.isFinite(when) && when > now ? at : null;
+}
+
+function polarHost(host: string): boolean {
+  return host === "polar.sh" || host.endsWith(".polar.sh");
+}
+
+/** Follow a billing URL our API returned (Polar checkout / portal): this site, or https on polar.sh / *.polar.sh. */
 export function followBillingUrl(url: unknown): boolean {
   if (typeof url !== "string") return false;
   try {
     const target = new URL(url, window.location.origin);
-    if (target.protocol !== "https:" && target.origin !== window.location.origin) return false;
+    const sameSite = target.origin === window.location.origin;
+    if (!sameSite && !(target.protocol === "https:" && polarHost(target.hostname))) return false;
     window.location.assign(target.toString());
     return true;
   } catch {

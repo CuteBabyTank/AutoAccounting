@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { usePathname } from "next/navigation";
 import { useAuth } from "@/lib/auth";
-import { daysLeft, manilaDate, ownsSpace, plansApi, PLANS_PATH } from "@/lib/plans-api";
+import { daysLeft, manilaDate, ownsSpace, pendingChangeAt, plansApi, PLANS_PATH } from "@/lib/plans-api";
 import type { BillingStatus } from "@/types/plans";
 
 export const LAPSED_BANNER = "This space's plan has ended. Reading documents and Casper are paused.";
@@ -18,7 +18,7 @@ export interface Banner {
 
 /** What the banner says for this status and person, or null for none:
  * owner on trial "Trial: 12 days left · Choose a plan"; lapsed (everyone) the lapsed line, + "Choose a plan" for the
- * owner; owner with a pending change "Your plan changes on Jan 4, 2027: choose a plan". */
+ * owner; owner still on Custom with a notice ahead "Your plan changes on Jan 4, 2027: choose a plan". */
 export function bannerFor(status: BillingStatus, owner: boolean, now: number = Date.now()): Banner | null {
   if (status.state === "lapsed") {
     return { text: LAPSED_BANNER, tone: "error", ...(owner ? { link: { sep: " ", label: "Choose a plan" } } : {}) };
@@ -28,8 +28,9 @@ export function bannerFor(status: BillingStatus, owner: boolean, now: number = D
     const n = daysLeft(status.trial_ends_at, now);
     return { text: `Trial: ${n} ${n === 1 ? "day" : "days"} left`, tone: "info", link: { sep: " · ", label: "Choose a plan" } };
   }
-  if (status.pending_change?.at) {
-    return { text: `Your plan changes on ${manilaDate(status.pending_change.at)}`, tone: "info", link: { sep: ": ", label: "choose a plan" } };
+  const changesAt = pendingChangeAt(status, now);
+  if (changesAt) {
+    return { text: `Your plan changes on ${manilaDate(changesAt)}`, tone: "info", link: { sep: ": ", label: "choose a plan" } };
   }
   return null;
 }

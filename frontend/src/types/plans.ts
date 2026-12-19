@@ -30,6 +30,8 @@ export interface BillingStatus {
   pending_change: { to?: string; at?: string } | null;
   billing_configured: boolean;
   is_owner: boolean;
+  /** Owner only: old Polar subscriptions still billing that we couldn't cancel. */
+  orphans?: number;
   /** Owner only. */
   prices?: PlanPrice[];
 }

@@ -4,14 +4,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { BTN, BTN_PRIMARY, INPUT } from "@/components/work/ui";
 import { useAuth } from "@/lib/auth";
 import { apiErrorMessage } from "@/lib/accounting-format";
-import { followBillingUrl, livePolarPlan, manilaDate, OLD_PLAN_NOTICE, ownsSpace, plansApi, usd } from "@/lib/plans-api";
+import { followBillingUrl, livePolarPlan, manilaDate, OLD_PLAN_NOTICE, ownsSpace, pendingChangeAt, plansApi, usd } from "@/lib/plans-api";
 import type { BillingStatus, Interval, PlanPrice, SeatLevel } from "@/types/plans";
 
 const NOT_SET_UP = "Billing isn't set up yet";
 const STATE_LABEL: Record<BillingStatus["state"], string> = { active: "Active", trial: "Trial", custom: "Custom", lapsed: "Ended" };
-// Kept across the trip to Polar and back: the Company level still to buy, and a kind switch still billing.
+// Kept across the trip to Polar and back: the Company level still to buy.
 const THEN_KEY = "aa:plans:then";
-const OLD_PLAN_KEY = "aa:plans:old-plan";
 const POLL_MS = 2000;
 const POLL_FOR_MS = 30_000;
 
@@ -45,7 +44,6 @@ export default function PlansPage() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [updating, setUpdating] = useState<"polling" | "slow" | null>(null);
-  const [oldPlan, setOldPlan] = useState(false);
   const [then, setThen] = useState<{ level: SeatLevel; seats: number } | null>(null);
   const [period, setPeriod] = useState<Interval>("month");
   const [seats, setSeats] = useState({ pro: 2, max: 0 });
@@ -61,7 +59,6 @@ export default function PlansPage() {
   useEffect(() => {
     let stopped = false;
     const back = new URLSearchParams(window.location.search).has("checkout");
-    setOldPlan(readSession(OLD_PLAN_KEY) === "1");
     try {
       const pending = JSON.parse(readSession(THEN_KEY) ?? "null");
       if (pending && (pending.level === "pro" || pending.level === "max") && Number.isInteger(pending.seats)) setThen(pending);
@@ -126,9 +123,8 @@ export default function PlansPage() {
     run(async () => {
       const answer = await plansApi.change(plan, period);
       if (answer.portal) {
-        // A move between a personal plan and Company is finished in Polar; the old plan keeps billing until cancelled.
-        writeSession(OLD_PLAN_KEY, "1");
-        setOldPlan(true);
+        // A move between a personal plan and Company is finished in Polar. The server cancels the old plan once the
+        // new one lands, and the page says so (`orphans`) if Polar refused.
         go(answer.portal);
         return;
       }
@@ -160,13 +156,14 @@ export default function PlansPage() {
 
   const manage = () =>
     run(async () => {
-      writeSession(OLD_PLAN_KEY, null);
       go(await plansApi.portal());
     }, "Couldn't open billing");
 
   const price = (key: string) => status?.prices?.find((p) => p.key === key);
   const live = status ? livePolarPlan(status) : false;
   const configured = !!status?.billing_configured;
+  const oldPlan = (status?.orphans ?? 0) > 0;
+  const changesAt = status ? pendingChangeAt(status) : null;
 
   return (
     <div className="lp relative min-h-screen">
@@ -215,7 +212,7 @@ export default function PlansPage() {
                     {status.interval ? ` · billed ${status.interval === "year" ? "yearly" : "monthly"}` : ""}
                   </p>
                 )}
-                {status.pending_change?.at && <p>Your plan changes on {manilaDate(status.pending_change.at)}: choose a plan.</p>}
+                {changesAt && <p>Your plan changes on {manilaDate(changesAt)}: choose a plan.</p>}
               </div>
             )}
             {owner && configured && (

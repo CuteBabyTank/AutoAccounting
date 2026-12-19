@@ -34,5 +34,8 @@ ASSISTANT_LLM_MODEL="qwen/qwen3.7-flash"
 # Polar (the firm's own plans). Tokens live in Secret Manager as AA_POLAR_ACCESS_TOKEN and AA_POLAR_WEBHOOK_SECRET
 # (see deploy/README.md "Polar plans"). Stay on sandbox until a test checkout works, then production.
 POLAR_SERVER="sandbox"             # sandbox | production
+# While the sandbox runs in production: the only firm ids (comma-separated) that may use billing (your own test firm).
+# Everyone else sees "Billing isn't set up yet" and the webhook ignores their events. Clear it for production.
+POLAR_SANDBOX_FIRMS=""
 # Trials and "Start your own space" for everyone. Flip to true last, once Polar is live (README "Polar plans").
 SELF_SERVE_SPACES="false"

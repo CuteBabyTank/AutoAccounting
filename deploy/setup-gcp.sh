@@ -119,6 +119,7 @@ secret AA_AWS_SECRET_ACCESS_KEY "AA_AWS_SECRET_ACCESS_KEY"
 # Shared with the Cloudflare Worker (inbound client email + billing cron): `wrangler secret put INBOUND_SECRET`.
 secret AA_INBOUND_SECRET "" "$(openssl rand -base64 36 | tr -d '\n')"
 # Polar (Organization Access Token + the webhook endpoint's signing secret): see deploy/README.md "Polar plans".
+# Before Polar is ready, enter the literal `unset` for both (Secret Manager can't hold an empty value).
 secret AA_POLAR_ACCESS_TOKEN "AA_POLAR_ACCESS_TOKEN (Polar sandbox Organization Access Token)"
 secret AA_POLAR_WEBHOOK_SECRET "AA_POLAR_WEBHOOK_SECRET (Polar webhook endpoint secret)"
 

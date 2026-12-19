@@ -200,7 +200,22 @@ Pay Now links use the first `FRONTEND_URL` origin as their host.
 The firm plans (Pro, Max, Company, page packs) are sold through Polar. The code is inert until a token is set: an empty
 `POLAR_ACCESS_TOKEN` makes the Plans page say "Billing isn't set up yet" (trials still work) and an empty
 `POLAR_WEBHOOK_SECRET` makes `POST /api/polar/webhook` answer 503. **Create both secrets before pushing to prod; the
-deploy fails without them** (`setup-gcp.sh` creates them and prompts for the values). Do sandbox first, in order:
+deploy fails without them** (`setup-gcp.sh` creates them and prompts for the values). Secret Manager can't hold an empty
+value, so until Polar is ready store the literal `unset` in both; the backend reads `unset` (or an empty value) as not
+set, so billing stays inert:
+
+```bash
+printf 'unset' | gcloud secrets create AA_POLAR_ACCESS_TOKEN  --project $PROJECT_ID --replication-policy automatic --data-file=-
+printf 'unset' | gcloud secrets create AA_POLAR_WEBHOOK_SECRET --project $PROJECT_ID --replication-policy automatic --data-file=-
+```
+
+**Sandbox in production** hands out nothing real: with `POLAR_SERVER="sandbox"` on the production backend, only the
+firms in `POLAR_SANDBOX_FIRMS` (`deploy/config.sh`, comma-separated firm ids; set it to your own test firm while the
+sandbox runs in prod) can use billing. Every other firm sees "Billing isn't set up yet", and the webhook records their
+events as `sandbox_not_allowed` without applying them. For go-live, clear `POLAR_SANDBOX_FIRMS` and switch to
+production (step 6).
+
+Do sandbox first, in order:
 
 1. **Sandbox.** `POLAR_SERVER="sandbox"` in `deploy/config.sh` (the default; `sandbox-api.polar.sh`). In the Polar
    sandbox dashboard create an **Organization Access Token** and a **webhook endpoint** at
@@ -222,17 +237,25 @@ deploy fails without them** (`setup-gcp.sh` creates them and prompts for the val
    `--dry-run` creates them and writes their ids to `plans.polar_product_ids`. It refuses to run twice.
 4. **Webhook path.** The webhook must reach the backend through the public domain (the `aa-edge` Worker adds
    `X-AA-Origin`); `ORIGIN_LOCK` refuses direct hits on the Cloud Run URL. Polar's "Send test event" should answer 200.
-5. **Test checkout** in the sandbox with Polar's test card (`4242 4242 4242 4242`, any future expiry and CVC): start a
+5. **Test checkout** (from a firm listed in `POLAR_SANDBOX_FIRMS` when this runs on prod) in the sandbox with Polar's test card (`4242 4242 4242 4242`, any future expiry and CVC): start a
    trial, open Plans, subscribe, and check the plan and page meter change; try a seat add and a page pack.
 6. **Production.** Repeat 1-4 with a production-organisation token and endpoint (new secret versions), set
-   `POLAR_SERVER="production"`, redeploy, then run `python -m scripts.polar_setup --server production` once. The
+   `POLAR_SERVER="production"` and `POLAR_SANDBOX_FIRMS=""`, redeploy, then run `python -m scripts.polar_setup --server production` once. The
    sandbox product ids in `plans` must be cleared first (`UPDATE plans SET polar_product_ids = '{}'`), since the script
    refuses plans that already have ids.
 7. **Flip `SELF_SERVE_SPACES="true"` last** (`deploy/config.sh`, redeploy). It opens trials and "Start your own space"
    to everyone; until then the homepage's "Start free trial" signs people in but `/pending` has nothing to start.
 
 Pre-deploy order from the spaces branch still applies. Existing firms become `custom` (no end date) on the first start
-after deploy; review them on Platform admin → Plans.
+after deploy; review them on Platform admin → Plans. **Set each Custom firm's seats on Platform admin → Plans** (seats
+= current members, so invites need more): a Custom firm with no free seat is refused "No free seat. Ask AutoAccounting
+to add a seat." and can't buy one itself.
+
+**Webhook retries.** The webhook answers 200 only when an event is done (applied, recorded as unappliable, or a repeat
+of a processed one). An apply that failed, or a repeat that another delivery is still applying (unprocessed, under 10
+minutes old), answers 503 so Polar sends it again. Polar subscriptions an event leaves behind (an old plan replaced by
+a new one) are cancelled at their period end; when that cancel fails the owner's Plans page says "An old Polar plan is
+still billing. Manage billing to cancel it." until Polar reports it cancelled.
 
 ## Assistant (hosted Qwen)
 

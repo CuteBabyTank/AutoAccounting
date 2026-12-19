@@ -4,7 +4,8 @@ Rules (constraints of the spaces design):
 * A 256-bit random token (``secrets.token_urlsafe(32)``); only its SHA-256 is stored. 7 days, single use. A resend
   gives the same row a new token (the old link stops working); a new invite to the same address cancels the old one.
 * The accepting account's **verified** email must equal the invited one (trimmed, lowercased).
-* Owners invite managers or employees; managers invite employees only. Platform admins can't accept.
+* Owners invite managers or employees; managers invite employees only. Platform admins can't invite, accept
+  or be joined (an admin's space takes no one).
 * 50 invites per firm per day and 3 per address per hour (in-memory, per instance like the other limiters).
 * A firm whose owner is suspended or platform-disabled can't send invites, and its invites can't be accepted. That
   needs the DB, so callers check it (``firm_unavailable``) after the pure ``invite_problem``.
@@ -16,6 +17,7 @@ Rules (constraints of the spaces design):
 
 import hashlib
 import logging
+import re
 import secrets
 import uuid
 from datetime import datetime, timedelta
@@ -47,8 +49,14 @@ NO_EMAIL = "Email isn't set up yet, so invites can't be sent."
 TOO_MANY = "Too many invites. Try again later."
 PAUSED = "This firm's account is paused."
 
+SUBJECT = "You're invited to join a team on AutoAccounting"
+PERSON_FALLBACK = "A team member"
+FIRM_FALLBACK = "a team"
+PENDING_ELSEWHERE = "There's already a pending invite for this address. Ask your firm owner to change it."
+NAME_MAX = 80
+
+# Platform admins have only their own space: they neither invite nor can be joined.
 _INVITER_ROLES = {
-    UserRole.ADMIN: (MemberRole.MANAGER, MemberRole.EMPLOYEE),
     UserRole.ENTERPRISE: (MemberRole.MANAGER, MemberRole.EMPLOYEE),
     UserRole.MANAGER: (MemberRole.EMPLOYEE,),
 }
@@ -119,10 +127,36 @@ def problem_message(code: str, invite: Invite) -> str:
     }[code]
 
 
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_DOMAIN_LIKE = re.compile(r"\.[^\W\d_]{2,}")
+
+
+def clean_name(raw: str | None, fallback: str) -> str:
+    """A user-typed name safe to put in an email or page: no control characters or newlines, whitespace collapsed,
+    no word that looks like a link or domain ("://", "www.", a dot followed by 2+ letters), at most 80 characters.
+    Empty after cleaning = ``fallback``."""
+    words = _CONTROL.sub(" ", raw or "").split()
+    kept = [w for w in words if "://" not in w and "www." not in w.lower() and not _DOMAIN_LIKE.search(w)]
+    text = " ".join(kept)
+    if len(text) > NAME_MAX:
+        text = text[:NAME_MAX - 1].rstrip() + "…"
+    return text or fallback
+
+
 def person_name(user: User | None) -> str:
-    if user is None:
-        return ""
-    return (user.nickname or "").strip() or user.email.split("@", 1)[0]
+    """The inviter as shown to others: their nickname, never derived from their email address."""
+    return clean_name(getattr(user, "nickname", None), PERSON_FALLBACK)
+
+
+def firm_label(owner: User | None) -> str:
+    """The firm as shown on an invite: the owner's organization name, cleaned (never the owner's email)."""
+    return clean_name(getattr(owner, "organization_name", None), FIRM_FALLBACK)
+
+
+def firm_open(owner: User | None) -> bool:
+    """Whether a firm can take new people: its owner exists, is active, isn't platform-disabled and isn't an admin.
+    A closed firm reads like a paused one, so nothing more is revealed."""
+    return owner is not None and memberships.owner_available(owner) and owner.role != UserRole.ADMIN
 
 
 def invite_link(raw_token: str) -> str:
@@ -183,11 +217,16 @@ async def _users(db, ids) -> dict[uuid.UUID, User]:
 
 
 async def _revoke_earlier(db, firm: User, caller: User, email: str, now: datetime) -> None:
-    """Cancel the firm's earlier unused invites to this address (one live link per person)."""
+    """Cancel the firm's earlier unused invites to this address (one live link per firm and address). A live one
+    with a role the caller can't manage (a manager over the owner's manager invite) is refused, not replaced."""
     rows = (await db.execute(select(Invite).where(
         Invite.firm_id == firm.id, Invite.email == email, Invite.accepted_at.is_(None),
         Invite.revoked_at.is_(None)).with_for_update())).scalars().all()
+    if any(r.expires_at > now and not can_invite(caller.role, r.role) for r in rows):
+        raise HTTPException(409, PENDING_ELSEWHERE)
     for row in rows:
+        if not can_invite(caller.role, row.role):
+            continue  # expired and not the caller's to touch
         before = audit.snapshot(row, AUDIT_FIELDS)
         row.revoked_at = now
         audit.record(db, ent=firm.id, company_id=None, user=caller, entity="team_invite", entity_id=row.id,
@@ -198,7 +237,10 @@ async def _revoke_earlier(db, firm: User, caller: User, email: str, now: datetim
 # --- team side ---------------------------------------------------------------------------------------------------
 
 def require_sendable(firm: User) -> None:
-    """403 for a paused firm; 503 in production when no email provider is set (development shows the link)."""
+    """403 for a paused firm or an admin's space; 503 in production when no email provider is set (development
+    shows the link)."""
+    if firm.role == UserRole.ADMIN:
+        raise HTTPException(403, "Platform admins can't invite people.")
     if not memberships.owner_available(firm):
         raise HTTPException(403, PAUSED)
     if not email_service.ready() and settings.environment != "development":
@@ -270,12 +312,16 @@ async def revoke_invite(db, *, firm: User, caller: User, invite_id: uuid.UUID, n
     return row
 
 
-async def send_invite(invite: Invite, raw_token: str, firm_name: str, inviter_name: str) -> bool:
-    """Email the link. False (logged by id) when no provider is set or the send failed; never raises."""
+async def send_invite(invite: Invite, raw_token: str, firm_name: str | None, inviter_name: str | None) -> bool:
+    """Email the link. False (logged by id) when no provider is set or the send failed; never raises.
+
+    The subject is fixed (it is logged); the names are user text, so only their cleaned forms reach the body."""
+    firm_name = clean_name(firm_name, FIRM_FALLBACK)
+    inviter_name = clean_name(inviter_name, PERSON_FALLBACK)
     if not email_service.ready():
         logger.info("invite.not_sent id=%s firm=%s reason=no_provider", invite.id, invite.firm_id)
         return False
-    subject = f"{inviter_name} invited you to {firm_name} on AutoAccounting"
+    subject = SUBJECT
     text = (f"{inviter_name} invited you to join {firm_name} on AutoAccounting.\n\n"
             f"Open this link to accept:\n\n{invite_link(raw_token)}\n\n"
             "This link expires in 7 days. Sign in (or sign up) with this email address to accept it.\n\n"
@@ -316,7 +362,7 @@ async def accept_row(db, row: Invite, user: User, now: datetime) -> Membership:
     if problem:
         raise _conflict(problem, row)
     firm_id = row.firm_id
-    if firm_id in await memberships.unavailable_firms(db, [firm_id]):
+    if not firm_open((await _users(db, [firm_id])).get(firm_id)):
         raise _conflict("firm_unavailable", row)
     existing = await memberships.membership_or_none(db, firm_id, user.id, lock=True)
     if existing is not None and not existing.is_active:
@@ -360,9 +406,9 @@ async def lookup(db, raw_token: str, now: datetime) -> dict:
     if owner is None:
         raise HTTPException(404, NOT_VALID)
     problem = state_problem(row, now)
-    if problem is None and not memberships.owner_available(owner):
+    if problem is None and not firm_open(owner):
         problem = "firm_unavailable"
-    return {"firm_name": memberships.firm_name(owner), "inviter_name": person_name(people.get(row.invited_by)),
+    return {"firm_name": firm_label(owner), "inviter_name": person_name(people.get(row.invited_by)),
             "role": row.role.value, "email_masked": mask_email(row.email), "expires_at": row.expires_at,
             "problem": problem}
 
@@ -375,9 +421,9 @@ async def mine(db, user: User, now: datetime) -> list[dict]:
     if not rows:
         return []
     owners = await _users(db, [r.firm_id for r in rows])
-    return [{"id": str(r.id), "firm_name": memberships.firm_name(owners[r.firm_id]), "role": r.role.value,
+    return [{"id": str(r.id), "firm_name": firm_label(owners[r.firm_id]), "role": r.role.value,
              "expires_at": r.expires_at}
-            for r in rows if r.firm_id in owners and memberships.owner_available(owners[r.firm_id])]
+            for r in rows if firm_open(owners.get(r.firm_id))]
 
 
 async def firm_list(db, firm_id: uuid.UUID, now: datetime) -> list[dict]:

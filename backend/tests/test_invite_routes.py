@@ -92,7 +92,8 @@ async def test_create_invite_stores_only_the_hash_and_audits(monkeypatch):
     send = invites.email_service.send
     send.assert_awaited_once()
     to, subject, text = send.await_args.args
-    assert to == "ana@firm.ph" and subject == "boss invited you to Boss & Co on AutoAccounting"
+    assert to == "ana@firm.ph" and subject == "You're invited to join a team on AutoAccounting"
+    assert "A team member invited you to join Boss & Co" in text and "boss" not in text.split("http")[0]
     assert "/invite?token=" in text and "This link expires in 7 days." in text and "Boss & Co" in text
     assert "If you weren't expecting this, you can ignore it." in text
     assert invites.hash_token(text.split("token=")[1].split()[0]) == stored[0].token_hash
@@ -206,7 +207,7 @@ async def test_public_lookup_masks_the_email(monkeypatch):
     monkeypatch.setattr(invites, "_invite_for_token", AsyncMock(return_value=inv))
     monkeypatch.setattr(invites, "_users", AsyncMock(return_value={owner.id: owner}))
     out = await invite_routes.get_invite("x" * 43, _request(), SimpleNamespace(headers={}), db=None)
-    assert out == {"firm_name": "Boss & Co", "inviter_name": "boss", "role": "employee",
+    assert out == {"firm_name": "Boss & Co", "inviter_name": "A team member", "role": "employee",
                    "email_masked": "a••••@firm.ph", "expires_at": inv.expires_at, "problem": None}
 
 
@@ -236,9 +237,10 @@ async def test_public_lookup_is_ip_limited(monkeypatch):
     assert e.value.status_code == 429
 
 
-def _accepting(monkeypatch, inv, *, existing=None, unavailable=frozenset()):
+def _accepting(monkeypatch, inv, *, existing=None, owner=None):
     monkeypatch.setattr(invites, "_invite_for_token", AsyncMock(return_value=inv))
-    monkeypatch.setattr(memberships, "unavailable_firms", AsyncMock(return_value=set(unavailable)))
+    owner = owner or person(email="boss@firm.ph", role=UserRole.ENTERPRISE, id=inv.firm_id)
+    monkeypatch.setattr(invites, "_users", AsyncMock(return_value={owner.id: owner}))
     monkeypatch.setattr(memberships, "membership_or_none", AsyncMock(return_value=existing))
     monkeypatch.setattr(memberships, "sync_user_row", AsyncMock())
     monkeypatch.setattr(spaces, "apply_space", AsyncMock())
@@ -299,7 +301,8 @@ async def test_accept_by_wrong_account_shows_masked_email(monkeypatch):
 
 async def test_accept_into_a_paused_firm_is_refused(monkeypatch):
     inv = an_invite(uuid.uuid4())
-    _accepting(monkeypatch, inv, unavailable={inv.firm_id})
+    _accepting(monkeypatch, inv, owner=person(email="boss@firm.ph", role=UserRole.ENTERPRISE, id=inv.firm_id,
+                                             is_active=False))
     with pytest.raises(HTTPException) as e:
         await invite_routes.accept_invite("x" * 43, user=person(), db=Db(None))
     assert e.value.status_code == 409
@@ -343,3 +346,76 @@ async def test_accept_mine_checks_the_address(monkeypatch):
     with pytest.raises(HTTPException) as e:
         await invite_routes.accept_mine(inv.id, user=u, db=Db(None))
     assert e.value.status_code == 404
+
+
+# --- review round 1 -----------------------------------------------------------------------------------------------
+
+async def test_admin_space_cannot_invite():
+    admin = person(email="root@platform.ph", role=UserRole.ADMIN)
+    ctx = SimpleNamespace(enterprise=admin, caller=admin)
+    with pytest.raises(HTTPException) as e:
+        await team.create_invite(team.InviteRequest(email="a@b.ph", role="employee"), db=Db(None), ctx=ctx)
+    assert e.value.status_code == 403
+    with pytest.raises(HTTPException) as e:
+        await team.resend_invite(uuid.uuid4(), db=Db(None), ctx=ctx)
+    assert e.value.status_code == 403
+    with pytest.raises(HTTPException):
+        invites.require_sendable(admin)
+
+
+async def test_an_admin_space_cannot_be_joined_or_shown(monkeypatch):
+    firm = uuid.uuid4()
+    inv = an_invite(firm)
+    admin_owner = person(email="root@platform.ph", role=UserRole.ADMIN, id=firm)
+    _accepting(monkeypatch, inv, owner=admin_owner)
+    with pytest.raises(HTTPException) as e:
+        await invite_routes.accept_invite("x" * 43, user=person(), db=Db(None))
+    assert e.value.detail["code"] == "firm_unavailable"
+    memberships.add_member.assert_not_awaited()
+    out = await invite_routes.get_invite("x" * 43, _request(), SimpleNamespace(headers={}), db=None)
+    assert out["problem"] == "firm_unavailable"
+    monkeypatch.setattr(invites, "_live_for_email", AsyncMock(return_value=[inv]))
+    assert await invite_routes.my_invites(user=person(), db=None) == []
+
+
+async def test_email_names_are_cleaned(monkeypatch):
+    ctx = ctx_for()
+    ctx.enterprise.organization_name = "Boss\nCo see https://evil.example/pay"
+    ctx.caller.nickname = "Ana\r\nBcc: www.evil"
+    monkeypatch.setattr(invites, "_member_with_email", AsyncMock(return_value=False))
+    monkeypatch.setattr(invites, "_revoke_earlier", AsyncMock())
+    await team.create_invite(team.InviteRequest(email="a@b.ph", role="employee"), db=Db(str(ctx.enterprise.id)),
+                             ctx=ctx)
+    _, subject, text = invites.email_service.send.await_args.args
+    assert subject == invites.SUBJECT
+    assert text.startswith("Ana Bcc: invited you to join Boss Co see on AutoAccounting.")
+    assert "evil" not in text
+
+
+def _rows(*rows):
+    return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: list(rows)))
+
+
+async def test_manager_reinvite_keeps_the_owners_manager_invite(monkeypatch):
+    mctx = ctx_for(UserRole.MANAGER)
+    owners = an_invite(mctx.enterprise.id, role=MemberRole.MANAGER)
+    monkeypatch.setattr(invites, "_member_with_email", AsyncMock(return_value=False))
+    db = Db(str(mctx.enterprise.id))
+    db.execute = AsyncMock(return_value=_rows(owners))  # _revoke_earlier's live invites for this address
+    with pytest.raises(HTTPException) as e:
+        await team.create_invite(team.InviteRequest(email="ana@firm.ph", role="employee"), db=db, ctx=mctx)
+    assert e.value.status_code == 409 and e.value.detail == invites.PENDING_ELSEWHERE
+    assert owners.revoked_at is None and not db.written and not db.pending
+
+
+async def test_manager_reinvite_replaces_an_employee_invite(monkeypatch):
+    mctx = ctx_for(UserRole.MANAGER)
+    earlier = an_invite(mctx.enterprise.id, role=MemberRole.EMPLOYEE)
+    expired_mgr = an_invite(mctx.enterprise.id, role=MemberRole.MANAGER, expires_at=NOW - timedelta(days=1))
+    monkeypatch.setattr(invites, "_member_with_email", AsyncMock(return_value=False))
+    db = Db(str(mctx.enterprise.id))
+    db.execute = AsyncMock(return_value=_rows(earlier, expired_mgr))
+    await team.create_invite(team.InviteRequest(email="ana@firm.ph", role="employee"), db=db, ctx=mctx)
+    assert earlier.revoked_at is not None and expired_mgr.revoked_at is None
+    actions = [(e.action, e.reason) for e in db.check() if e.entity == "team_invite"]
+    assert actions == [("delete", "replaced"), ("create", "")]

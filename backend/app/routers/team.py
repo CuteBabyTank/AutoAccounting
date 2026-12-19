@@ -248,7 +248,7 @@ def _invite_out(row, *, sent: bool, raw: str) -> dict:
 
 
 async def _send(row, raw: str, ctx: EnterpriseContext) -> bool:
-    return await invites.send_invite(row, raw, memberships.firm_name(ctx.enterprise), invites.person_name(ctx.caller))
+    return await invites.send_invite(row, raw, ctx.enterprise.organization_name, ctx.caller.nickname)
 
 
 @router.get("/invites")

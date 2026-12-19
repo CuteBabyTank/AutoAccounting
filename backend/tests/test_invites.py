@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.models.membership import Invite, MemberRole
 from app.models.user import User, UserRole
-from app.services.invites import can_invite, invite_problem, mask_email, new_token, normalize_email
+from app.services.invites import can_invite, clean_name, invite_problem, mask_email, new_token, normalize_email
 
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
 FIRM = uuid.uuid4()
@@ -34,7 +34,7 @@ def test_manager_can_invite_only_employees():
 
 def test_nobody_invites_an_owner():
     assert not can_invite(UserRole.ENTERPRISE, MemberRole.ENTERPRISE)
-    assert can_invite(UserRole.ADMIN, MemberRole.EMPLOYEE)
+    assert not can_invite(UserRole.ADMIN, MemberRole.EMPLOYEE)  # an admin's space takes no one
     assert not can_invite(UserRole.UNVERIFIED, MemberRole.EMPLOYEE)
 
 
@@ -76,3 +76,15 @@ def test_token_is_stored_hashed():
     raw, digest = new_token()
     assert len(raw) >= 43 and digest == hashlib.sha256(raw.encode()).hexdigest()
     assert new_token()[0] != raw
+
+
+def test_clean_name_strips_control_text_links_and_domains():
+    assert clean_name("Boss\r\nBcc: x@evil.ph  &  Co", "a team") == "Boss Bcc: & Co"
+    assert clean_name("Visit https://evil.example now", "a team") == "Visit now"
+    assert clean_name("go www.evil now", "a team") == "go now"
+    assert clean_name("evil.ph", "a team") == "a team"
+    assert clean_name("Ana Cruz, CPA", "A team member") == "Ana Cruz, CPA"
+    assert clean_name("Rev. 2.0 Co", "a team") == "Rev. 2.0 Co"
+    assert clean_name(None, "A team member") == "A team member"
+    long = clean_name("x" * 200, "a team")
+    assert len(long) == 80 and long.endswith("…")

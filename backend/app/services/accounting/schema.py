@@ -76,18 +76,23 @@ def repair_unmembered_statement() -> str:
 
 
 def subscription_backfill_statements() -> list[str]:
-    """Existing firms keep working on a Custom plan with no end date: seats = their live active members (owner
-    included), 2,000 pages and 600,000 Casper tokens a day. Only firms with no subscription row yet, so it runs
-    once per firm and never touches a firm the admin or Polar has since moved."""
+    """Existing firms keep working on a Custom plan with no end date: seats = their live members (removed_at IS
+    NULL, owner included, inactive ones hold a seat), 2,000 pages and 600,000 Casper tokens a day.
+
+    One statement, strictly one-shot: it runs only when it is the one that first inserts the `custom` plan row
+    (later starts get an empty `seeded`). It never reads aa_subscriptions, which is under FORCE RLS by then and
+    would look empty to the unbound startup session."""
+    from app.services.plans.seed import custom_plan_insert
     return [
+        f"WITH seeded AS ({custom_plan_insert()} RETURNING key) "
         "INSERT INTO aa_subscriptions (id, enterprise_id, plan_key, status, cycle_anchor, custom_limits, "
         "created_at, updated_at) "
         "SELECT gen_random_uuid(), u.id, 'custom', 'custom', now(), "
         "jsonb_build_object('seats', (SELECT count(*) FROM memberships m2 WHERE m2.firm_id = u.id "
-        "AND m2.removed_at IS NULL AND m2.is_active), 'pages', 2000, 'casper_tokens', 600000), now(), now() "
-        "FROM users u WHERE u.role <> 'admin' AND EXISTS (SELECT 1 FROM memberships m WHERE m.firm_id = m.user_id "
-        "AND m.user_id = u.id AND m.removed_at IS NULL AND m.is_active) "
-        "AND NOT EXISTS (SELECT 1 FROM aa_subscriptions s WHERE s.enterprise_id = u.id)",
+        "AND m2.removed_at IS NULL), 'pages', 2000, 'casper_tokens', 600000), now(), now() "
+        "FROM users u WHERE EXISTS (SELECT 1 FROM seeded) AND u.role <> 'admin' "
+        "AND EXISTS (SELECT 1 FROM memberships m WHERE m.firm_id = m.user_id "
+        "AND m.user_id = u.id AND m.removed_at IS NULL AND m.is_active)",
     ]
 
 

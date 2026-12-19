@@ -33,16 +33,28 @@ def _quote(s: str) -> str:
     return "'" + s.replace("'", "''") + "'"
 
 
+def _insert(p: dict) -> str:
+    levels = "NULL" if p["seat_levels"] is None else _quote(json.dumps(p["seat_levels"])) + "::jsonb"
+    max_seats = "NULL" if p["max_seats"] is None else str(int(p["max_seats"]))
+    return (
+        "INSERT INTO plans (key, name, kind, price_month_cents, price_year_cents, pages, casper_tokens, "
+        "seat_levels, min_seats, max_seats, public, sort) VALUES ("
+        f"{_quote(p['key'])}, {_quote(p['name'])}, {_quote(p['kind'])}, {int(p['price_month_cents'])}, "
+        f"{int(p['price_year_cents'])}, {int(p['pages'])}, {int(p['casper_tokens'])}, {levels}, "
+        f"{int(p['min_seats'])}, {max_seats}, {'true' if p['public'] else 'false'}, {int(p['sort'])}) "
+        "ON CONFLICT (key) DO NOTHING")
+
+
+def custom_plan_insert() -> str:
+    """The `custom` row's insert. Only the one-shot subscription backfill (schema.py) runs it, as a CTE."""
+    return _insert(next(p for p in SEED_PLANS if p["key"] == "custom"))
+
+
 def seed_statements() -> list[str]:
+    """Every plan but `custom` (see custom_plan_insert)."""
     out = []
     for p in SEED_PLANS:
-        levels = "NULL" if p["seat_levels"] is None else _quote(json.dumps(p["seat_levels"])) + "::jsonb"
-        max_seats = "NULL" if p["max_seats"] is None else str(int(p["max_seats"]))
-        out.append(
-            "INSERT INTO plans (key, name, kind, price_month_cents, price_year_cents, pages, casper_tokens, "
-            "seat_levels, min_seats, max_seats, public, sort) VALUES ("
-            f"{_quote(p['key'])}, {_quote(p['name'])}, {_quote(p['kind'])}, {int(p['price_month_cents'])}, "
-            f"{int(p['price_year_cents'])}, {int(p['pages'])}, {int(p['casper_tokens'])}, {levels}, "
-            f"{int(p['min_seats'])}, {max_seats}, {'true' if p['public'] else 'false'}, {int(p['sort'])}) "
-            "ON CONFLICT (key) DO NOTHING")
+        if p["key"] == "custom":
+            continue
+        out.append(_insert(p))
     return out

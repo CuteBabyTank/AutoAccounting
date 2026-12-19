@@ -3,7 +3,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -24,7 +24,7 @@ class Plan(Base):
     min_seats: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     max_seats: Mapped[int | None] = mapped_column(Integer, nullable=True)
     polar_product_ids: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    public: Mapped[bool] = mapped_column(nullable=False, default=True, server_default="true")
+    public: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
     sort: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

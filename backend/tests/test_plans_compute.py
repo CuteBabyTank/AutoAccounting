@@ -3,7 +3,7 @@ from uuid import uuid4
 
 from app.services.plans.compute import (
     PlanView, SeatUse, SubView, admission_ok, cycle_window, lapse_reason, normalize_email,
-    pending_change, plan_state, seat_capacity, seat_limits, split_debit,
+    pending_change, pending_due, plan_state, seat_capacity, seat_limits, split_debit,
 )
 
 NOW = datetime(2027, 3, 5, 12, tzinfo=timezone.utc)
@@ -57,9 +57,9 @@ def test_seat_limits_and_capacity():
     cust = SubView("custom", "custom", custom_limits={"seats": 4, "pages": 5000, "casper_tokens": 900000},
                    pending_change={"plan_key": "pro", "at": (NOW + D).isoformat()})
     assert seat_limits(cust, CUSTOM, "pro", NOW) == (5000, 900000)
-    assert seat_capacity(cust, CUSTOM) == {"pro": 4}
-    assert seat_capacity(SubView("pro", "active"), PRO) == {"pro": 1}
-    assert seat_capacity(SubView("company", "active", seats={"pro": 2, "max": 1}), COMPANY) == {"pro": 2, "max": 1}
+    assert seat_capacity(cust, CUSTOM, NOW) == {"pro": 4}
+    assert seat_capacity(SubView("pro", "active"), PRO, NOW) == {"pro": 1}
+    assert seat_capacity(SubView("company", "active", seats={"pro": 2, "max": 1}), COMPANY, NOW) == {"pro": 2, "max": 1}
 
 
 def test_admission_and_split():
@@ -72,3 +72,62 @@ def test_admission_and_split():
 
 def test_pending_change():
     assert pending_change("pro", NOW) == {"plan_key": "pro", "at": (NOW + 30 * D).isoformat()}
+
+
+CL = {"seats": 4, "pages": 5000, "casper_tokens": 900000}
+
+
+def _moved_off_custom(at):
+    return SubView("pro", "active", custom_limits=CL, pending_change={"plan_key": "pro", "at": at})
+
+
+def test_pending_change_keeps_old_custom_limits_until_due():
+    before = _moved_off_custom((NOW + D).isoformat())
+    assert seat_limits(before, PRO, "pro", NOW) == (5000, 900000)
+    assert seat_capacity(before, PRO, NOW) == {"pro": 4}
+    assert pending_due(before, NOW) is False
+    after = _moved_off_custom((NOW - D).isoformat())
+    assert seat_limits(after, PRO, "pro", NOW) == (2000, 600000)
+    assert seat_capacity(after, PRO, NOW) == {"pro": 1}
+    assert pending_due(after, NOW) is True
+    assert pending_due(SubView("pro", "active"), NOW) is False
+    assert seat_limits(_moved_off_custom(NOW), PRO, "pro", NOW) == (2000, 600000)  # at == now: due
+    assert seat_limits(_moved_off_custom(NOW + D), PRO, "pro", NOW) == (5000, 900000)  # datetime at
+    no_pending = SubView("pro", "active", custom_limits=CL)
+    assert seat_limits(no_pending, PRO, "pro", NOW) == (2000, 600000)
+
+
+def test_stale_polar_period_steps_monthly():
+    s = datetime(2027, 1, 10, tzinfo=timezone.utc)
+    sub = SubView("pro", "active", interval="month", current_period_start=s, current_period_end=datetime(2027, 2, 10, tzinfo=timezone.utc))
+    assert cycle_window(sub, NOW) == (datetime(2027, 2, 10, tzinfo=timezone.utc), datetime(2027, 3, 10, tzinfo=timezone.utc))
+
+
+def test_yearly_without_anchor_uses_period_start():
+    sub = SubView("pro", "active", interval="year", current_period_start=datetime(2027, 1, 31, tzinfo=timezone.utc),
+                  current_period_end=datetime(2028, 1, 31, tzinfo=timezone.utc))
+    assert cycle_window(sub, NOW) == (datetime(2027, 2, 28, tzinfo=timezone.utc), datetime(2027, 3, 31, tzinfo=timezone.utc))
+
+
+def test_malformed_ends_at_fails_closed():
+    sub = SubView("custom", "custom", custom_limits={"ends_at": "not a date"})
+    assert (plan_state(sub, NOW), lapse_reason(sub, NOW)) == ("lapsed", "ended")
+
+
+def test_naive_inputs_now_before_anchor_and_december():
+    naive_now = datetime(2027, 3, 5, 12)
+    sub = SubView("pro", "active", interval="year", cycle_anchor=datetime(2027, 1, 31))
+    assert cycle_window(sub, naive_now) == (datetime(2027, 2, 28, tzinfo=timezone.utc), datetime(2027, 3, 31, tzinfo=timezone.utc))
+    early = SubView("pro", "active", interval="year", cycle_anchor=NOW + 10 * D)
+    assert cycle_window(early, NOW)[0] == NOW + 10 * D
+    dec = datetime(2027, 12, 15, tzinfo=timezone.utc)
+    assert cycle_window(SubView("pro", "active"), dec) == (datetime(2027, 12, 1, tzinfo=timezone.utc), datetime(2028, 1, 1, tzinfo=timezone.utc))
+    yr = SubView("pro", "active", interval="year", cycle_anchor=datetime(2027, 1, 20, tzinfo=timezone.utc))
+    assert cycle_window(yr, dec) == (datetime(2027, 12, 20, tzinfo=timezone.utc) - timedelta(days=30), datetime(2027, 12, 20, tzinfo=timezone.utc))
+
+
+def test_exact_boundaries_are_lapsed():
+    assert plan_state(SubView("trial", "trial", trial_ends_at=NOW), NOW) == "lapsed"
+    assert lapse_reason(SubView("pro", "canceled", current_period_end=NOW), NOW) == "ended"
+    assert lapse_reason(SubView("custom", "custom", custom_limits={"ends_at": NOW.isoformat()}), NOW) == "ended"
+    assert lapse_reason(SubView("trial", "lapsed"), NOW) == "trial_over"

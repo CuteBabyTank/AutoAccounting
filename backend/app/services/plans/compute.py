@@ -82,14 +82,19 @@ def cycle_window(sub: SubView, now: datetime) -> tuple[datetime, datetime]:
     if sub.status == "trial" and sub.trial_ends_at:
         end = _utc(sub.trial_ends_at)
         return end - timedelta(days=TRIAL_DAYS), end
-    if (sub.plan_key not in ("custom",) and sub.status != "custom" and sub.interval != "year"
-            and sub.current_period_start and sub.current_period_end):
-        return _utc(sub.current_period_start), _utc(sub.current_period_end)
-    if sub.cycle_anchor:
-        return _monthly_from(_utc(sub.cycle_anchor), now)
-    start = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
+    custom = sub.plan_key == "custom" or sub.status == "custom"
+    start = _utc(sub.current_period_start) if sub.current_period_start else None
+    end = _utc(sub.current_period_end) if sub.current_period_end else None
+    if not custom and sub.interval != "year" and start and end:
+        if start <= now < end:
+            return start, end
+        return _monthly_from(start, now)  # stale or future period: step monthly from its start
+    anchor = _utc(sub.cycle_anchor) if sub.cycle_anchor else start
+    if anchor:
+        return _monthly_from(anchor, now)
+    first = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
     nxt = datetime(now.year + (now.month == 12), now.month % 12 + 1, 1, tzinfo=timezone.utc)
-    return start, nxt
+    return first, nxt
 
 
 def _custom_ends(sub: SubView) -> datetime | None:
@@ -100,7 +105,10 @@ def _custom_ends(sub: SubView) -> datetime | None:
         return _utc(raw)
     if isinstance(raw, date):
         return datetime.combine(raw, time.min, tzinfo=timezone.utc)
-    return _utc(datetime.fromisoformat(str(raw).replace("Z", "+00:00")))
+    try:
+        return _utc(datetime.fromisoformat(str(raw).replace("Z", "+00:00")))
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)  # malformed: treat as ended
 
 
 def lapse_reason(sub: SubView | None, now: datetime) -> str | None:
@@ -129,14 +137,35 @@ def plan_state(sub: SubView | None, now: datetime) -> str:
     return {"trial": "trial", "custom": "custom"}.get(sub.status, "active")
 
 
-def _is_custom(sub: SubView, plan: PlanView) -> bool:
-    return sub.status == "custom" or plan.kind == "custom"
+def _pending_at(sub: SubView) -> datetime | None:
+    raw = (sub.pending_change or {}).get("at")
+    if not raw:
+        return None
+    if isinstance(raw, datetime):
+        return _utc(raw)
+    try:
+        return _utc(datetime.fromisoformat(str(raw).replace("Z", "+00:00")))
+    except ValueError:
+        return None  # malformed: the notice is over
+
+
+def pending_due(sub: SubView, now: datetime) -> bool:
+    """True once a pending change's date has been reached."""
+    at = _pending_at(sub)
+    return at is not None and at <= _utc(now)
+
+
+def _old_custom_applies(sub: SubView, plan: PlanView, now: datetime) -> bool:
+    """Custom limits apply on a custom plan, and during the notice after a move off Custom."""
+    if sub.status == "custom" or plan.kind == "custom":
+        return True
+    at = _pending_at(sub)
+    return bool(sub.custom_limits) and at is not None and at > _utc(now)
 
 
 def seat_limits(sub: SubView, plan: PlanView, seat_level: str, now: datetime) -> tuple[int, int]:
-    """(pages, Casper tokens per day) for one seat. A pending change never alters
-    these: `plan` is the current plan until the change's date passes."""
-    if _is_custom(sub, plan):
+    """(pages, Casper tokens per day) for one seat."""
+    if _old_custom_applies(sub, plan, now):
         c = sub.custom_limits or {}
         return int(c.get("pages", 0)), int(c.get("casper_tokens", 0))
     if plan.kind == "seats":
@@ -147,9 +176,9 @@ def seat_limits(sub: SubView, plan: PlanView, seat_level: str, now: datetime) ->
     return plan.pages, plan.casper_tokens
 
 
-def seat_capacity(sub: SubView, plan: PlanView) -> dict[str, int]:
+def seat_capacity(sub: SubView, plan: PlanView, now: datetime) -> dict[str, int]:
     """Seats per level."""
-    if _is_custom(sub, plan):
+    if _old_custom_applies(sub, plan, now):
         return {"pro": int((sub.custom_limits or {}).get("seats", 1))}
     if plan.kind == "seats":
         return {k: int(v) for k, v in (sub.seats or {}).items()}

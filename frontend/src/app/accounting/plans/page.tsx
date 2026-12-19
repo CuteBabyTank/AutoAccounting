@@ -148,9 +148,10 @@ export default function PlansPage() {
   const buyThen = () =>
     run(async () => {
       if (!then) return;
+      const answer = await plansApi.addSeats(then.level, then.seats);
+      // Cleared only once the seat call worked, so a failure keeps the button to try again.
       writeSession(THEN_KEY, null);
       setThen(null);
-      const answer = await plansApi.addSeats(then.level, then.seats);
       if (answer.url) go(answer.url);
       else await load();
     }, "Couldn't add the seats");

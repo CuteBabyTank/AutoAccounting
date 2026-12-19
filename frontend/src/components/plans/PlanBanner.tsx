@@ -42,7 +42,7 @@ export default function PlanBanner() {
   const admin = user?.role === "admin";
 
   useEffect(() => {
-    if (admin || !user) return;
+    if (admin || !user || user.role === "unverified") return;
     let live = true;
     plansApi.status().then((s) => live && setStatus(s)).catch(() => undefined);
     return () => {

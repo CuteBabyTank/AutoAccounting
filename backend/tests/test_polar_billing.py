@@ -15,6 +15,7 @@ from starlette.responses import Response
 from app.config import settings
 from app.models.user import User, UserRole
 from app.routers import billing
+from app.services import invites
 from app.services.plans import allowance
 from app.services.polar import client as polar_client
 from app.services.polar.client import PolarClient, PolarRejected, PolarUnavailable
@@ -195,12 +196,29 @@ async def test_seat_add_updates_the_level_subscription_prorated(monkeypatch, cat
     polar.install(monkeypatch)
     u = owner()
     people(monkeypatch, u.id, "pro")
-    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=company_row(u.id)))
+    row = company_row(u.id)
+    row.polar_state = {"pro": {"id": "sub_p", "seats": 3}}
+    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=row))
     session = db()
     assert await billing.change_seats(billing.SeatsIn(level="pro", add=1), user=u, db=session) == \
         {"level": "pro", "seats": 4}
     assert polar.requests[-1] == ("PATCH", "/v1/subscriptions/sub_p", {"seats": 4, "proration_behavior": "prorate"})
     session.commit.assert_awaited()
+    # Written at once (the webhook confirms later), so the invite right after finds the new seat.
+    assert row.seats == {"pro": 4} and row.polar_state["pro"]["seats"] == 4
+    company = allowance.plan_view(next(p for p in plans() if p.key == "company"))
+    assert invites.seat_refusal(allowance.sub_view(row), company, "pro", 3, NOW) is None
+    assert invites.seat_refusal(allowance.sub_view(row), company, "pro", 4, NOW)["code"] == "no_seat"
+
+
+async def test_seat_remove_writes_the_new_count(monkeypatch, catalogue):
+    Polar(body={"id": "sub_p", "seats": 4}).install(monkeypatch)
+    u = owner()
+    people(monkeypatch, u.id, "pro")
+    row = company_row(u.id, seats={"pro": 4})
+    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=row))
+    await billing.change_seats(billing.SeatsIn(level="pro", remove=1), user=u, db=db())
+    assert row.seats == {"pro": 3}
 
 
 async def test_seat_add_for_a_new_level_opens_a_checkout(monkeypatch, catalogue):
@@ -208,9 +226,11 @@ async def test_seat_add_for_a_new_level_opens_a_checkout(monkeypatch, catalogue)
     polar.install(monkeypatch)
     u = owner()
     people(monkeypatch, u.id, "pro")
-    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=company_row(u.id)))
+    row = company_row(u.id)
+    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=row))
     out = await billing.change_seats(billing.SeatsIn(level="max", add=1), user=u, db=db())
     assert out == {"url": "https://polar.test/checkout/1"}
+    assert row.seats == {"pro": 3}  # nothing local until Polar says the checkout is paid
     assert polar.requests[0][2]["products"] == ["prod_cm_m"] and polar.requests[0][2]["seats"] == 1
 
 

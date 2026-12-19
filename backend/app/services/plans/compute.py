@@ -189,6 +189,13 @@ def seat_capacity(sub: SubView, plan: PlanView, now: datetime) -> dict[str, int]
     return {"pro": 1}
 
 
+def used_pct(used: int, limit: int) -> int:
+    """Percent of a limit used, for every meter: rounded half up, at most 100; a limit of 0 reads as used up."""
+    if limit <= 0:
+        return 100
+    return min(100, (200 * max(0, used) + limit) // (2 * limit))
+
+
 def admission_ok(seats: dict[UUID, SeatUse], pool: int) -> bool:
     """True when pages beyond every seat's limit fit in the firm pool."""
     return sum(max(0, s.used + s.pending - s.limit) for s in seats.values()) <= pool

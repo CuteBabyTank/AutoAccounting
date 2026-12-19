@@ -2,22 +2,13 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import type { AxiosError } from "axios";
 import { Copy, CheckCircle, PaperPlaneTilt } from "@phosphor-icons/react";
 import { teamApi } from "@/lib/api";
 import { apiErrorMessage } from "@/lib/accounting-format";
 import { followBillingUrl, plansApi, PLANS_PATH, usd } from "@/lib/plans-api";
 import type { Invite } from "@/types";
 import type { BillingStatus, SeatLevel } from "@/types/plans";
-
-type SeatProblem = { code: "upgrade" | "no_seat"; message: string; level?: SeatLevel; price_month_cents?: number };
-
-/** A 409 `upgrade` / `no_seat` refusal from the invite route, or null. */
-function seatProblem(e: unknown): SeatProblem | null {
-  const res = (e as AxiosError<{ detail?: unknown }>)?.response;
-  const detail = res?.status === 409 ? (res.data?.detail as SeatProblem | undefined) : undefined;
-  return detail && (detail.code === "upgrade" || detail.code === "no_seat") && typeof detail.message === "string" ? detail : null;
-}
+import { buySeatThenInvite, SEAT_PENDING, seatOffer, seatProblem, type SeatProblem } from "@/components/team/invite-seats";
 
 /** Team page: invite someone by email. Owners pick employee or manager; managers invite employees only. */
 export default function InviteForm({ isOwner, onInvited }: { isOwner: boolean; onInvited: () => void }) {
@@ -31,6 +22,8 @@ export default function InviteForm({ isOwner, onInvited }: { isOwner: boolean; o
   const [plan, setPlan] = useState<BillingStatus | null>(null);
   const [seatLevel, setSeatLevel] = useState<SeatLevel>("pro");
   const [problem, setProblem] = useState<SeatProblem | null>(null);
+  // A seat was bought here: never offer to buy another before a reload (the first may still be on its way).
+  const [seatBought, setSeatBought] = useState(false);
 
   useEffect(() => {
     plansApi.status().then(setPlan).catch(() => undefined);
@@ -54,7 +47,8 @@ export default function InviteForm({ isOwner, onInvited }: { isOwner: boolean; o
       await send(value);
     } catch (err) {
       const found = seatProblem(err);
-      if (found) setProblem(found);
+      if (found?.code === "no_seat" && seatBought) setNotice(SEAT_PENDING);
+      else if (found) setProblem(found);
       else setError(apiErrorMessage(err, "Couldn't send that invite"));
     } finally {
       setBusy(false);
@@ -71,23 +65,30 @@ export default function InviteForm({ isOwner, onInvited }: { isOwner: boolean; o
 
   /** Owner, no free seat: buy one (prorated), then send the invite once more. A new level opens a Polar checkout. */
   async function addSeatAndRetry() {
-    if (!problem || problem.code !== "no_seat") return;
-    const level = problem.level ?? seatLevel;
+    if (busy || seatOffer(problem, buysSeats, seatBought) !== "add_seat" || !problem) return;
     const value = email.trim();
     setError("");
+    setNotice("");
     setBusy(true);
     try {
-      const answer = await plansApi.addSeats(level, 1);
-      if (answer.url) {
-        if (!followBillingUrl(answer.url)) setError("Billing is unavailable right now");
-        return;
+      const { bought, outcome } = await buySeatThenInvite(
+        problem.level ?? seatLevel,
+        (level) => plansApi.addSeats(level, 1),
+        () => (value ? send(value) : Promise.resolve()),
+      );
+      if (bought) setSeatBought(true);
+      if (outcome.kind === "checkout") {
+        if (!followBillingUrl(outcome.url)) setError("Billing is unavailable right now");
+      } else if (outcome.kind === "sent") {
+        setProblem(null);
+      } else if (outcome.kind === "pending") {
+        setProblem(null);
+        setNotice(SEAT_PENDING);
+      } else if (outcome.kind === "problem") {
+        setProblem(outcome.problem);
+      } else {
+        setError(apiErrorMessage(outcome.error, "Couldn't add a seat"));
       }
-      setProblem(null);
-      if (value) await send(value);
-    } catch (err) {
-      const again = seatProblem(err);
-      if (again) setProblem(again);
-      else setError(apiErrorMessage(err, "Couldn't add a seat"));
     } finally {
       setBusy(false);
     }
@@ -157,10 +158,10 @@ export default function InviteForm({ isOwner, onInvited }: { isOwner: boolean; o
       {problem && (
         <div className="flex w-full flex-wrap items-center gap-2 text-sm text-[var(--alert-error-text)]">
           <span>{problem.message}</span>
-          {problem.code === "upgrade" && (
+          {seatOffer(problem, buysSeats, seatBought) === "plans" && (
             <Link href={PLANS_PATH} className="font-medium underline underline-offset-2">{buysSeats ? "Choose a plan" : "See plans"}</Link>
           )}
-          {problem.code === "no_seat" && buysSeats && (
+          {seatOffer(problem, buysSeats, seatBought) === "add_seat" && (
             <button
               type="button"
               disabled={busy}

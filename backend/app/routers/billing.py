@@ -40,7 +40,7 @@ from app.services import memberships
 from app.services.accounting import audit
 from app.services.accounting.assistant import usage as casper_usage
 from app.services.plans import allowance, trials
-from app.services.plans.compute import plan_state
+from app.services.plans.compute import plan_state, used_pct
 from app.services.polar import apply as polar_apply
 from app.services.polar import client as polar_client
 from app.services.polar import webhook as polar_webhook
@@ -271,6 +271,7 @@ async def change_seats(body: SeatsIn, user: User = Depends(get_current_user), db
             current = _seat_count(await c.get_subscription(sub_id))
             seats = current + body.add
             await c.update_seats(sub_id, seats)
+            _record_seats(row, body.level, seats)
             action = "seats_add"
         else:
             if not sub_id:
@@ -290,6 +291,7 @@ async def change_seats(body: SeatsIn, user: User = Depends(get_current_user), db
                 await c.cancel_at_period_end(sub_id, True)
             else:
                 await c.update_seats(sub_id, seats)
+                _record_seats(row, body.level, seats)
             action = "seats_remove"
     except PolarUnavailable as e:
         raise _unavailable(e, firm, "seats") from None
@@ -297,6 +299,17 @@ async def change_seats(body: SeatsIn, user: User = Depends(get_current_user), db
     await db.commit()
     billing_log.info("polar.seats firm=%s level=%s seats=%d", firm, body.level, seats)
     return {"level": body.level, "seats": seats}
+
+
+def _record_seats(row: AASubscription, level: str, seats: int) -> None:
+    """Polar accepted a new seat count: write it now, so an invite right after sees the seat (the webhook later
+    re-fetches Polar's state and overwrites this with Polar's truth). A cancel to 0 changes nothing here: the seats
+    run to the period end."""
+    row.seats = {**(row.seats or {}), level: seats}
+    state = {k: dict(v) for k, v in (row.polar_state or {}).items() if isinstance(v, dict)}
+    if level in state:
+        state[level]["seats"] = seats
+        row.polar_state = state
 
 
 def _seat_count(fresh: dict) -> int:
@@ -411,13 +424,6 @@ async def status(user: User = Depends(get_current_user), db: AsyncSession = Depe
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def used_pct(used: int, limit: int) -> int:
-    """Percent of a limit used, rounded half up, 0-100; a limit of 0 reads as used up."""
-    if limit <= 0:
-        return 100
-    return min(100, (200 * max(0, used) + limit) // (2 * limit))
 
 
 async def _casper_used(db: AsyncSession, firm: uuid.UUID, day) -> dict[uuid.UUID, int]:

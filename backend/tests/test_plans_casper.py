@@ -88,7 +88,7 @@ def test_meter_percent_reset_and_warning():
     noon = datetime(2026, 12, 19, 4, tzinfo=timezone.utc)  # 12:00 Manila
     out = usage.meter(204_000, caps, noon)
     assert out == {"used_pct": 34, "resets_at": "2026-12-20T00:00:00+08:00", "warn": False}
-    assert usage.meter(480_000, caps, noon)["warn"] is True and usage.meter(479_999, caps, noon)["warn"] is False
+    assert usage.meter(477_000, caps, noon)["warn"] is True and usage.meter(476_999, caps, noon)["warn"] is False
     assert usage.meter(900_000, caps, noon)["used_pct"] == 100
     assert usage.meter(0, usage.Caps(0, 0), noon)["used_pct"] == 100  # no seat: nothing left
     assert usage.meter(5, usage.Caps(0, 0, plan=False), noon)["used_pct"] == 0  # settings cap 0 = no cap

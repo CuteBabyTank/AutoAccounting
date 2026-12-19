@@ -14,6 +14,7 @@ from app.config import settings
 from app.models.accounting import AAAssistantUsage
 from app.models.user import User, UserRole
 from app.services.plans import allowance
+from app.services.plans.compute import used_pct
 
 MANILA = ZoneInfo("Asia/Manila")
 COUNTERS = ("turns", "calls", "prompt_tokens", "completion_tokens", "cached_tokens")
@@ -61,12 +62,9 @@ class Caps:
 
 
 def meter(used: int, caps: Caps, now: datetime | None = None) -> dict:
-    """The person's own usage against their cap, for the composer: percent used (0-100), when it resets, and a
-    warning from 80%. A plan cap of 0 reads as used up; a settings cap of 0 (no cap) as unused."""
-    if caps.user:
-        pct = min(100, max(0, used) * 100 // caps.user)
-    else:
-        pct = 100 if caps.plan else 0
+    """The person's own usage against their cap, for the composer: percent used (`compute.used_pct`, the same as the
+    usage page), when it resets, and a warning from 80%. A plan cap of 0 reads as used up; a settings cap of 0 (no cap) as unused."""
+    pct = used_pct(used, caps.user) if caps.user or caps.plan else 0
     return {"used_pct": pct, "resets_at": next_midnight(now).isoformat(), "warn": pct >= 80}
 
 

@@ -75,8 +75,25 @@ def repair_unmembered_statement() -> str:
     )
 
 
+def subscription_backfill_statements() -> list[str]:
+    """Existing firms keep working on a Custom plan with no end date: seats = their live active members (owner
+    included), 2,000 pages and 600,000 Casper tokens a day. Only firms with no subscription row yet, so it runs
+    once per firm and never touches a firm the admin or Polar has since moved."""
+    return [
+        "INSERT INTO aa_subscriptions (id, enterprise_id, plan_key, status, cycle_anchor, custom_limits, "
+        "created_at, updated_at) "
+        "SELECT gen_random_uuid(), u.id, 'custom', 'custom', now(), "
+        "jsonb_build_object('seats', (SELECT count(*) FROM memberships m2 WHERE m2.firm_id = u.id "
+        "AND m2.removed_at IS NULL AND m2.is_active), 'pages', 2000, 'casper_tokens', 600000), now(), now() "
+        "FROM users u WHERE u.role <> 'admin' AND EXISTS (SELECT 1 FROM memberships m WHERE m.firm_id = m.user_id "
+        "AND m.user_id = u.id AND m.removed_at IS NULL AND m.is_active) "
+        "AND NOT EXISTS (SELECT 1 FROM aa_subscriptions s WHERE s.enterprise_id = u.id)",
+    ]
+
+
 def column_statements() -> list[str]:
     return [
+        "ALTER TABLE memberships ADD COLUMN IF NOT EXISTS seat_level VARCHAR(10) NOT NULL DEFAULT 'pro'",
         "ALTER TABLE aa_firm_settings ADD COLUMN IF NOT EXISTS assistant_writes TEXT NOT NULL DEFAULT 'managers'",
         "ALTER TABLE aa_documents ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE aa_companies ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ",

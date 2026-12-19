@@ -34,6 +34,7 @@ class Membership(Base):
     access: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
     suspended_with_firm: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    seat_level: Mapped[str] = mapped_column(String(10), nullable=False, default="pro", server_default="pro")  # pro|max
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

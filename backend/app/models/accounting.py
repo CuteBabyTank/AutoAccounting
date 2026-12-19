@@ -1322,3 +1322,72 @@ class AAPayToken(Base):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     statement_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now)
+
+
+class AASubscription(Base):
+    """A firm's plan and billing state (one row per firm; Polar webhooks and the admin write it)."""
+
+    __tablename__ = "aa_subscriptions"
+    __table_args__ = (UniqueConstraint("enterprise_id", name="uq_aa_subscriptions_firm"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=text("gen_random_uuid()"))
+    enterprise_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    plan_key: Mapped[str] = mapped_column(String(40), ForeignKey("plans.key"), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)  # trial|active|past_due|canceled|lapsed|custom
+    trial_ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cycle_anchor: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    current_period_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    current_period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancel_at_period_end: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    seats: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
+    interval: Mapped[str | None] = mapped_column(String(10), nullable=True)  # month|year
+    polar_customer_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    polar_subscription_ids: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
+    custom_limits: Mapped[dict | None] = mapped_column(JSONB, nullable=True)  # {seats, pages, casper_tokens, ends_at}
+    pending_change: Mapped[dict | None] = mapped_column(JSONB, nullable=True)  # {plan_key, at}
+    updated_from_event_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now, server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now, onupdate=_now, server_default=text("now()"))
+
+
+class AAPageUsage(Base):
+    """Pages a person has read in one page cycle of a firm."""
+
+    __tablename__ = "aa_page_usage"
+    __table_args__ = (UniqueConstraint("enterprise_id", "user_id", "cycle_start", name="uq_aa_page_usage"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=text("gen_random_uuid()"))
+    enterprise_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    cycle_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    pages: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
+
+class AAPagePool(Base):
+    """A firm's page-pack pool balance."""
+
+    __tablename__ = "aa_page_pool"
+
+    enterprise_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    pages: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
+
+class AAPagePoolEntry(Base):
+    """One change to the pool (+ pack / admin grant, - debit)."""
+
+    __tablename__ = "aa_page_pool_entries"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, server_default=text("gen_random_uuid()"))
+    enterprise_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    pages: Mapped[int] = mapped_column(Integer, nullable=False)
+    reason: Mapped[str] = mapped_column(String(10), nullable=False)  # pack|admin|debit
+    order_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now, server_default=text("now()"))
+
+
+Index("uq_aa_page_pool_entries_order", AAPagePoolEntry.order_id, unique=True, postgresql_where=text("order_id IS NOT NULL"))

@@ -24,7 +24,8 @@ _FIRM_TABLES = ("aa_companies", "aa_uploads", "aa_files", "aa_documents", "aa_pe
                 "aa_opening_items", "aa_recurring_entries", "aa_checklist_templates", "aa_import_batches",
                 "aa_assistant_usage", "aa_assistant_actions", "aa_extract_formats", "aa_extract_drafts",
                 "aa_extract_runs", "aa_extract_files", "aa_extract_records", "aa_mail_threads", "aa_mail_messages",
-                "aa_mail_reads", "aa_billing_schedules", "aa_billing_statements", "aa_payment_methods")
+                "aa_mail_reads", "aa_billing_schedules", "aa_billing_statements", "aa_payment_methods",
+                "aa_subscriptions", "aa_page_usage", "aa_page_pool", "aa_page_pool_entries")
 _COMPANY_TABLES = ("aa_supplier_rules", "aa_atc_defaults")  # no enterprise_id: scoped through their company
 _APPEND_ONLY_TABLES = ("aa_audit_events",)  # read and insert only: nobody rewrites history
 
@@ -70,6 +71,10 @@ def rls_statements() -> list[str]:
         "NULLIF(current_setting('app.current_user_id', true), '')::uuid))",
         "DROP POLICY IF EXISTS aa_extract_formats_admin_read ON aa_extract_formats",
         "CREATE POLICY aa_extract_formats_admin_read ON aa_extract_formats FOR SELECT USING ("
+        "EXISTS (SELECT 1 FROM users u WHERE u.role = 'admin' AND u.id = "
+        "NULLIF(current_setting('app.current_user_id', true), '')::uuid))",
+        "DROP POLICY IF EXISTS aa_subscriptions_admin_read ON aa_subscriptions",
+        "CREATE POLICY aa_subscriptions_admin_read ON aa_subscriptions FOR SELECT USING ("
         "EXISTS (SELECT 1 FROM users u WHERE u.role = 'admin' AND u.id = "
         "NULLIF(current_setting('app.current_user_id', true), '')::uuid))",
         # Superseded by the aa_mail_handles directory table.

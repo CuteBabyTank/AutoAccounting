@@ -1,5 +1,5 @@
 import axios from "axios";
-import type { AccessArea, Account, AdminExtractFormat, AdminFeatures, AdminFirmPlan, AdminFirmPlanAction, AdminPlan, AdminPlanEdit, BudgetOperation, FirmUsage, Invite, Member, MemberAccess, UserRole } from "@/types";
+import type { AccessArea, Account, AdminExtractFormat, AdminFeatures, AdminFirmPlan, AdminFirmPlanAction, AdminPlan, AdminPlanEdit, AdminPolarEvent, BudgetOperation, FirmUsage, Invite, Member, MemberAccess, UserRole } from "@/types";
 
 export const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -120,6 +120,9 @@ export const adminApi = {
     api.put(`/admin/firms/${seg(firmId)}/plan`, body).then((r) => r.data),
   grantPool: (firmId: string, pages: number, reason: string) =>
     api.post<{ pool_pages: number }>(`/admin/firms/${seg(firmId)}/pool`, { pages, reason }).then((r) => r.data),
+  polarEvents: () => api.get<AdminPolarEvent[]>("/admin/polar-events", { params: { failed: true, limit: 100 } }).then((r) => r.data),
+  replayPolarEvent: (id: string) =>
+    api.post<{ id: string; processed: boolean; error: string | null }>(`/admin/polar-events/${seg(id)}/replay`).then((r) => r.data),
   extractFormats: (firmId?: string) =>
     api.get<AdminExtractFormat[]>("/admin/extract-formats", { params: firmId ? { firm_id: firmId } : {} }).then((r) => r.data),
 };

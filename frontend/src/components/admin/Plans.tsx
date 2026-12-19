@@ -5,7 +5,7 @@ import { X } from "@phosphor-icons/react";
 import Portal from "@/components/Portal";
 import { adminApi } from "@/lib/api";
 import { apiErrorMessage } from "@/lib/accounting-format";
-import type { AdminFirmPlan, AdminFirmPlanAction, AdminPlan, AdminPlanEdit, SeatLevel } from "@/types";
+import type { AdminFirmPlan, AdminFirmPlanAction, AdminPlan, AdminPlanEdit, AdminPolarEvent, SeatLevel } from "@/types";
 
 const dollars = (cents: number) => (cents / 100).toFixed(2);
 const toCents = (v: string) => Math.round(Number(v) * 100);
@@ -240,6 +240,7 @@ function FirmDialog({ firm, plans, busy, onAction, onPool, onClose }: {
 export default function Plans() {
   const [plans, setPlans] = useState<AdminPlan[] | null>(null);
   const [firms, setFirms] = useState<AdminFirmPlan[] | null>(null);
+  const [events, setEvents] = useState<AdminPolarEvent[] | null>(null);
   const [editing, setEditing] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -247,9 +248,10 @@ export default function Plans() {
 
   const load = useCallback(async () => {
     try {
-      const [p, f] = await Promise.all([adminApi.plans(), adminApi.firmPlans()]);
+      const [p, f, ev] = await Promise.all([adminApi.plans(), adminApi.firmPlans(), adminApi.polarEvents()]);
       setPlans(p);
       setFirms(f);
+      setEvents(ev);
     } catch (e) {
       setError(apiErrorMessage(e, "Couldn't load plans"));
     }
@@ -349,6 +351,45 @@ export default function Plans() {
                     {f.resets_at && <span className="block">Resets {day(f.resets_at)}</span>}
                   </td>
                   <td className="px-2 py-2 text-right"><button disabled={busy} onClick={() => setEditing(f.firm_id)} className="aa-ghost !text-[var(--lp-accent)]">Edit</button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section>
+        <p className="px-1 text-[11px] font-medium text-[var(--lp-muted)]">Billing events with errors</p>
+        <div className="h-px mt-1.5 mb-3 bg-[var(--lp-border)]" />
+        <div className="aa-card overflow-x-auto rounded-2xl p-1.5">
+          <table className="aa-table w-full text-sm">
+            <thead>
+              <tr className="text-left text-[11px] text-[var(--lp-muted)]">
+                <th className={th}>Event</th>
+                <th className={th}>Type</th>
+                <th className={th}>Error</th>
+                <th className={th}>Received</th>
+                <th className={th}><span className="sr-only">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              {!events && <tr><td colSpan={5} className="px-3 py-6 text-sm text-[var(--lp-muted)]">Loading events…</td></tr>}
+              {events && events.length === 0 && <tr><td colSpan={5} className="px-3 py-6 text-sm text-[var(--lp-muted)]">No billing events with errors.</td></tr>}
+              {events?.map((ev) => (
+                <tr key={ev.id} className="text-[var(--lp-text)]">
+                  <td className="px-3 py-2 font-mono text-xs">{ev.id}</td>
+                  <td className="px-3 py-2 text-[var(--lp-muted)]">{ev.type}</td>
+                  <td className="px-3 py-2 text-xs">{ev.error}{ev.processed_at ? "" : " (will retry)"}</td>
+                  <td className="px-3 py-2 text-xs text-[var(--lp-muted)]">{day(ev.received_at)}</td>
+                  <td className="px-2 py-2 text-right">
+                    <button
+                      disabled={busy}
+                      onClick={() => run(() => adminApi.replayPolarEvent(ev.id), "Couldn't replay the event", `Replayed ${ev.id}. A failure still shows in this list.`)}
+                      className="aa-ghost !text-[var(--lp-accent)]"
+                    >
+                      Replay
+                    </button>
+                  </td>
                 </tr>
               ))}
             </tbody>

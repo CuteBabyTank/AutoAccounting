@@ -180,6 +180,16 @@ export interface CustomLimits {
 }
 
 /** One firm's plan, state and this cycle's pages as the platform admin sees it. */
+/** A Polar webhook event that carries an error (Platform admin → Plans). */
+export interface AdminPolarEvent {
+  id: string;
+  type: string;
+  error: string;
+  received_at: string | null;
+  processed_at: string | null;
+  attempts: number;
+}
+
 export interface AdminFirmPlan {
   firm_id: string;
   name: string;

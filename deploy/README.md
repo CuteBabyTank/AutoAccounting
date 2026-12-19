@@ -211,7 +211,9 @@ printf 'unset' | gcloud secrets create AA_POLAR_WEBHOOK_SECRET --project $PROJEC
 
 **Sandbox in production** hands out nothing real: with `POLAR_SERVER="sandbox"` on the production backend, only the
 firms in `POLAR_SANDBOX_FIRMS` (`deploy/config.sh`, comma-separated firm ids; set it to your own test firm while the
-sandbox runs in prod) can use billing. Every other firm sees "Billing isn't set up yet", and the webhook records their
+sandbox runs in prod) can use billing. A push to `prod` deploys through the `aa-prod-deploy` trigger, whose
+substitutions come from the trigger, not `config.sh`: set `_POLAR_SANDBOX_FIRMS` on the trigger too, or a push
+deploy clears the list (fails safe: nobody can use billing until it is set again). Every other firm sees "Billing isn't set up yet", and the webhook records their
 events as `sandbox_not_allowed` without applying them. For go-live, clear `POLAR_SANDBOX_FIRMS` and switch to
 production (step 6).
 
@@ -251,11 +253,16 @@ after deploy; review them on Platform admin → Plans. **Set each Custom firm's 
 = current members, so invites need more): a Custom firm with no free seat is refused "No free seat. Ask AutoAccounting
 to add a seat." and can't buy one itself.
 
-**Webhook retries.** The webhook answers 200 only when an event is done (applied, recorded as unappliable, or a repeat
-of a processed one). An apply that failed, or a repeat that another delivery is still applying (unprocessed, under 10
-minutes old), answers 503 so Polar sends it again. Polar subscriptions an event leaves behind (an old plan replaced by
-a new one) are cancelled at their period end; when that cancel fails the owner's Plans page says "An old Polar plan is
-still billing. Manage billing to cancel it." until Polar reports it cancelled.
+**Webhook retries.** Only retryable failures answer 503 so Polar sends the event again: Polar unavailable (transport,
+5xx, 429, 401), database connection trouble, deadlocks / serialization failures, a repeat another delivery is still
+applying (unprocessed, under 10 minutes old) and a failed outcome write. Everything else is recorded and answers 200:
+Polar refusing the request (`polar_404`, …), integrity errors and bugs (`failed:<Class>`), unappliable events. A
+retryable failure on the 5th attempt is recorded `gave_up:<reason>` (200), so one bad event can't get the endpoint
+disabled by Polar. Platform admin → Plans lists "Billing events with errors" with a **Replay** button (re-applies the
+stored event once). Polar subscriptions an event leaves behind (an old plan replaced by a new one) are stored on the
+firm's row with the apply and cancelled at their period end after the response; a failed cancel is retried on the
+owner's next Plans page visit or the firm's next event (at most every 10 minutes), and the Plans page says "An old
+Polar plan is still billing. Manage billing to cancel it." until Polar reports it cancelled.
 
 ## Assistant (hosted Qwen)
 

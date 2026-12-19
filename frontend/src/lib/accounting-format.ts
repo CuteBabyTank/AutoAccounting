@@ -133,6 +133,10 @@ export function counterpartyName(doc: AADocument): string {
 export function apiErrorMessage(e: unknown, fallback = "Something went wrong"): string {
   const detail = (e as AxiosError<{ detail?: unknown }>)?.response?.data?.detail;
   if (typeof detail === "string") return detail;
+  if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+    const message = (detail as { message?: unknown }).message;
+    if (typeof message === "string" && message) return message;
+  }
   if (Array.isArray(detail) && detail.length) {
     const first = detail[0] as { msg?: string };
     if (first?.msg) return first.msg.replace(/^Value error, /, "");

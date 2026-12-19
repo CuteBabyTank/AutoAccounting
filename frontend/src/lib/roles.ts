@@ -21,9 +21,10 @@ export const HOMEPAGE = "/";
 
 export const PUBLIC_ROUTES = ["/", "/login"];
 
-/** Pages anyone may open without signing in; the Pay Now page (/pay/<token>) is outside the signed-in shell. */
+/** Pages anyone may open without signing in; the Pay Now page (/pay/<token>) and the invite page (/invite?token=)
+ * are outside the signed-in shell. */
 export function isPublicPath(pathname: string): boolean {
-  return PUBLIC_ROUTES.includes(pathname) || pathname.startsWith("/pay/");
+  return PUBLIC_ROUTES.includes(pathname) || pathname.startsWith("/pay/") || pathname === "/invite";
 }
 
 const FIRM_ROLES: UserRole[] = ["admin", "enterprise", "manager", "employee"];

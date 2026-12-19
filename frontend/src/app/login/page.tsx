@@ -7,6 +7,7 @@ import { ArrowLeft, EnvelopeSimple, X } from "@phosphor-icons/react";
 import { useAuth } from "@/lib/auth";
 import { HOMEPAGE, roleHome } from "@/lib/roles";
 import api from "@/lib/api";
+import { pendingInviteTarget } from "@/lib/spaces";
 import AppFlow from "@/components/layout/AppFlow";
 import LogoMark from "@/components/layout/LogoMark";
 import LegalText, { PRIVACY_POLICY, TERMS_OF_SERVICE, type LegalDoc } from "@/components/LegalText";
@@ -91,7 +92,8 @@ export default function LoginPage() {
 
   /** Into the app: the whole tab, even from inside the homepage pop-up. */
   const go = (role: Parameters<typeof roleHome>[0]) => {
-    const target = roleHome(role);
+    // An invite link opened before signing in: go back to it (the page then offers to join).
+    const target = pendingInviteTarget() ?? roleHome(role);
     if (embed && window.top && window.top !== window) window.top.location.assign(target);
     else router.push(target);
   };

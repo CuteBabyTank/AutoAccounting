@@ -1,5 +1,5 @@
 import axios from "axios";
-import type { AccessArea, Account, AdminExtractFormat, AdminFeatures, BudgetOperation, FirmUsage, Member, MemberAccess, UserRole } from "@/types";
+import type { AccessArea, Account, AdminExtractFormat, AdminFeatures, BudgetOperation, FirmUsage, Invite, Member, MemberAccess, UserRole } from "@/types";
 
 export const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -8,6 +8,7 @@ export const seg = (value: string | number): string => encodeURIComponent(value)
 
 export const TOKEN_KEY = "autoaccounting_token";
 export const AUTH_EXPIRED = "aa:auth-expired";
+export const SPACE_GONE = "aa:space-gone";
 
 const api = axios.create({
   baseURL: `${API_URL}/api`,
@@ -55,6 +56,13 @@ api.interceptors.response.use(
         window.dispatchEvent(new Event("aa:features-stale"));
       }
     }
+    // The space this sign-in was acting in is gone (removed, turned off, paused): let the app move to another.
+    if (error.response?.status === 403 && typeof window !== "undefined") {
+      const detail = (error.response.data as { detail?: unknown } | undefined)?.detail;
+      if ((detail as { code?: string } | undefined)?.code === "space_gone") {
+        window.dispatchEvent(new Event(SPACE_GONE));
+      }
+    }
     if (error.response?.status === 401 && typeof window !== "undefined") {
       sessionStorage.removeItem(TOKEN_KEY);
       window.dispatchEvent(new Event(AUTH_EXPIRED));
@@ -70,7 +78,11 @@ export default api;
 export const teamApi = {
   usage: () => api.get<FirmUsage>("/team/usage").then((r) => r.data),
   members: () => api.get<Member[]>("/team/members").then((r) => r.data),
-  add: (email: string) => api.post<Member>("/team/members", { email }).then((r) => r.data),
+  invites: () => api.get<Invite[]>("/team/invites").then((r) => r.data),
+  invite: (email: string, role: "manager" | "employee") =>
+    api.post<Invite>("/team/invites", { email, role }).then((r) => r.data),
+  resendInvite: (id: string) => api.post<Invite>(`/team/invites/${seg(id)}/resend`).then((r) => r.data),
+  revokeInvite: (id: string) => api.delete(`/team/invites/${seg(id)}`).then(() => undefined),
   setActive: (id: string, is_active: boolean) =>
     api.put<Member>(`/team/members/${seg(id)}`, { is_active }).then((r) => r.data),
   remove: (id: string) => api.delete(`/team/members/${seg(id)}`).then(() => undefined),

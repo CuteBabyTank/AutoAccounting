@@ -23,6 +23,7 @@ import {
   Scan,
   Envelope,
   Receipt,
+  CaretUpDown,
 } from "@phosphor-icons/react";
 import { useAuth } from "@/lib/auth";
 import { useTheme } from "next-themes";
@@ -33,6 +34,7 @@ import LogoMark from "@/components/layout/LogoMark";
 import NotificationBell from "@/components/work/NotificationBell";
 import SearchPalette from "@/components/search/SearchPalette";
 import AvatarPicker from "@/components/layout/AvatarPicker";
+import SpaceMenu from "@/components/layout/SpaceMenu";
 import { useFeatures, type FeatureKey } from "@/lib/features";
 
 interface NavItem {
@@ -76,6 +78,7 @@ export default function Sidebar() {
   const pathname = usePathname();
   const { user, logout, updateNickname } = useAuth();
   const [pickingAvatar, setPickingAvatar] = useState(false);
+  const [spaceMenu, setSpaceMenu] = useState(false);
   const [editingNickname, setEditingNickname] = useState(false);
   const [nicknameDraft, setNicknameDraft] = useState("");
   const [savingNickname, setSavingNickname] = useState(false);
@@ -371,6 +374,20 @@ export default function Sidebar() {
                 </button>
               )}
             </div>
+            {/* Spaces: the firms this sign-in can work in. */}
+            {!editingNickname && (
+              <button
+                type="button"
+                onClick={() => setSpaceMenu(true)}
+                aria-label="Switch space"
+                title="Switch space"
+                style={fade(lastRow)}
+                className="aa-fade shrink-0 flex items-center justify-center w-8 h-8 rounded-lg text-[var(--text-sidebar-muted)] hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-sidebar)] transition-colors"
+              >
+                <CaretUpDown size={16} />
+              </button>
+            )}
+            {spaceMenu && <SpaceMenu onClose={() => setSpaceMenu(false)} />}
           </div>
         </div>
       )}

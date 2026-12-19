@@ -89,6 +89,7 @@
           const key = store.key(i);
           if (key && (key.startsWith("aa:assistant:messages") || key.startsWith("aa:quick:"))) store.removeItem(key);
         }
+        store.removeItem("aa_pending_invite");  // an invite link opened before signing in (lib/personal-storage.ts)
       }
       indexedDB.deleteDatabase("aa-page-words");  // field boxes: words read off opened pages (lib/page-words.ts)
     } catch { /* storage blocked */ }

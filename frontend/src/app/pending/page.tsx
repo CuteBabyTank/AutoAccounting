@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Clock,
   EnvelopeSimple,
@@ -12,15 +12,37 @@ import {
   ChatCircleDots,
 } from "@phosphor-icons/react";
 import { useAuth } from "@/lib/auth";
-import { HOMEPAGE } from "@/lib/roles";
+import { HOMEPAGE, roleLabel } from "@/lib/roles";
+import { apiErrorMessage } from "@/lib/accounting-format";
+import { spacesApi } from "@/lib/spaces";
+import type { MyInvite } from "@/types";
 import AppFlow from "@/components/layout/AppFlow";
 import LogoMark from "@/components/layout/LogoMark";
 
 const CONTACT_EMAIL = "matthewfrasersim@gmail.com";
 
 export default function PendingPage() {
-  const { user, logout } = useAuth();
+  const { user, logout, enterSpace } = useAuth();
   const [copied, setCopied] = useState(false);
+  const [invites, setInvites] = useState<MyInvite[] | null>(null);
+  const [joining, setJoining] = useState("");
+  const [joinError, setJoinError] = useState("");
+
+  useEffect(() => {
+    spacesApi.mine().then(setInvites).catch(() => setInvites([]));
+  }, []);
+
+  const join = async (invite: MyInvite) => {
+    setJoinError("");
+    setJoining(invite.id);
+    try {
+      const res = await spacesApi.acceptMine(invite.id);
+      enterSpace(res.token);
+    } catch (e) {
+      setJoinError(apiErrorMessage(e, "Couldn't join. Try again."));
+      setJoining("");
+    }
+  };
 
   const copyEmail = async () => {
     if (!user?.email) return;
@@ -93,31 +115,55 @@ export default function PendingPage() {
               </div>
               <div className="flex-1 min-w-0">
                 <h2 className="text-lg font-semibold text-[var(--text-primary)]">
-                  Already part of a firm?
+                  {invites && invites.length > 0 ? "You have been invited" : "Already part of a firm?"}
                 </h2>
-                <p className="mt-1 text-sm text-[var(--text-secondary)]">
-                  Ask your firm&apos;s owner or a manager to add you from their Team page. They&apos;ll need the email below.
-                </p>
-                <div className="mt-4 flex items-center gap-2 bg-[var(--bg-primary)] rounded-xl border border-[var(--border)] px-4 py-3">
-                  <EnvelopeSimple size={18} className="text-[var(--text-secondary)] shrink-0" />
-                  <span className="text-[var(--text-primary)] font-mono text-sm truncate flex-1">
-                    {user?.email ?? "your Google account"}
-                  </span>
-                  <button
-                    onClick={copyEmail}
-                    className="flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] transition-colors"
-                  >
-                    {copied ? (
-                      <>
-                        <CheckCircle weight="fill" size={14} /> Copied
-                      </>
-                    ) : (
-                      <>
-                        <Copy size={14} /> Copy
-                      </>
-                    )}
-                  </button>
-                </div>
+                {invites && invites.length > 0 ? (
+                  <ul className="mt-3 space-y-2">
+                    {invites.map((invite) => (
+                      <li key={invite.id} className="flex items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-primary)] px-4 py-3">
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-sm font-medium text-[var(--text-primary)]">{invite.firm_name}</p>
+                          <p className="text-xs text-[var(--text-secondary)]">As {roleLabel(invite.role).toLowerCase()}</p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!!joining}
+                          onClick={() => join(invite)}
+                          className="shrink-0 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
+                        >
+                          {joining === invite.id ? "Joining..." : "Join"}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <>
+                    <p className="mt-1 text-sm text-[var(--text-secondary)]">
+                      Ask your firm&apos;s owner or a manager to invite you from their Team page. They&apos;ll need the email below.
+                    </p>
+                    <div className="mt-4 flex items-center gap-2 bg-[var(--bg-primary)] rounded-xl border border-[var(--border)] px-4 py-3">
+                      <EnvelopeSimple size={18} className="text-[var(--text-secondary)] shrink-0" />
+                      <span className="text-[var(--text-primary)] font-mono text-sm truncate flex-1">
+                        {user?.email ?? "your Google account"}
+                      </span>
+                      <button
+                        onClick={copyEmail}
+                        className="flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] transition-colors"
+                      >
+                        {copied ? (
+                          <>
+                            <CheckCircle weight="fill" size={14} /> Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy size={14} /> Copy
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </>
+                )}
+                {joinError && <p className="mt-2 text-sm text-[var(--alert-error-text)]">{joinError}</p>}
               </div>
             </div>
           </div>
@@ -152,7 +198,7 @@ export default function PendingPage() {
         </div>
 
         <p className="mt-6 text-center text-xs text-[var(--text-tertiary)]">
-          Already added by your admin? Sign out and back in to refresh your access.
+          Just got an invite? It shows up above. If it doesn&apos;t, check that you signed in with the email it was sent to.
         </p>
 
         <div className="mt-4 flex items-center justify-center gap-4 text-xs text-[var(--text-tertiary)]">

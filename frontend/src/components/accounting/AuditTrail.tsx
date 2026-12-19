@@ -35,12 +35,14 @@ export const ENTITY_LABELS: Record<string, string> = {
   billing_settings: "Billing settings",
   payment_method: "Payment method",
   team_member: "Team member",
+  team_invite: "Team invite",
   platform_account: "Platform account",
   platform_settings: "Platform settings",
 };
 
 const ACTION_LABELS: Record<string, string> = {
   access: "Changed access",
+  resend: "Resent",
   create: "Created",
   assign: "Assigned",
   reclassify: "Reclassified",
@@ -107,6 +109,11 @@ const ACTION_LABELS: Record<string, string> = {
 };
 
 const FIELD_LABELS: Record<string, string> = {
+  expires_at: "Expires",
+  accepted_at: "Accepted",
+  revoked_at: "Revoked",
+  invited_by: "Invited by",
+  accepted_user_id: "Accepted by",
   is_adjusting: "Adjusting entry",
   frequency: "Repeats",
   next_date: "Next date",

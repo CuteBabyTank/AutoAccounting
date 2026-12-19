@@ -132,8 +132,8 @@ export const COMPANIES_SPOTS: Spot[] = [
 export const TEAM_SPOTS: Spot[] = [
   {
     target: "add-member",
-    title: "Invite a colleague",
-    body: "They sign in with Google once, then you add them here by that email.",
+    title: "Invite someone",
+    body: "Enter their email and a role. They get a link that works for 7 days and join by signing in with that email.",
   },
   {
     target: "members",

@@ -1,7 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { ShieldCheck, UserPlus } from "@phosphor-icons/react";
+import { ShieldCheck } from "@phosphor-icons/react";
+import InviteForm from "@/components/team/InviteForm";
+import PendingInvites from "@/components/team/PendingInvites";
 import AccessPanel from "@/components/team/AccessPanel";
 import { useAuth } from "@/lib/auth";
 import Hint from "@/components/guide/Hint";
@@ -17,7 +19,7 @@ import { useGuide } from "@/lib/guides";
 import { teamApi } from "@/lib/api";
 import { apiErrorMessage, formatPeso } from "@/lib/accounting-format";
 import { roleLabel } from "@/lib/roles";
-import type { FirmUsage, Member } from "@/types";
+import type { FirmUsage, Invite, Member } from "@/types";
 import { confirmDialog } from "@/components/ui/Dialogs";
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -27,7 +29,7 @@ export default function TeamPage() {
   const isOwner = user?.role === "enterprise" || user?.role === "admin";
   const [members, setMembers] = useState<Member[]>([]);
   const [usage, setUsage] = useState<FirmUsage | null>(null);
-  const [email, setEmail] = useState("");
+  const [invites, setInvites] = useState<Invite[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [showAudit, setShowAudit] = useState(false);
@@ -37,9 +39,10 @@ export default function TeamPage() {
 
   const load = useCallback(async () => {
     try {
-      const [m, u] = await Promise.all([teamApi.members(), teamApi.usage()]);
+      const [m, u, i] = await Promise.all([teamApi.members(), teamApi.usage(), teamApi.invites()]);
       setMembers(m);
       setUsage(u);
+      setInvites(i);
     } catch (e) {
       setError(apiErrorMessage(e, "Couldn't load your team"));
     }
@@ -60,16 +63,6 @@ export default function TeamPage() {
     } finally {
       setBusy(false);
     }
-  }
-
-  async function addMember(e: React.FormEvent) {
-    e.preventDefault();
-    const value = email.trim();
-    if (!value) return;
-    await run(async () => {
-      await teamApi.add(value);
-      setEmail("");
-    }, "Couldn't add that member");
   }
 
   // Managers can't act on other managers; only the owner promotes/demotes.
@@ -121,25 +114,8 @@ export default function TeamPage() {
           </div>
         )}
 
-        <form onSubmit={addMember} data-tour="add-member" className="mb-4 flex flex-wrap items-center gap-2">
-          <input
-            type="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            placeholder="colleague@firm.com"
-            className="w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] px-3 py-2 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
-          />
-          <button
-            type="submit"
-            disabled={busy || !email.trim()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-2 text-sm font-medium text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
-          >
-            <UserPlus size={16} /> Add member
-          </button>
-          <p className="w-full text-xs text-[var(--text-secondary)]">
-            They need to sign in with Google once first, then you can add them by email.
-          </p>
-        </form>
+        <InviteForm isOwner={isOwner} onInvited={load} />
+        <PendingInvites invites={invites} onChanged={load} />
 
         {error && (
           <div className="mb-4 rounded-lg border border-[var(--alert-error-border)] bg-[var(--alert-error-bg)] px-4 py-2 text-sm text-[var(--alert-error-text)]">
@@ -153,7 +129,7 @@ export default function TeamPage() {
               <tr className="text-left text-xs text-[var(--text-secondary)]">
                 <th className="px-4 py-3 font-medium">Member</th>
                 <th className="px-4 py-3 font-medium">
-                  Role <Hint>Employees upload and review documents. Managers can also set up clients and add or deactivate staff. Deactivated members keep their account but can&apos;t sign in.</Hint>
+                  Role <Hint>Employees upload and review documents. Managers can also set up clients and invite or deactivate staff. Deactivated members keep their account but can&apos;t sign in.</Hint>
                 </th>
                 <th className="px-4 py-3 font-medium">Status</th>
                 <th className="px-4 py-3 font-medium">
@@ -222,7 +198,7 @@ export default function TeamPage() {
               {members.length === 0 && (
                 <tr>
                   <td colSpan={5} className="px-4 py-8 text-center text-sm text-[var(--text-secondary)]">
-                    Just you so far. Ask a colleague to sign in with Google once, then add their email above.
+                    Just you so far. Invite a colleague by email above.
                   </td>
                 </tr>
               )}

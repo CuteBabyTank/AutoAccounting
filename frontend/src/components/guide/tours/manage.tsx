@@ -167,30 +167,30 @@ function ApproveArt() {
 
 function BillingArt() {
   const box = useRef<HTMLDivElement>(null);
-  const rate = useRef<HTMLDivElement>(null);
-  const budget = useRef<HTMLDivElement>(null);
+  const plan = useRef<HTMLDivElement>(null);
+  const pages = useRef<HTMLDivElement>(null);
   return (
     <div ref={box} className="gd-art space-y-12">
-      <div ref={rate} className="gd-card gd-in flex items-center gap-3 px-4 py-3" style={d(0)}>
+      <div ref={plan} className="gd-card gd-in flex items-center gap-3 px-4 py-3" style={d(0)}>
         <span className="flex-1">
-          <span className="block text-[12.5px] font-semibold">Price per page</span>
-          <span className="text-[11px] text-[var(--lp-muted)]">Each extracted page debits the firm&apos;s budget</span>
+          <span className="block text-[12.5px] font-semibold">Pro, $25 a month</span>
+          <span className="text-[11px] text-[var(--lp-muted)]">2,000 pages a month, 600,000 Casper tokens a day</span>
         </span>
-        <span className="rounded-lg border border-[var(--lp-border)] px-3 py-1.5 text-[12px] tabular-nums">₱ 2.00</span>
+        <span className="rounded-lg border border-[var(--lp-border)] px-3 py-1.5 text-[12px]">Edit</span>
       </div>
-      <Card title="Santos & Co. CPAs" code="October" className="gd-in" style={d(2)}>
-        <Row k="Pages this month" v="1,380" />
-        <div ref={budget} className="gd-row gd-row--on">
-          <span>Prepaid budget</span>
-          <span className="tabular-nums">₱1,240.00</span>
+      <Card title="Santos & Co. CPAs" code="Trial" className="gd-in" style={d(2)}>
+        <Row k="Trial ends" v="Jan 18" />
+        <div ref={pages} className="gd-row gd-row--on">
+          <span>Pages this month</span>
+          <span className="tabular-nums">640 of 1,000</span>
         </div>
         <div className="flex justify-end gap-1.5 px-3.5 py-2.5">
-          <span className="gd-btn">Top up</span>
-          <span className="gd-btn gd-btn--ghost">Deduct</span>
-          <span className="gd-btn gd-btn--ghost">Set</span>
+          <span className="gd-btn">Extend trial</span>
+          <span className="gd-btn gd-btn--ghost">Set Custom</span>
+          <span className="gd-btn gd-btn--ghost">Grant pages</span>
         </div>
       </Card>
-      <Wire box={box} from={rate} to={budget} delay={3} />
+      <Wire box={box} from={plan} to={pages} delay={3} />
     </div>
   );
 }
@@ -226,13 +226,13 @@ export const ADMIN_TOUR: Slide[] = [
   },
   {
     id: "billing",
-    title: "Charge per page, or not at all",
-    body: "Billing is off until you set a price per page.",
+    title: "Plans, trials and pages",
+    body: "Each firm reads pages against its plan. Platform admin → Plans is where you shape them.",
     points: [
-      "Empty price: uploads are free and never blocked.",
-      "With a price set, every page AutoAccounting reads comes out of the firm's prepaid budget.",
-      "At ₱0, the firm's uploads stop until you Top up. Deduct and Set adjust the balance directly.",
-      "Pages this month shows each firm's usage, so you can bill or top up.",
+      "Edit plans changes the prices, page and Casper allowances new subscriptions get.",
+      "Set Custom gives one firm its own seats, pages and Casper tokens, with an optional end date.",
+      "Extend trial adds days to a free trial, and Make firm starts a 30-day trial.",
+      "Grant pages adds pages to the firm's page-pack pool, for example after a bad read.",
     ],
     Art: BillingArt,
   },

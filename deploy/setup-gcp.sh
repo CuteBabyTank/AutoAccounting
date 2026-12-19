@@ -118,10 +118,13 @@ secret AA_AWS_ACCESS_KEY_ID "AA_AWS_ACCESS_KEY_ID (Amazon SES sender, same accou
 secret AA_AWS_SECRET_ACCESS_KEY "AA_AWS_SECRET_ACCESS_KEY"
 # Shared with the Cloudflare Worker (inbound client email + billing cron): `wrangler secret put INBOUND_SECRET`.
 secret AA_INBOUND_SECRET "" "$(openssl rand -base64 36 | tr -d '\n')"
+# Polar (Organization Access Token + the webhook endpoint's signing secret): see deploy/README.md "Polar plans".
+secret AA_POLAR_ACCESS_TOKEN "AA_POLAR_ACCESS_TOKEN (Polar sandbox Organization Access Token)"
+secret AA_POLAR_WEBHOOK_SECRET "AA_POLAR_WEBHOOK_SECRET (Polar webhook endpoint secret)"
 
 # ── IAM ──────────────────────────────────────────────────────────────────────
 say "IAM"
-for s in AA_DATABASE_URL AA_GEMINI_API_KEY AA_JWT_SECRET AA_ASSISTANT_LLM_API_KEY AA_AWS_ACCESS_KEY_ID AA_AWS_SECRET_ACCESS_KEY AA_INBOUND_SECRET; do
+for s in AA_DATABASE_URL AA_GEMINI_API_KEY AA_JWT_SECRET AA_ASSISTANT_LLM_API_KEY AA_AWS_ACCESS_KEY_ID AA_AWS_SECRET_ACCESS_KEY AA_INBOUND_SECRET AA_POLAR_ACCESS_TOKEN AA_POLAR_WEBHOOK_SECRET; do
   g secrets add-iam-policy-binding "$s" --member "serviceAccount:$BACKEND_SA" \
     --role roles/secretmanager.secretAccessor >/dev/null
 done

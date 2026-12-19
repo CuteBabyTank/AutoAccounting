@@ -195,6 +195,45 @@ step 1). Do these once, in order:
 
 Pay Now links use the first `FRONTEND_URL` origin as their host.
 
+## Polar plans (subscriptions)
+
+The firm plans (Pro, Max, Company, page packs) are sold through Polar. The code is inert until a token is set: an empty
+`POLAR_ACCESS_TOKEN` makes the Plans page say "Billing isn't set up yet" (trials still work) and an empty
+`POLAR_WEBHOOK_SECRET` makes `POST /api/polar/webhook` answer 503. **Create both secrets before pushing to prod; the
+deploy fails without them** (`setup-gcp.sh` creates them and prompts for the values). Do sandbox first, in order:
+
+1. **Sandbox.** `POLAR_SERVER="sandbox"` in `deploy/config.sh` (the default; `sandbox-api.polar.sh`). In the Polar
+   sandbox dashboard create an **Organization Access Token** and a **webhook endpoint** at
+   `https://<domain>/api/polar/webhook` (format: Standard Webhooks) with the events `subscription.created`,
+   `subscription.active`, `subscription.updated`, `subscription.canceled`, `subscription.uncanceled`,
+   `subscription.revoked` and `order.paid`. Polar shows the endpoint's secret once.
+2. **Secrets.** Store them in Secret Manager (use `versions add` if the secret already exists):
+   ```bash
+   printf '%s' '<token>'  | gcloud secrets create AA_POLAR_ACCESS_TOKEN  --project $PROJECT_ID --replication-policy automatic --data-file=-
+   printf '%s' '<secret>' | gcloud secrets create AA_POLAR_WEBHOOK_SECRET --project $PROJECT_ID --replication-policy automatic --data-file=-
+   gcloud secrets add-iam-policy-binding AA_POLAR_ACCESS_TOKEN  --project $PROJECT_ID \
+     --member "serviceAccount:aa-backend@$PROJECT_ID.iam.gserviceaccount.com" --role roles/secretmanager.secretAccessor
+   gcloud secrets add-iam-policy-binding AA_POLAR_WEBHOOK_SECRET --project $PROJECT_ID \
+     --member "serviceAccount:aa-backend@$PROJECT_ID.iam.gserviceaccount.com" --role roles/secretmanager.secretAccessor
+   ```
+   `cloudbuild.yaml` maps them to `POLAR_ACCESS_TOKEN` / `POLAR_WEBHOOK_SECRET` and passes `POLAR_SERVER`. Redeploy.
+3. **Products.** Inside the backend container (or any shell with the same env and the DB URL):
+   `python -m scripts.polar_setup --server sandbox --dry-run` prints the nine product bodies; then without
+   `--dry-run` creates them and writes their ids to `plans.polar_product_ids`. It refuses to run twice.
+4. **Webhook path.** The webhook must reach the backend through the public domain (the `aa-edge` Worker adds
+   `X-AA-Origin`); `ORIGIN_LOCK` refuses direct hits on the Cloud Run URL. Polar's "Send test event" should answer 200.
+5. **Test checkout** in the sandbox with Polar's test card (`4242 4242 4242 4242`, any future expiry and CVC): start a
+   trial, open Plans, subscribe, and check the plan and page meter change; try a seat add and a page pack.
+6. **Production.** Repeat 1-4 with a production-organisation token and endpoint (new secret versions), set
+   `POLAR_SERVER="production"`, redeploy, then run `python -m scripts.polar_setup --server production` once. The
+   sandbox product ids in `plans` must be cleared first (`UPDATE plans SET polar_product_ids = '{}'`), since the script
+   refuses plans that already have ids.
+7. **Flip `SELF_SERVE_SPACES="true"` last** (`deploy/config.sh`, redeploy). It opens trials and "Start your own space"
+   to everyone; until then the homepage's "Start free trial" signs people in but `/pending` has nothing to start.
+
+Pre-deploy order from the spaces branch still applies. Existing firms become `custom` (no end date) on the first start
+after deploy; review them on Platform admin → Plans.
+
 ## Assistant (hosted Qwen)
 
 On DashScope (`ASSISTANT_LLM_BASE_URL` / `ASSISTANT_LLM_MODEL` in `deploy/config.sh`, key in

@@ -125,6 +125,30 @@
      "@type": "Answer",
      "text": "It is not filed on a guess. Possible duplicates, documents not addressed to the client, VAT math that does not add up, missing dates or amounts and low-confidence reads wait in a review list with the reason, and every posted figure links back to its source document."
     }
+   },
+   {
+    "@type": "Question",
+    "name": "How long is the free trial and what does it include?",
+    "acceptedAnswer": {
+     "@type": "Answer",
+     "text": "The free trial lasts 30 days, needs no card, and includes 1,000 pages and the full product: every BIR return, the books of accounts and Casper, the AI assistant. Each person can start one trial."
+    }
+   },
+   {
+    "@type": "Question",
+    "name": "What happens when our pages run out?",
+    "acceptedAnswer": {
+     "@type": "Answer",
+     "text": "Pages refill every month on your billing date. If you run out sooner, the owner can buy a page pack of 500 pages for $5, and nothing is lost: books, returns, downloads and exports keep working while new documents wait for pages."
+    }
+   },
+   {
+    "@type": "Question",
+    "name": "Can we change or cancel our plan?",
+    "acceptedAnswer": {
+     "@type": "Answer",
+     "text": "Yes. Move between Pro and Max or between monthly and yearly, add seats on Company, or cancel from the Plans page. If a plan ends, your data stays and you can still open, download and export it; only reading new documents and Casper pause until you choose a plan."
+    }
    }
   ]
  }
@@ -134,7 +158,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="styles.css?v=bae9e66060">
+<link rel="stylesheet" href="styles.css?v=13f561cb26">
 </head>
 <body>
 <!-- Line ribbons that flow down the whole page behind every section (drawn by app.js). -->
@@ -151,6 +175,7 @@
       <li><a href="#how">How it works</a></li>
       <li><a href="#returns">BIR returns</a></li>
       <li><a href="#books">Books of accounts</a></li>
+      <li><a href="#pricing">Pricing</a></li>
     </ul>
     <div class="nav-right">
       <a href="/login" class="nav-login" data-auth="signin">Log in</a>
@@ -414,6 +439,65 @@
   </div>
 </section>
 
+<!-- ───────────── Pricing ───────────── -->
+<section class="section section--tint" id="pricing">
+  <div class="container">
+    <header class="section-head">
+      <h2>Pricing that grows with your firm.</h2>
+    </header>
+    <div class="price-toggle" role="group" aria-label="Billing period">
+      <button type="button" class="on" data-bill="month" aria-pressed="true">Monthly</button>
+      <button type="button" data-bill="year" aria-pressed="false">Yearly <span>2 months free</span></button>
+    </div>
+    <div class="price-grid">
+      <article class="price-card reveal">
+        <h3>Pro</h3>
+        <p class="price"><span data-month="$25" data-year="$250">$25</span> <small data-month="per month" data-year="per year">per month</small></p>
+        <ul>
+          <li>1 seat</li>
+          <li>2,000 pages a month</li>
+          <li>Casper, your AI assistant</li>
+          <li>Every return and book</li>
+        </ul>
+        <a href="/login?embed=1&amp;trial=1" class="btn btn-primary" data-auth="trial">Start free trial</a>
+      </article>
+      <article class="price-card reveal">
+        <h3>Max</h3>
+        <p class="price"><span data-month="$100" data-year="$1,000">$100</span> <small data-month="per month" data-year="per year">per month</small></p>
+        <ul>
+          <li>1 seat</li>
+          <li>10,000 pages a month</li>
+          <li>5&times; Casper</li>
+          <li>Every return and book</li>
+        </ul>
+        <a href="/login?embed=1&amp;trial=1" class="btn btn-primary" data-auth="trial">Start free trial</a>
+      </article>
+      <article class="price-card price-card--feature reveal">
+        <h3>Company</h3>
+        <p class="price"><span data-month="$22" data-year="$220">$22</span> <small data-month="per seat per month, Pro seats" data-year="per seat per year, Pro seats">per seat per month, Pro seats</small></p>
+        <p class="price price--alt"><span data-month="$90" data-year="$900">$90</span> <small data-month="per seat per month, Max seats" data-year="per seat per year, Max seats">per seat per month, Max seats</small></p>
+        <ul>
+          <li>From 2 seats</li>
+          <li>Each seat has its own pages and Casper</li>
+          <li>Owner, managers and employees</li>
+          <li>Mix Pro and Max seats</li>
+        </ul>
+        <a href="/login?embed=1&amp;trial=1" class="btn btn-primary" data-auth="trial">Start free trial</a>
+      </article>
+      <article class="price-card reveal">
+        <h3>Custom</h3>
+        <p class="price"><span>Let's talk</span></p>
+        <ul>
+          <li>Seats, pages and Casper set for your firm</li>
+          <li>Onboarding help</li>
+        </ul>
+        <a href="mailto:matthewfrasersim@gmail.com?subject=AutoAccounting%20custom%20plan" class="btn btn-ghost">Contact us</a>
+      </article>
+    </div>
+    <p class="price-note">The free trial lasts 30 days and includes 1,000 pages. Prices are in US dollars. Need more pages? A page pack adds 500 for $5.</p>
+  </div>
+</section>
+
 <!-- ───────────── FAQ (keep the FAQPage JSON-LD in <head> in step) ───────────── -->
 <section class="section" id="faq">
   <div class="container">
@@ -445,6 +529,18 @@
         <summary>What happens when a document is unclear?</summary>
         <p>It is not filed on a guess. Possible duplicates, documents not addressed to the client, VAT math that does not add up, missing dates or amounts and low-confidence reads wait in a review list with the reason, and every posted figure links back to its source document.</p>
       </details>
+      <details class="faq-item">
+        <summary>How long is the free trial and what does it include?</summary>
+        <p>The free trial lasts 30 days, needs no card, and includes 1,000 pages and the full product: every BIR return, the books of accounts and Casper, the AI assistant. Each person can start one trial.</p>
+      </details>
+      <details class="faq-item">
+        <summary>What happens when our pages run out?</summary>
+        <p>Pages refill every month on your billing date. If you run out sooner, the owner can buy a page pack of 500 pages for $5, and nothing is lost: books, returns, downloads and exports keep working while new documents wait for pages.</p>
+      </details>
+      <details class="faq-item">
+        <summary>Can we change or cancel our plan?</summary>
+        <p>Yes. Move between Pro and Max or between monthly and yearly, add seats on Company, or cancel from the Plans page. If a plan ends, your data stays and you can still open, download and export it; only reading new documents and Casper pause until you choose a plan.</p>
+      </details>
     </div>
   </div>
 </section>
@@ -474,7 +570,7 @@
     </div>
     <div>
       <h4>Product</h4>
-      <ul><li><a href="#how">How it works</a></li><li><a href="#returns">BIR returns</a></li><li><a href="#books">Books of accounts</a></li><li><a href="#trace">Source trail</a></li><li><a href="#faq">FAQ</a></li><li><a href="/login" data-auth="signin">Log in</a></li></ul>
+      <ul><li><a href="#how">How it works</a></li><li><a href="#returns">BIR returns</a></li><li><a href="#books">Books of accounts</a></li><li><a href="#trace">Source trail</a></li><li><a href="#pricing">Pricing</a></li><li><a href="#faq">FAQ</a></li><li><a href="/login" data-auth="signin">Log in</a></li></ul>
     </div>
     <div>
       <h4>Documentation</h4>
@@ -496,6 +592,6 @@
   </div>
 </footer>
 
-<script src="app.js?v=8a6303604c"></script>
+<script src="app.js?v=d21f51ca8c"></script>
 </body>
 </html>

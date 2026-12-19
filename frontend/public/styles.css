@@ -530,3 +530,24 @@ main, .footer { position: relative; z-index: 1; }
   .auth-modal[open], .auth-modal[open]::backdrop { animation: none; }
 }
 html.auth-open { overflow: hidden; }
+
+/* Pricing */
+.price-toggle { display: inline-flex; gap: 4px; padding: 4px; margin-bottom: 28px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line); }
+.price-toggle button { font: inherit; font-size: 14.5px; font-weight: 600; color: var(--ink-2); background: none; border: 0; border-radius: 999px; padding: 8px 18px; cursor: pointer; transition: background .2s, color .2s; }
+.price-toggle button span { font-size: 12px; font-weight: 700; color: var(--emerald); margin-left: 4px; }
+.price-toggle button.on { background: var(--emerald); color: #fff; }
+.price-toggle button.on span { color: #fff; }
+.price-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; align-items: stretch; }
+.price-card { display: flex; flex-direction: column; gap: 14px; padding: 26px 22px; border-radius: var(--radius); background: var(--card-bg); box-shadow: var(--card-shadow); border: 1px solid var(--line); }
+.price-card--feature { border-color: var(--emerald); }
+.price-card h3 { font-size: 20px; font-weight: 800; letter-spacing: -.02em; }
+.price { display: flex; flex-direction: column; font-size: 34px; font-weight: 800; letter-spacing: -.03em; line-height: 1.1; }
+.price small { font-size: 13px; font-weight: 500; letter-spacing: 0; color: var(--muted); margin-top: 4px; }
+.price--alt { font-size: 28px; }
+.price-card ul { display: grid; gap: 8px; align-content: start; flex: 1; font-size: 15px; color: var(--ink-2); }
+.price-card li { padding-left: 20px; position: relative; }
+.price-card li::before { content: ""; position: absolute; left: 2px; top: .55em; width: 8px; height: 5px; border-left: 2px solid var(--emerald); border-bottom: 2px solid var(--emerald); transform: rotate(-45deg); }
+.price-card .btn { justify-content: center; }
+.price-note { margin-top: 22px; font-size: 14.5px; color: var(--muted); max-width: 52em; }
+@media (max-width: 1000px) { .price-grid { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 560px) { .price-grid { grid-template-columns: 1fr; } }

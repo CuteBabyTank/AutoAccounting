@@ -53,6 +53,8 @@ export default function LoginPage() {
   const { user, loading: authLoading, googleLogin, devLogin, signInWith } = useAuth();
   const [config, setConfig] = useState<Config>({ dev_login: false, password_login: true, password_signup: false });
   const [embed, setEmbed] = useState(false);
+  // ?trial=1 (the homepage's "Start free trial"): after sign-in, /pending offers the trial; a person already in a space sees Plans.
+  const [trial, setTrial] = useState(false);
   const [view, setView] = useState<View>("signin");
   const [linkToken, setLinkToken] = useState("");
   const [email, setEmail] = useState("");
@@ -75,6 +77,7 @@ export default function LoginPage() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     setEmbed(params.get("embed") === "1");
+    setTrial(params.get("trial") === "1");
     const verify = params.get("verify");
     const reset = params.get("reset");
     if (verify || reset) {
@@ -93,7 +96,8 @@ export default function LoginPage() {
   /** Into the app: the whole tab, even from inside the homepage pop-up. */
   const go = (role: Parameters<typeof roleHome>[0]) => {
     // An invite link opened before signing in: go back to it (the page then offers to join).
-    const target = pendingInviteTarget() ?? roleHome(role);
+    const home = roleHome(role);
+    const target = pendingInviteTarget() ?? (trial && home === "/accounting" ? "/accounting/plans" : home);
     if (embed && window.top && window.top !== window) window.top.location.assign(target);
     else router.push(target);
   };
@@ -102,7 +106,7 @@ export default function LoginPage() {
   // emailed link is being used, which signs in by itself.
   useEffect(() => {
     if (!authLoading && user && view !== "verify" && view !== "reset") go(user.role);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- go only depends on embed, read before this matters
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- go only depends on embed and trial, read before this matters
   }, [authLoading, user]);
 
   // In the pop-up the frame is the card's height, capped at the screen by the homepage's CSS. No page background;

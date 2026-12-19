@@ -40,7 +40,7 @@
     }
     if (mode !== authMode) {
       authMode = mode;
-      authFrame.src = `/login?embed=1${mode === "signup" ? "&mode=signup" : ""}`;
+      authFrame.src = `/login?embed=1${mode === "signup" ? "&mode=signup" : ""}${mode === "trial" ? "&trial=1" : ""}`;
     }
     document.documentElement.classList.add("auth-open");
     authDialog.showModal();
@@ -102,6 +102,16 @@
     if (typeof HTMLDialogElement !== "function") return;  // very old browser: just follow the link
     e.preventDefault();
     openAuth(a.dataset.auth);
+  }));
+
+  /* ───────── Pricing: monthly / yearly ───────── */
+  $$(".price-toggle [data-bill]").forEach((btn) => btn.addEventListener("click", () => {
+    const key = btn.dataset.bill;
+    $$(".price-toggle [data-bill]").forEach((b) => {
+      b.classList.toggle("on", b === btn);
+      b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+    });
+    $$("#pricing [data-month]").forEach((el) => { el.textContent = el.dataset[key]; });
   }));
 
   /* ───────── Nav shadow on scroll ───────── */

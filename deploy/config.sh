@@ -30,3 +30,9 @@ GEMINI_THINKING_LEVEL="low"
 # (503 "not configured"); the "assistant" switch on Platform admin hides it.
 ASSISTANT_LLM_BASE_URL="https://openrouter.ai/api/v1"
 ASSISTANT_LLM_MODEL="qwen/qwen3.7-flash"
+
+# Polar (the firm's own plans). Tokens live in Secret Manager as AA_POLAR_ACCESS_TOKEN and AA_POLAR_WEBHOOK_SECRET
+# (see deploy/README.md "Polar plans"). Stay on sandbox until a test checkout works, then production.
+POLAR_SERVER="sandbox"             # sandbox | production
+# Trials and "Start your own space" for everyone. Flip to true last, once Polar is live (README "Polar plans").
+SELF_SERVE_SPACES="false"

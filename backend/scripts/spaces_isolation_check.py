@@ -106,7 +106,7 @@ async def main(base: str):
         made.append(p)
         await join(a, p, MemberRole.EMPLOYEE)
         ca = await seed_company(a, f"Iso A Co {marker}")
-        cb = await seed_company(b, f"Iso B Co {marker}")
+        await seed_company(b, f"Iso B Co {marker}")
         cp = await seed_company(p, f"Iso P Co {marker}")
         url = f"{base}/api/accounting/companies"
 

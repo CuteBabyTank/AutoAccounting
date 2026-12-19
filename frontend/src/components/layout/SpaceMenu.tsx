@@ -2,22 +2,29 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, Plus, SignOut, X } from "@phosphor-icons/react";
+import Link from "next/link";
+import { ChartBar, Check, CreditCard, Plus, SignOut, X } from "@phosphor-icons/react";
 import api from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { apiErrorMessage } from "@/lib/accounting-format";
 import { pickFallback, spaceLabel, spacesApi } from "@/lib/spaces";
 import { roleLabel } from "@/lib/roles";
 import { confirmDialog } from "@/components/ui/Dialogs";
+import UsageMeter from "@/components/plans/UsageMeter";
+import { plansApi, PLANS_PATH } from "@/lib/plans-api";
 import type { Space } from "@/types";
+import type { UsageReport } from "@/types/plans";
 
 /** The account menu: which space you are working in, a way to move between them, leave one, start your own, sign out. */
 export default function SpaceMenu({ onClose }: { onClose: () => void }) {
-  const { switchSpace, enterSpace, logout } = useAuth();
+  const { user, switchSpace, enterSpace, logout } = useAuth();
   const [spaces, setSpaces] = useState<Space[] | null>(null);
   const [selfServe, setSelfServe] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [usage, setUsage] = useState<UsageReport | null>(null);
+  // A platform-admin space has no plan: no meter, no Usage / Plans.
+  const billed = !!user && user.role !== "admin";
 
   const load = useCallback(async () => {
     try {
@@ -29,11 +36,12 @@ export default function SpaceMenu({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     load();
+    if (billed) plansApi.usage().then(setUsage).catch(() => undefined);
     api
       .get<{ self_serve_spaces?: boolean }>("/auth/config")
       .then((res) => setSelfServe(!!res.data.self_serve_spaces))
       .catch(() => undefined);
-  }, [load]);
+  }, [load, billed]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -124,6 +132,12 @@ export default function SpaceMenu({ onClose }: { onClose: () => void }) {
           </button>
         </div>
 
+        {usage?.me && (
+          <div className="mb-4 rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] px-3 py-2.5">
+            <UsageMeter pages={usage.me.pages} casper={usage.me.casper} pool={usage.pool} compact />
+          </div>
+        )}
+
         {spaces && spaces.length > 0 && (
           <ul className="mb-3 space-y-1" aria-label="Spaces">
             {spaces.map((space) => (
@@ -179,6 +193,24 @@ export default function SpaceMenu({ onClose }: { onClose: () => void }) {
             >
               <Plus size={16} /> Start your own space
             </button>
+          )}
+          {billed && (
+            <>
+              <Link
+                href="/usage"
+                onClick={onClose}
+                className="flex items-center gap-2 rounded-lg px-3 py-2 text-sm text-[var(--text-primary)] hover:bg-[var(--bg-primary)]"
+              >
+                <ChartBar size={16} /> Usage
+              </Link>
+              <Link
+                href={PLANS_PATH}
+                onClick={onClose}
+                className="flex items-center gap-2 rounded-lg px-3 py-2 text-sm text-[var(--text-primary)] hover:bg-[var(--bg-primary)]"
+              >
+                <CreditCard size={16} /> Plans
+              </Link>
+            </>
           )}
           <button
             type="button"

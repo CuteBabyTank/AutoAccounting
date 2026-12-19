@@ -223,6 +223,22 @@ async def _seat_uses(db: AsyncSession, firm_id: uuid.UUID, sub: SubView, plan: P
     return seats, end
 
 
+async def seat_usage(db: AsyncSession, firm_id: uuid.UUID,
+                     now: datetime) -> tuple[dict[uuid.UUID, SeatUse], dict[uuid.UUID, int], datetime, int]:
+    """Every seat's pages this cycle, every seat's Casper tokens a day (0 for all while lapsed), when the page cycle
+    resets, and the pool: the usage page's figures. Takes no lock."""
+    sub, plan = await load(db, firm_id)
+    pool = await _pool(db, firm_id)
+    levels = await seat_levels(db, firm_id)
+    if sub is None or plan is None:
+        _, end = cycle_window(_NO_SUB, now)
+        return {p: SeatUse(0, 0, 0) for p in levels}, {p: 0 for p in levels}, end, pool
+    seats, end = await _seat_uses(db, firm_id, sub, plan, now)
+    casper = ({p: 0 for p in levels} if lapse_reason(sub, now) is not None
+              else casper_table(sub, plan, levels, now))
+    return seats, casper, end, pool
+
+
 async def page_allowance(db: AsyncSession, firm_id: uuid.UUID, user_id: uuid.UUID) -> Allowance:
     """One person's page allowance this cycle (their seat; the owner's when they aren't a live member)."""
     now = datetime.now(timezone.utc)

@@ -79,8 +79,8 @@ export const teamApi = {
   usage: () => api.get<FirmUsage>("/team/usage").then((r) => r.data),
   members: () => api.get<Member[]>("/team/members").then((r) => r.data),
   invites: () => api.get<Invite[]>("/team/invites").then((r) => r.data),
-  invite: (email: string, role: "manager" | "employee") =>
-    api.post<Invite>("/team/invites", { email, role }).then((r) => r.data),
+  invite: (email: string, role: "manager" | "employee", seatLevel?: "pro" | "max") =>
+    api.post<Invite>("/team/invites", { email, role, ...(seatLevel ? { seat_level: seatLevel } : {}) }).then((r) => r.data),
   resendInvite: (id: string) => api.post<Invite>(`/team/invites/${seg(id)}/resend`).then((r) => r.data),
   revokeInvite: (id: string) => api.delete(`/team/invites/${seg(id)}`).then(() => undefined),
   setActive: (id: string, is_active: boolean) =>

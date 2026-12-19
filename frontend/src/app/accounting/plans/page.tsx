@@ -1,0 +1,368 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { BTN, BTN_PRIMARY, INPUT } from "@/components/work/ui";
+import { useAuth } from "@/lib/auth";
+import { apiErrorMessage } from "@/lib/accounting-format";
+import { followBillingUrl, livePolarPlan, manilaDate, OLD_PLAN_NOTICE, ownsSpace, plansApi, usd } from "@/lib/plans-api";
+import type { BillingStatus, Interval, PlanPrice, SeatLevel } from "@/types/plans";
+
+const NOT_SET_UP = "Billing isn't set up yet";
+const STATE_LABEL: Record<BillingStatus["state"], string> = { active: "Active", trial: "Trial", custom: "Custom", lapsed: "Ended" };
+// Kept across the trip to Polar and back: the Company level still to buy, and a kind switch still billing.
+const THEN_KEY = "aa:plans:then";
+const OLD_PLAN_KEY = "aa:plans:old-plan";
+const POLL_MS = 2000;
+const POLL_FOR_MS = 30_000;
+
+type PaidPlan = "pro" | "max" | "company";
+
+function snapshot(s: BillingStatus): string {
+  return JSON.stringify([s.plan_key, s.status, s.seats, s.interval, s.period_end, s.cancel_at_period_end]);
+}
+
+function readSession(key: string): string | null {
+  try {
+    return sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeSession(key: string, value: string | null) {
+  try {
+    if (value === null) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, value);
+  } catch {
+    /* storage blocked */
+  }
+}
+
+export default function PlansPage() {
+  const { user } = useAuth();
+  const owner = ownsSpace(user);
+  const [status, setStatus] = useState<BillingStatus | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [updating, setUpdating] = useState<"polling" | "slow" | null>(null);
+  const [oldPlan, setOldPlan] = useState(false);
+  const [then, setThen] = useState<{ level: SeatLevel; seats: number } | null>(null);
+  const [period, setPeriod] = useState<Interval>("month");
+  const [seats, setSeats] = useState({ pro: 2, max: 0 });
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const load = useCallback(async () => {
+    const s = await plansApi.status();
+    setStatus(s);
+    if (s.interval) setPeriod(s.interval);
+    return s;
+  }, []);
+
+  useEffect(() => {
+    let stopped = false;
+    const back = new URLSearchParams(window.location.search).has("checkout");
+    setOldPlan(readSession(OLD_PLAN_KEY) === "1");
+    try {
+      const pending = JSON.parse(readSession(THEN_KEY) ?? "null");
+      if (pending && (pending.level === "pro" || pending.level === "max") && Number.isInteger(pending.seats)) setThen(pending);
+    } catch {
+      writeSession(THEN_KEY, null);
+    }
+    load()
+      .then((first) => {
+        if (!back || stopped) return;
+        // Back from Polar: the webhook updates the plan within seconds. Poll until it changes, 30 s at most.
+        window.history.replaceState(null, "", window.location.pathname);
+        setUpdating("polling");
+        const started = Date.now();
+        const tick = async () => {
+          if (stopped) return;
+          try {
+            const next = await plansApi.status();
+            setStatus(next);
+            if (snapshot(next) !== snapshot(first)) {
+              setUpdating(null);
+              return;
+            }
+          } catch {
+            /* try again on the next tick */
+          }
+          if (Date.now() - started >= POLL_FOR_MS) setUpdating("slow");
+          else timer.current = setTimeout(tick, POLL_MS);
+        };
+        timer.current = setTimeout(tick, POLL_MS);
+      })
+      .catch((e) => setError(apiErrorMessage(e, "Couldn't load your plan")));
+    return () => {
+      stopped = true;
+      if (timer.current) clearTimeout(timer.current);
+    };
+  }, [load]);
+
+  async function run(action: () => Promise<void>, fallback: string) {
+    setError("");
+    setBusy(true);
+    try {
+      await action();
+    } catch (e) {
+      setError(apiErrorMessage(e, fallback));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const go = (url: unknown) => {
+    if (!followBillingUrl(url)) throw new Error("Billing is unavailable right now");
+  };
+
+  const checkout = (plan: PaidPlan) =>
+    run(async () => {
+      const answer = await plansApi.checkout(plan, period, plan === "company" ? seats : undefined);
+      writeSession(THEN_KEY, answer.then ? JSON.stringify(answer.then) : null);
+      go(answer.url);
+    }, "Couldn't start the checkout");
+
+  const change = (plan: PaidPlan) =>
+    run(async () => {
+      const answer = await plansApi.change(plan, period);
+      if (answer.portal) {
+        // A move between a personal plan and Company is finished in Polar; the old plan keeps billing until cancelled.
+        writeSession(OLD_PLAN_KEY, "1");
+        setOldPlan(true);
+        go(answer.portal);
+        return;
+      }
+      await load();
+    }, "Couldn't change the plan");
+
+  const addSeat = (level: SeatLevel, count = 1) =>
+    run(async () => {
+      const answer = await plansApi.addSeats(level, count);
+      if (answer.url) {
+        go(answer.url);
+        return;
+      }
+      await load();
+    }, "Couldn't add a seat");
+
+  const buyThen = () =>
+    run(async () => {
+      if (!then) return;
+      writeSession(THEN_KEY, null);
+      setThen(null);
+      const answer = await plansApi.addSeats(then.level, then.seats);
+      if (answer.url) go(answer.url);
+      else await load();
+    }, "Couldn't add the seats");
+
+  const pack = () => run(async () => go(await plansApi.pack()), "Couldn't start the checkout");
+
+  const manage = () =>
+    run(async () => {
+      writeSession(OLD_PLAN_KEY, null);
+      go(await plansApi.portal());
+    }, "Couldn't open billing");
+
+  const price = (key: string) => status?.prices?.find((p) => p.key === key);
+  const live = status ? livePolarPlan(status) : false;
+  const configured = !!status?.billing_configured;
+
+  return (
+    <div className="lp relative min-h-screen">
+      <div className="max-w-4xl p-4 sm:p-8 page-enter">
+        <h1 className="mb-6 text-2xl font-bold text-[var(--text-primary)]">Plans</h1>
+
+        {error && (
+          <div role="alert" className="mb-4 rounded-lg border border-[var(--alert-error-border)] bg-[var(--alert-error-bg)] px-3 py-2 text-sm text-[var(--alert-error-text)]">
+            {error}
+          </div>
+        )}
+        {updating === "polling" && (
+          <div role="status" className="mb-4 rounded-lg border border-[var(--border)] bg-[var(--accent-subtle)] px-3 py-2 text-sm text-[var(--text-primary)]">
+            Thanks, your plan is updating…
+          </div>
+        )}
+        {updating === "slow" && (
+          <div role="status" className="mb-4 rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] px-3 py-2 text-sm text-[var(--text-primary)]">
+            Your payment is still being confirmed. Refresh this page in a minute.
+          </div>
+        )}
+        {owner && oldPlan && (
+          <div role="status" className="mb-4 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--alert-warning-text)] bg-[var(--alert-warning-bg)] px-3 py-2 text-sm text-[var(--alert-warning-text)]">
+            <span className="mr-auto">{OLD_PLAN_NOTICE}</span>
+            <button type="button" className={BTN} disabled={busy} onClick={manage}>Manage billing</button>
+          </div>
+        )}
+
+        {status && (
+          <section className="mb-6 rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] p-5">
+            <div className="flex flex-wrap items-baseline gap-2">
+              <h2 className="text-lg font-semibold text-[var(--text-primary)]">{status.plan_name ?? "No plan"}</h2>
+              <span className="text-sm text-[var(--text-secondary)]">{STATE_LABEL[status.state]}</span>
+            </div>
+            {owner && (
+              <div className="mt-2 space-y-1 text-sm text-[var(--text-secondary)]">
+                {status.plan_key === "company" && (
+                  <p>
+                    Seats: {status.seats.pro ?? 0} Pro · {status.seats.max ?? 0} Max
+                  </p>
+                )}
+                {status.state === "trial" && status.trial_ends_at && <p>Trial ends {manilaDate(status.trial_ends_at)}</p>}
+                {status.state !== "trial" && status.period_end && (
+                  <p>
+                    {status.cancel_at_period_end ? "Ends" : "Renews"} {manilaDate(status.period_end)}
+                    {status.interval ? ` · billed ${status.interval === "year" ? "yearly" : "monthly"}` : ""}
+                  </p>
+                )}
+                {status.pending_change?.at && <p>Your plan changes on {manilaDate(status.pending_change.at)}: choose a plan.</p>}
+              </div>
+            )}
+            {owner && configured && (
+              <div className="mt-4 flex flex-wrap gap-2">
+                {then && (
+                  <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={buyThen}>
+                    Buy your {then.seats} {then.level === "max" ? "Max" : "Pro"} {then.seats === 1 ? "seat" : "seats"}
+                  </button>
+                )}
+                {live && status.plan_key === "company" && (
+                  <>
+                    <button type="button" className={BTN} disabled={busy} onClick={() => addSeat("pro")}>
+                      Add a Pro seat (<span className="aa-amount">{usd(price("company")?.seat_levels?.pro?.price_month_cents, "month")}</span>)
+                    </button>
+                    <button type="button" className={BTN} disabled={busy} onClick={() => addSeat("max")}>
+                      Add a Max seat (<span className="aa-amount">{usd(price("company")?.seat_levels?.max?.price_month_cents, "month")}</span>)
+                    </button>
+                  </>
+                )}
+                <button type="button" className={BTN} disabled={busy} onClick={pack}>
+                  Buy a page pack (<span className="aa-amount">{usd(price("pack")?.price_month_cents)}</span> for {(price("pack")?.pages ?? 500).toLocaleString("en-US")} pages)
+                </button>
+                {live && (
+                  <button type="button" className={BTN} disabled={busy} onClick={manage}>Manage billing</button>
+                )}
+              </div>
+            )}
+            {owner && !configured && <p className="mt-4 text-sm text-[var(--text-secondary)]">{NOT_SET_UP}</p>}
+            {!owner && <p className="mt-3 text-sm text-[var(--text-secondary)]">Your firm owner manages the plan.</p>}
+          </section>
+        )}
+
+        {status && owner && configured && (
+          <section>
+            <div className="mb-3 flex flex-wrap items-center gap-3">
+              <h2 className="mr-auto text-sm font-semibold text-[var(--text-primary)]">{live ? "Change plan" : "Choose a plan"}</h2>
+              <div role="radiogroup" aria-label="Billing period" className="flex rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] p-0.5">
+                {(["month", "year"] as const).map((value) => (
+                  <button
+                    key={value}
+                    type="button"
+                    role="radio"
+                    aria-checked={period === value}
+                    onClick={() => setPeriod(value)}
+                    className={`rounded-md px-3 py-1 text-sm ${period === value ? "bg-[var(--accent)] text-white" : "text-[var(--text-secondary)]"}`}
+                  >
+                    {value === "month" ? "Monthly" : "Yearly"}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-3">
+              {(["pro", "max", "company"] as const).map((key) => {
+                const p = price(key);
+                if (!p) return null;
+                const current = live && status.plan_key === key && status.interval === period;
+                return (
+                  <PlanCard
+                    key={key}
+                    plan={p}
+                    interval={period}
+                    current={current}
+                    seats={key === "company" && !live ? seats : null}
+                    onSeats={setSeats}
+                    action={current ? null : live ? `Switch to ${p.name}` : key === "company" ? "Choose Company" : `Choose ${p.name}`}
+                    disabled={busy}
+                    onChoose={() => (live ? change(key) : checkout(key))}
+                  />
+                );
+              })}
+            </div>
+          </section>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function PlanCard({
+  plan,
+  interval,
+  current,
+  seats,
+  onSeats,
+  action,
+  disabled,
+  onChoose,
+}: {
+  plan: PlanPrice;
+  interval: Interval;
+  current: boolean;
+  seats: { pro: number; max: number } | null;
+  onSeats: (s: { pro: number; max: number }) => void;
+  action: string | null;
+  disabled: boolean;
+  onChoose: () => void;
+}) {
+  const levels = plan.seat_levels ?? {};
+  const cents = (row: { price_month_cents?: number | null; price_year_cents?: number | null } | undefined) =>
+    interval === "year" ? row?.price_year_cents : row?.price_month_cents;
+  const min = plan.min_seats ?? 2;
+  const total = seats ? seats.pro + seats.max : 0;
+  return (
+    <div className={`flex flex-col rounded-xl border bg-[var(--bg-secondary)] p-4 ${current ? "border-[var(--accent)]" : "border-[var(--border)]"}`}>
+      <h3 className="text-base font-semibold text-[var(--text-primary)]">{plan.name}</h3>
+      {plan.kind === "seats" ? (
+        <div className="mt-1 space-y-0.5 text-sm text-[var(--text-secondary)]">
+          <p>
+            Pro seat <span className="aa-amount">{usd(cents(levels.pro), interval)}</span>, Max seat{" "}
+            <span className="aa-amount">{usd(cents(levels.max), interval)}</span>
+          </p>
+          <p>At least {min} seats</p>
+        </div>
+      ) : (
+        <div className="mt-1 space-y-0.5 text-sm text-[var(--text-secondary)]">
+          <p className="aa-amount text-[var(--text-primary)]">{usd(cents(plan), interval)}</p>
+          <p>{(plan.pages ?? 0).toLocaleString("en-US")} pages a month · 1 person</p>
+        </div>
+      )}
+      {seats && (
+        <div className="mt-3 flex gap-3 text-sm">
+          {(["pro", "max"] as const).map((level) => (
+            <label key={level} className="flex items-center gap-1.5 text-[var(--text-secondary)]">
+              {level === "pro" ? "Pro" : "Max"}
+              <input
+                type="number"
+                min={0}
+                max={1000}
+                value={seats[level]}
+                onChange={(e) => onSeats({ ...seats, [level]: Math.max(0, Math.min(1000, Number(e.target.value) || 0)) })}
+                className={`${INPUT} w-16`}
+                aria-label={`${level === "pro" ? "Pro" : "Max"} seats`}
+              />
+            </label>
+          ))}
+        </div>
+      )}
+      <div className="mt-auto pt-4">
+        {current ? (
+          <p className="text-sm font-medium text-[var(--accent)]">Your plan</p>
+        ) : (
+          action && (
+            <button type="button" className={BTN_PRIMARY} disabled={disabled || (!!seats && total < min)} onClick={onChoose}>
+              {action}
+            </button>
+          )
+        )}
+      </div>
+    </div>
+  );
+}

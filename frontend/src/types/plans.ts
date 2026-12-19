@@ -1,0 +1,70 @@
+/** The firm's own AutoAccounting plan (GET /api/billing/status, /usage). Prices are USD cents. */
+
+export type PlanState = "active" | "trial" | "custom" | "lapsed";
+export type SeatLevel = "pro" | "max";
+export type Interval = "month" | "year";
+
+export interface PlanPrice {
+  key: string;
+  name: string;
+  kind: "personal" | "seats" | "pack" | "custom";
+  price_month_cents: number | null;
+  price_year_cents: number | null;
+  pages: number | null;
+  casper_tokens: number | null;
+  seat_levels: Record<string, { pages?: number; casper_tokens?: number; price_month_cents?: number; price_year_cents?: number }> | null;
+  min_seats: number | null;
+  currency: "usd";
+}
+
+export interface BillingStatus {
+  plan_key: string | null;
+  plan_name: string | null;
+  state: PlanState;
+  status: string | null;
+  seats: Record<string, number>;
+  interval: Interval | null;
+  period_end: string | null;
+  trial_ends_at: string | null;
+  cancel_at_period_end: boolean;
+  pending_change: { to?: string; at?: string } | null;
+  billing_configured: boolean;
+  is_owner: boolean;
+  /** Owner only. */
+  prices?: PlanPrice[];
+}
+
+export interface PageMeter {
+  used: number;
+  limit: number;
+  pending?: number;
+  used_pct: number;
+  resets_at?: string;
+}
+
+export interface CasperMeter {
+  used_pct: number;
+  resets_at?: string;
+}
+
+export interface SeatUsage {
+  user_id: string;
+  name: string;
+  level: SeatLevel;
+  pages: PageMeter;
+  casper: CasperMeter;
+}
+
+export interface UsageReport {
+  /** null in a platform-admin space (never metered). */
+  me: { pages: PageMeter; casper: CasperMeter } | null;
+  pool?: number;
+  /** Owners and managers only. */
+  seats?: SeatUsage[];
+}
+
+/** POST /billing/checkout: Polar's URL, and for a Company buy of both levels the level still to buy. */
+export interface CheckoutAnswer {
+  url: string;
+  then?: { level: SeatLevel; seats: number };
+}

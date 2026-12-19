@@ -88,7 +88,7 @@ export async function streamChat(
     if (res.status === 401) sessionStorage.removeItem(TOKEN_KEY);
     const message = await errorText(res);
     if (res.status === 503 && message.includes("turned off for maintenance")) markFeaturesStale();
-    onEvent({ type: "error", message });
+    onEvent({ type: "error", message, status: res.status });
     return;
   }
   const reader = res.body.getReader();

@@ -15,6 +15,8 @@ import { useAuth } from "@/lib/auth";
 import { HOMEPAGE, roleLabel } from "@/lib/roles";
 import { apiErrorMessage } from "@/lib/accounting-format";
 import { spacesApi } from "@/lib/spaces";
+import api from "@/lib/api";
+import { plansApi } from "@/lib/plans-api";
 import type { MyInvite } from "@/types";
 import AppFlow from "@/components/layout/AppFlow";
 import LogoMark from "@/components/layout/LogoMark";
@@ -28,8 +30,15 @@ export default function PendingPage() {
   const [pausedIn, setPausedIn] = useState<string[]>([]);
   const [joining, setJoining] = useState("");
   const [joinError, setJoinError] = useState("");
+  const [selfServe, setSelfServe] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [trialError, setTrialError] = useState("");
 
   useEffect(() => {
+    api
+      .get<{ self_serve_spaces?: boolean }>("/auth/config")
+      .then((res) => setSelfServe(!!res.data.self_serve_spaces))
+      .catch(() => undefined);
     spacesApi.mine().then(setInvites).catch(() => setInvites([]));
     spacesApi.paused().then(setPausedIn).catch(() => setPausedIn([]));
   }, []);
@@ -43,6 +52,18 @@ export default function PendingPage() {
     } catch (e) {
       setJoinError(apiErrorMessage(e, "Couldn't join. Try again."));
       setJoining("");
+    }
+  };
+
+  const startTrial = async () => {
+    setTrialError("");
+    setStarting(true);
+    try {
+      const res = await plansApi.trial();
+      enterSpace(res.token);
+    } catch (e) {
+      setTrialError(apiErrorMessage(e, "Couldn't start your trial. Try again."));
+      setStarting(false);
     }
   };
 
@@ -186,8 +207,18 @@ export default function PendingPage() {
                   Setting up a new firm?
                 </h2>
                 <p className="mt-1 text-sm text-[var(--text-secondary)]">
-                  Drop your details and we&apos;ll set your firm up.
+                  {selfServe ? "Try it free for 30 days, or drop your details and we\u2019ll set your firm up." : <>Drop your details and we&apos;ll set your firm up.</>}
                 </p>
+                {selfServe && (
+                  <button
+                    type="button"
+                    disabled={starting}
+                    onClick={startTrial}
+                    className="mt-4 mr-2 inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[var(--accent)] text-white text-sm font-medium hover:bg-[var(--accent-hover)] transition-colors shadow-md shadow-[var(--accent)]/20 disabled:opacity-60"
+                  >
+                    {starting ? "Starting..." : "Start your free trial"}
+                  </button>
+                )}
                 <a
                   href={gmailHref}
                   target="_blank"
@@ -199,6 +230,7 @@ export default function PendingPage() {
                 <p className="mt-3 text-[11px] text-[var(--text-tertiary)]">
                   Opens a Gmail compose window addressed to our support team.
                 </p>
+                {trialError && <p role="alert" className="mt-2 text-sm text-[var(--alert-error-text)]">{trialError}</p>}
               </div>
             </div>
           </div>

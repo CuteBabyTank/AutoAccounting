@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { ArrowUp, CaretRight, ClockCounterClockwise, LockSimple, PencilSimple, Plus, Question, SidebarSimple, Stop, Warning } from "@phosphor-icons/react";
 import CasperHelp from "@/components/assistant/CasperHelp";
@@ -11,6 +12,8 @@ import BotMascot from "@/components/assistant/BotMascot";
 import CasperLauncher from "@/components/assistant/CasperLauncher";
 import type { CasperNotice, CasperOutcome } from "@/components/assistant/casper-lines";
 import ThinkingTrail from "@/components/assistant/ThinkingTrail";
+import { casperReset, casperResting, MeterRow } from "@/components/plans/UsageMeter";
+import { ownsSpace, PLANS_PATH } from "@/lib/plans-api";
 import useBotMascotState from "@/components/assistant/useBotMascotState";
 import { SearchRow } from "@/components/search/SearchResults";
 import { assistantInfo, attachmentError, ATTACHMENT_ACCEPT, modelLabel, streamChat } from "@/lib/assistant-api";
@@ -302,7 +305,7 @@ export default function AssistantDock() {
           succeeded = false;
           outcome = "error";
           resetMascot();
-          update(reply.id, (m) => ({ ...m, text: e.message, error: true, pending: false, doneAt: Date.now() }));
+          update(reply.id, (m) => ({ ...m, text: e.message, error: true, lapsed: e.status === 402, pending: false, doneAt: Date.now() }));
         }
       };
       try {
@@ -314,6 +317,7 @@ export default function AssistantDock() {
           m.pending ? { ...m, pending: false, doneAt: Date.now(), text: m.text || "Stopped.", error: !m.text } : m,
         );
         setBusy(false);
+        assistantInfo().then(setInfo).catch(() => undefined);  // the Casper meter after this turn
         const notify = !openRef.current && !ctrl.signal.aborted;
         finishMascot(succeeded && !ctrl.signal.aborted, notify ? 8200 : 2500);
         if (notify) setCasperNotice({ id: reply.id, kind: outcome });
@@ -465,7 +469,15 @@ export default function AssistantDock() {
                       {m.pending ? null : m.error ? (
                         <p className="flex items-start gap-2 text-[14.5px] leading-relaxed text-[var(--alert-error-text)]">
                           <Warning size={16} className="mt-1 shrink-0" />
-                          {m.text}
+                          <span>
+                            {m.text}
+                            {m.lapsed && ownsSpace(user) && (
+                              <>
+                                {" "}
+                                <Link href={PLANS_PATH} className="font-medium underline underline-offset-2">Choose a plan</Link>
+                              </>
+                            )}
+                          </span>
                         </p>
                       ) : m.clarification ? (
                         <div className="border-l-2 border-[var(--accent)] pl-3">
@@ -560,6 +572,15 @@ export default function AssistantDock() {
               </li>)}
             </ul>}
             {fileError && <p role="alert" className="px-4 pt-2 text-xs text-[var(--alert-error-text)]">{fileError}</p>}
+            {info?.meter?.warn && (
+              <div className="px-4 pt-2.5">
+                {info.meter.used_pct >= 100 ? (
+                  <p className="text-xs font-medium text-[var(--alert-error-text)]">{casperResting(info.meter.resets_at)}</p>
+                ) : (
+                  <MeterRow label="Casper today" pct={info.meter.used_pct} note={casperReset(info.meter.resets_at)} compact />
+                )}
+              </div>
+            )}
             <p className="px-4 pt-2 text-[11px] text-[var(--text-tertiary)]">
               {temporaryChat || files.length ? "Temporary chat. Files and this chat aren't saved in the app. Reattach files for follow-up questions. Changes are off."
                 : "XLSX, PDF, JPG or HEIC. 5 MB total. Files aren't saved in the app."}

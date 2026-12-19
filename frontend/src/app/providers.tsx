@@ -7,6 +7,7 @@ import { useEffect, useState, ReactNode } from "react";
 import Sidebar from "@/components/layout/Sidebar";
 import AppFlow from "@/components/layout/AppFlow";
 import AssistantDock from "@/components/assistant/AssistantDock";
+import PlanBanner from "@/components/plans/PlanBanner";
 import { DialogHost } from "@/components/ui/Dialogs";
 import { isPublicPath, canAccess, roleHome } from "@/lib/roles";
 import { FeatureOff, FeaturesProvider, useFeatures, type FeatureKey } from "@/lib/features";
@@ -83,6 +84,7 @@ function AuthGate({ children }: { children: ReactNode }) {
       <main className="lp flex-1 min-w-0 overflow-y-auto pt-14 md:pt-0">
         <div className="relative min-h-full">
           <AppFlow />
+          <PlanBanner />
           {content}
         </div>
       </main>

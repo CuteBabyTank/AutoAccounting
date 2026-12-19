@@ -30,14 +30,15 @@ from app.config import settings
 from app.database import async_session
 from app.dependencies import get_current_user, get_db
 from app.edge import client_ip
-from app.models.accounting import AASubscription
+from app.models.accounting import AAAssistantUsage, AASubscription
 from app.models.plans import Plan, PolarEvent
 from app.models.user import User, UserRole
-from app.routers.accounting_scope import scope_for
+from app.routers.accounting_scope import MANAGER_ROLES, scope_for
 from app.routers.spaces import open_own_space
 from app.schemas.auth import TokenResponse
 from app.services import memberships
 from app.services.accounting import audit
+from app.services.accounting.assistant import usage as casper_usage
 from app.services.plans import allowance, trials
 from app.services.plans.compute import plan_state
 from app.services.polar import apply as polar_apply
@@ -403,6 +404,70 @@ async def status(user: User = Depends(get_current_user), db: AsyncSession = Depe
              "seat_levels": p.seat_levels, "min_seats": p.min_seats, "currency": "usd"}
             for p in sorted(plans.values(), key=lambda p: p.sort) if p.archived_at is None and (p.public or
                                                                                             p.key == "pack")]
+    return out
+
+
+# --- Usage --------------------------------------------------------------------------------------------------------
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def used_pct(used: int, limit: int) -> int:
+    """Percent of a limit used, rounded half up, 0-100; a limit of 0 reads as used up."""
+    if limit <= 0:
+        return 100
+    return min(100, (200 * max(0, used) + limit) // (2 * limit))
+
+
+async def _casper_used(db: AsyncSession, firm: uuid.UUID, day) -> dict[uuid.UUID, int]:
+    """Each person's Casper tokens today in this firm (prompt + completion, cached input included in prompt)."""
+    rows = (await db.execute(select(
+        AAAssistantUsage.user_id,
+        func.coalesce(func.sum(AAAssistantUsage.prompt_tokens + AAAssistantUsage.completion_tokens), 0),
+    ).where(AAAssistantUsage.enterprise_id == firm, AAAssistantUsage.day == day)
+        .group_by(AAAssistantUsage.user_id))).all()
+    return {r[0]: int(r[1] or 0) for r in rows}
+
+
+async def _names(db: AsyncSession, ids: list[uuid.UUID]) -> dict[uuid.UUID, str]:
+    """Display names for people already known to be this firm's seats (`allowance.seat_levels`)."""
+    if not ids:
+        return {}
+    rows = (await db.execute(select(User.id, User.nickname, User.email).where(User.id.in_(ids)))).all()
+    return {r[0]: (r[1] or (r[2] or "").split("@")[0] or "Someone") for r in rows}
+
+
+@router.get("/usage")
+async def usage(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """The caller's pages this cycle and Casper today, the firm's page-pack pool, and for owners / managers every
+    seat. A platform-admin space is never metered (`{"me": null}`)."""
+    firm = scope_for(user)
+    if not allowance.billed(await db.get(User, firm)):
+        return {"me": None}
+    now = _now()
+    seats, casper, end, pool = await allowance.seat_usage(db, firm, now)
+    tokens = await _casper_used(db, firm, now.astimezone(casper_usage.MANILA).date())
+    mine = allowance.seat_of(user.id, firm, seats)
+    page = seats[mine]
+    out: dict = {
+        "me": {
+            "pages": {"used": page.used, "limit": page.limit, "pending": page.pending,
+                      "used_pct": used_pct(page.used, page.limit),
+                      "resets_at": end.astimezone(casper_usage.MANILA).isoformat()},
+            "casper": {"used_pct": used_pct(tokens.get(user.id, 0), casper.get(mine, 0)),
+                       "resets_at": casper_usage.next_midnight(now).isoformat()},
+        },
+        "pool": pool,
+    }
+    if user.role in MANAGER_ROLES:
+        levels = await allowance.seat_levels(db, firm)
+        names = await _names(db, list(seats))
+        out["seats"] = [
+            {"user_id": str(p), "name": names.get(p, "Someone"), "level": levels.get(p, "pro"),
+             "pages": {"used": s.used, "limit": s.limit, "used_pct": used_pct(s.used, s.limit)},
+             "casper": {"used_pct": used_pct(tokens.get(p, 0), casper.get(p, 0))}}
+            for p, s in seats.items()]
     return out
 
 

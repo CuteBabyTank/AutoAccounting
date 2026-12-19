@@ -36,6 +36,7 @@ export function canAccess(role: UserRole | undefined, pathname: string): boolean
   if (pathname.startsWith("/admin")) return role === "admin";
   if (pathname.startsWith("/team")) return role === "admin" || role === "enterprise" || role === "manager";
   if (pathname.startsWith("/accounting")) return FIRM_ROLES.includes(role);
+  if (pathname === "/usage") return FIRM_ROLES.includes(role);
   if (pathname.startsWith("/pending")) return role === "unverified";
   return false;
 }

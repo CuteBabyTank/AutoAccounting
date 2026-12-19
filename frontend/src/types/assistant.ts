@@ -33,7 +33,7 @@ export type AssistantEvent =
       /** One-tap answers when it ends by asking something: "Yes", or the companies to choose from. */
       replies?: string[];
     }
-  | { type: "error"; message: string; usage?: AssistantUsage }
+  | { type: "error"; message: string; usage?: AssistantUsage; /** HTTP status when the chat was refused before it began. */ status?: number }
   /** Casper proposes one change; nothing happens until the person presses Confirm. */
   | { type: "proposal"; action: AssistantAction };
 
@@ -81,6 +81,8 @@ export interface AssistantMessage {
   clarification?: boolean;
   replies?: string[];
   error?: boolean;
+  /** The space's plan has ended (a 402): no Casper until a plan is chosen. */
+  lapsed?: boolean;
   pending?: boolean;
   /** Casper asking whether a question is about the company open on screen (answered with one click). */
   ask?: { companyId: string; companyName: string; question: string; answered?: "yes" | "no" | "other" };
@@ -98,4 +100,6 @@ export interface AssistantInfo {
   caps?: { user: number; firm: number };
   /** Whether this person may turn on write mode; `reason` says why not. */
   write?: { allowed: boolean; reason: string };
+  /** Today's Casper use against this person's cap; `warn` from 80%. */
+  meter?: { used_pct: number; resets_at: string; warn: boolean };
 }

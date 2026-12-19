@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 
 import httpx
 from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.engine import make_url
 
 from app.auth.jwt import create_access_token
 from app.config import settings
@@ -29,6 +30,7 @@ from app.models.user import User, UserRole
 from app.services import invites, memberships
 
 ALLOWED_HOSTS = {"localhost", "127.0.0.1", "backend"}
+DB_HOSTS = {"db", "localhost", "127.0.0.1", "host.docker.internal"}
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126 Safari/537.36"}
 
 
@@ -38,6 +40,9 @@ def refuse_unless_safe(base: str) -> None:
     host = urlparse(base).hostname
     if host not in ALLOWED_HOSTS:
         sys.exit(f"Refusing to run: base URL host {host!r} is not one of {sorted(ALLOWED_HOSTS)}.")
+    db_host = make_url(settings.database_url).host
+    if db_host not in DB_HOSTS:
+        sys.exit(f"Refusing to run: database host {db_host!r} is not one of {sorted(DB_HOSTS)}.")
 
 
 def headers(user: uuid.UUID, ws: uuid.UUID | str) -> dict:
@@ -133,7 +138,8 @@ async def main(base: str):
             ok("garbage ws gets 403 space_gone",
                r.status_code == 403 and r.json()["detail"]["code"] == "space_gone", (r.status_code, r.text[:120]))
             r = await c.get(url, headers=headers(p, uuid.uuid4()))
-            ok("random ws gets 403 space_gone", r.status_code == 403, r.status_code)
+            ok("random ws gets 403 space_gone",
+               r.status_code == 403 and r.json()["detail"]["code"] == "space_gone", (r.status_code, r.text[:120]))
 
             # An invite for P into B, opened by A's owner: refused as the wrong account (no email involved).
             raw, digest = invites.new_token()

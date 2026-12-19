@@ -142,13 +142,23 @@ def apply_state(row: AASubscription, sub_id: str, fresh: dict, product: Product,
     one; else it changes nothing (an old plan still billing, its scheduled cancel, its end, a losing parallel
     checkout). The row's own fields are then derived from what is followed (`derive`)."""
     state = {k: dict(v) for k, v in (row.polar_state or {}).items() if isinstance(v, dict)}
+    first = not state  # nothing followed before this event: this subscription sets the page cycle
     key = next((k for k, v in state.items() if v.get("id") == sub_id), None)
+    if key is None:
+        # A row that names the subscription in its ids but has no state for it (written before `polar_state`, or
+        # by hand) still follows it: seed the entry from Polar's state.
+        key = next((k for k, v in (row.polar_subscription_ids or {}).items() if v == sub_id and k not in state), None)
+        if key is not None:
+            state[key] = _entry(sub_id, fresh, product, status, _EPOCH, {})
     if key is not None:
         if modified <= _when(state[key], "modified_at"):
             return "stale"
         if key != product.key:  # the same subscription moved to another product kind
-            state.pop(key)
-            for k in _conflicts(state, product.key):
+            others = [k for k in _conflicts(state, product.key) if k != key]
+            if others:
+                logger.warning("polar.replaced firm=%s dropped=%s by=%s", row.enterprise_id,
+                               ",".join(state[k]["id"] for k in others), sub_id)
+            for k in [key, *others]:
                 state.pop(k)
     else:
         if status == "lapsed":
@@ -159,8 +169,9 @@ def apply_state(row: AASubscription, sub_id: str, fresh: dict, product: Product,
             newest = max(_when(v, "created_at") for v in state.values())
             if status != "active" or created is None or created <= newest:
                 return "superseded"
+            logger.warning("polar.replaced firm=%s dropped=%s by=%s", row.enterprise_id,
+                           ",".join(state[k]["id"] for k in conflicts), sub_id)
             for k in conflicts:
-                logger.warning("polar.replaced firm=%s key=%s by=%s", row.enterprise_id, k, sub_id)
                 state.pop(k)
     if status == "lapsed":
         state.pop(product.key, None)
@@ -168,30 +179,37 @@ def apply_state(row: AASubscription, sub_id: str, fresh: dict, product: Product,
         was_custom = row.status == "custom" or row.plan_key == "custom"
         if was_custom and row.custom_limits and not row.pending_change:
             row.pending_change = compute.pending_change(product.plan_key, now)
-        start, end = parse_time(fresh.get("current_period_start")), parse_time(fresh.get("current_period_end"))
-        created = parse_time(fresh.get("created_at")) or parse_time(fresh.get("started_at")) or start or modified
-        previous = state.get(product.key) or {}
-        state[product.key] = {
-            "id": sub_id, "plan_key": product.plan_key, "interval": product.interval, "status": status,
-            "seats": _seats(fresh), "period_start": start.isoformat() if start else None,
-            "period_end": end.isoformat() if end else None,
-            "cancel_at_period_end": bool(fresh.get("cancel_at_period_end")),
-            "created_at": previous.get("created_at") or created.isoformat(), "modified_at": modified.isoformat(),
-        }
+        state[product.key] = _entry(sub_id, fresh, product, status, modified, state.get(product.key) or {})
         if isinstance(fresh.get("customer_id"), str):
             row.polar_customer_id = fresh["customer_id"][:100]
     row.polar_state = state
-    derive(row)
+    derive(row, first)
     if row.updated_from_event_at is None or modified > row.updated_from_event_at:
         row.updated_from_event_at = modified
     return "applied"
 
 
-def derive(row: AASubscription) -> None:
+def _entry(sub_id: str, fresh: dict, product: Product, status: str, modified: datetime, previous: dict) -> dict:
+    start, end = parse_time(fresh.get("current_period_start")), parse_time(fresh.get("current_period_end"))
+    created = parse_time(fresh.get("created_at")) or parse_time(fresh.get("started_at")) or start or modified
+    return {
+        "id": sub_id, "plan_key": product.plan_key, "interval": product.interval, "status": status,
+        "seats": _seats(fresh), "period_start": start.isoformat() if start else None,
+        "period_end": end.isoformat() if end else None,
+        "cancel_at_period_end": bool(fresh.get("cancel_at_period_end")),
+        "created_at": previous.get("created_at") or created.isoformat(), "modified_at": modified.isoformat(),
+        "anchor": bool(previous.get("anchor")),
+    }
+
+
+def derive(row: AASubscription, first: bool = False) -> None:
     """The row's plan, status, period and seats from the followed subscriptions: the best status (active > past_due
-    > canceled), and the period of the first-bought one while it lives (then the next earliest), so buying or
-    cancelling another seat level never moves the page cycle; when all are cancelled, the latest period end. Nothing
-    followed = lapsed."""
+    > canceled) and seats per level. The page cycle belongs to the subscription that was followed first (`anchor`):
+    its Polar period is the row's while it lives, and `cycle_anchor` is set from it only then. When it ends while
+    another level lives, nothing takes its place: the period start is cleared and `compute.cycle_window` keeps
+    stepping monthly from the unchanged `cycle_anchor` (no free refill), so buying or cancelling another seat level
+    never moves the cycle. When everything followed is cancelled, the latest period end decides when the plan stops
+    (`compute.lapse_reason`). Nothing followed = lapsed."""
     state = row.polar_state or {}
     row.polar_subscription_ids = {k: v["id"] for k, v in state.items()}
     if not state:
@@ -199,20 +217,29 @@ def derive(row: AASubscription) -> None:
         row.cancel_at_period_end = False
         return
     entries = list(state.values())
-    anchor = min(entries, key=lambda v: (_when(v, "created_at"), v["id"]))
-    row.plan_key = anchor["plan_key"]
-    row.interval = anchor["interval"]
+    earliest = min(entries, key=lambda v: (_when(v, "created_at"), v["id"]))
+    anchor = next((v for v in entries if v.get("anchor")), None)
+    if anchor is None and first:
+        anchor = earliest
+        anchor["anchor"] = True
+    lead = anchor or earliest
+    row.plan_key = lead["plan_key"]
+    row.interval = lead["interval"]
     row.status = max((v["status"] for v in entries), key=lambda s: _RANK.get(s, 0))
     row.cancel_at_period_end = all(v.get("cancel_at_period_end") for v in entries)
-    start = parse_time(anchor.get("period_start"))
     ends = [e for e in (parse_time(v.get("period_end")) for v in entries) if e is not None]
-    row.current_period_start = start
-    # The page cycle runs on the anchor's period. Only when everything followed is cancelled does the end decide
-    # when the plan stops (`compute.lapse_reason`), and then the latest one counts.
-    row.current_period_end = (max(ends) if ends else None) if row.status == "canceled" else \
-        parse_time(anchor.get("period_end"))
-    if start is not None:
-        row.cycle_anchor = start  # yearly plans reset monthly from here (compute.cycle_window)
+    latest = max(ends) if ends else None
+    if anchor is not None:
+        start = parse_time(anchor.get("period_start"))
+        row.current_period_start = start
+        row.current_period_end = latest if row.status == "canceled" else parse_time(anchor.get("period_end"))
+        if first and start is not None:
+            row.cycle_anchor = start  # yearly plans (and a later lost anchor) step monthly from here
+    else:
+        row.current_period_start = None
+        row.current_period_end = latest
+        if row.cycle_anchor is None:
+            row.cycle_anchor = parse_time(earliest.get("period_start"))
     if "personal" in state:
         row.seats = {"pro": 1}
     else:

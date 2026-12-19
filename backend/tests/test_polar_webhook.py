@@ -460,15 +460,63 @@ async def test_cancelling_the_max_level_never_ends_an_active_pro_level(bound):
     assert compute.cycle_window(view(r), mid) == before
 
 
-async def test_the_cycle_reanchors_on_the_next_level_when_the_first_ends(bound):
+async def test_the_first_levels_end_keeps_the_page_cycle(bound):
+    """Pro (Dec 19) + Max (Dec 29); Pro ends Jan 19: the cycle keeps stepping from Dec 19, no free refill."""
     db = FakeDb(owner(), sub_row())
-    later = NOW + timedelta(days=10)
+    dec29, jan19 = NOW + timedelta(days=10), NOW + timedelta(days=31)
     await polar_apply.handle(db, sub_event(sid="sub_p"), mock_client({"sub_p": polar_sub("sub_p", "prod_cp_m")}), NOW)
-    mx = {"sub_m": polar_sub("sub_m", "prod_cm_m", created=later, start=later, modified=later)}
-    await polar_apply.handle(db, sub_event(sid="sub_m"), mock_client(mx), later)
-    gone = {"sub_p": polar_sub("sub_p", "prod_cp_m", status="canceled", modified=later + timedelta(hours=1))}
-    await polar_apply.handle(db, sub_event("subscription.revoked", "sub_p"), mock_client(gone), later)
-    assert db.row.current_period_start == later and db.row.seats == {"max": 1}
+    mx = {"sub_m": polar_sub("sub_m", "prod_cm_m", created=dec29, start=dec29, modified=dec29)}
+    await polar_apply.handle(db, sub_event(sid="sub_m"), mock_client(mx), dec29)
+    gone = {"sub_p": polar_sub("sub_p", "prod_cp_m", status="canceled", modified=jan19)}
+    await polar_apply.handle(db, sub_event("subscription.revoked", "sub_p"), mock_client(gone), jan19)
+    r = db.row
+    assert r.seats == {"max": 1} and r.status == "active" and r.cycle_anchor == NOW
+    assert compute.cycle_window(view(r), jan19 + timedelta(days=1)) == (jan19, NOW + timedelta(days=62))
+
+
+async def test_a_renewed_first_level_ending_mid_cycle_keeps_that_cycle(bound):
+    db = FakeDb(owner(), sub_row())
+    dec29, jan19 = NOW + timedelta(days=10), NOW + timedelta(days=31)
+    await polar_apply.handle(db, sub_event(sid="sub_p"), mock_client({"sub_p": polar_sub("sub_p", "prod_cp_m")}), NOW)
+    mx = {"sub_m": polar_sub("sub_m", "prod_cm_m", created=dec29, start=dec29, modified=dec29)}
+    await polar_apply.handle(db, sub_event(sid="sub_m"), mock_client(mx), dec29)
+    renewed = {"sub_p": polar_sub("sub_p", "prod_cp_m", start=jan19, modified=jan19)}
+    await polar_apply.handle(db, sub_event(sid="sub_p"), mock_client(renewed), jan19)
+    jan20 = jan19 + timedelta(days=1)
+    before = compute.cycle_window(view(db.row), jan20)
+    assert before == (jan19, NOW + timedelta(days=62))
+    jan25 = jan19 + timedelta(days=6)
+    gone = {"sub_p": polar_sub("sub_p", "prod_cp_m", status="canceled", start=jan19, modified=jan25)}
+    await polar_apply.handle(db, sub_event("subscription.revoked", "sub_p"), mock_client(gone), jan25)
+    assert compute.cycle_window(view(db.row), jan25 + timedelta(days=1))[0] == before[0]
+
+
+async def test_a_row_with_ids_but_no_state_still_follows_its_subscription(bound):
+    db = FakeDb(owner(), sub_row(plan_key="pro", status="active", polar_subscription_ids={"personal": "sub_x"}))
+    gone = {"sub_x": polar_sub("sub_x", "prod_pro_m", status="canceled", modified=NOW)}
+    assert await polar_apply.handle(db, sub_event("subscription.revoked", "sub_x"), mock_client(gone), NOW) \
+        == "applied"
+    assert db.row.status == "lapsed" and db.row.polar_subscription_ids == {}
+
+
+async def test_dropped_subscriptions_are_logged_by_id(bound, caplog):
+    db = await company_firm()
+    newer = {"sub_new": polar_sub("sub_new", "prod_max_m", created=NOW + timedelta(days=1),
+                                  modified=NOW + timedelta(days=1))}
+    with caplog.at_level("WARNING", logger="app.services.polar.apply"):
+        await polar_apply.handle(db, sub_event(sid="sub_new"), mock_client(newer), NOW)
+    assert f"polar.replaced firm={FIRM} dropped=sub_p by=sub_new" in caplog.text
+
+
+async def test_a_level_moved_to_a_personal_product_logs_what_it_dropped(bound, caplog):
+    db = await company_firm()
+    mx = {"sub_m": polar_sub("sub_m", "prod_cm_m", created=NOW + timedelta(days=1), modified=NOW)}
+    await polar_apply.handle(db, sub_event(sid="sub_m"), mock_client(mx), NOW)
+    moved = {"sub_p": polar_sub("sub_p", "prod_pro_m", modified=NOW + timedelta(days=2))}
+    with caplog.at_level("WARNING", logger="app.services.polar.apply"):
+        await polar_apply.handle(db, sub_event(sid="sub_p"), mock_client(moved), NOW)
+    assert f"polar.replaced firm={FIRM} dropped=sub_m by=sub_p" in caplog.text
+    assert db.row.polar_subscription_ids == {"personal": "sub_p"} and db.row.plan_key == "pro"
 
 
 async def test_all_levels_cancelled_run_to_the_latest_end(bound):

@@ -18,7 +18,7 @@ from app.config import settings, validate_secrets_at_startup
 from app.database import DB_POOLER, engine
 from app.edge import client_ip, origin_allowed
 from app.logging_config import setup_logging
-from app.routers import accounting, admin, auth, features, inbound, invites, pay_public, spaces, team
+from app.routers import accounting, admin, auth, billing, features, inbound, invites, pay_public, spaces, team
 from app.services.accounting import pipeline
 from app.services.accounting.extract import builder as extract_builder
 from app.services.accounting.extract import runner as extract_runner
@@ -316,6 +316,8 @@ app.include_router(spaces.router, prefix="/api/auth", tags=["spaces"])
 # Maintenance switches (services/features.py): a feature the platform admin turned off answers 503.
 app.include_router(team.router, prefix="/api/team", tags=["team"], dependencies=[Depends(feature_gate)])
 app.include_router(admin.router, prefix="/api/admin", tags=["admin"])
+# The firm's own plan (trials; Polar later): signed in, any role, outside the accounting feature gate.
+app.include_router(billing.router, prefix="/api/billing", tags=["billing"])
 # Invitee side of team invites: no firm context yet, so no feature gate (the team side lives under /api/team).
 app.include_router(invites.router, prefix="/api/invites", tags=["invites"])
 app.include_router(features.router, prefix="/api/features", tags=["features"])

@@ -241,7 +241,8 @@ async def demote_to_employee(
 # --- Invites ------------------------------------------------------------------------------------------------------
 
 def _invite_out(row, *, sent: bool, raw: str) -> dict:
-    out = {"id": str(row.id), "email": row.email, "role": row.role.value, "expires_at": row.expires_at, "sent": sent}
+    out = {"id": str(row.id), "email": row.email, "role": row.role.value, "seat_level": row.seat_level,
+           "expires_at": row.expires_at, "sent": sent}
     if not sent and settings.environment == "development":
         out["link"] = invites.invite_link(raw)  # dev without email: the owner copies the link
     return out
@@ -272,7 +273,7 @@ async def create_invite(
         raise HTTPException(status_code=403, detail="Managers can invite employees only.")
     invites.require_sendable(ctx.enterprise)
     row, raw = await invites.create_invite(db, firm=ctx.enterprise, caller=ctx.caller, email=req.email, role=role,
-                                           now=datetime.now(timezone.utc))
+                                           now=datetime.now(timezone.utc), seat_level=req.seat_level)
     await db.commit()
     return _invite_out(row, sent=await _send(row, raw, ctx), raw=raw)
 

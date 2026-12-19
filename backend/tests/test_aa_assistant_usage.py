@@ -19,6 +19,16 @@ def defaults(monkeypatch):
     monkeypatch.setattr(loop, "MAX_STEPS", 5)
     monkeypatch.setattr(loop, "MAX_CALLS_PER_STEP", 3)
     monkeypatch.setattr(loop, "OBSERVATION_CHARS", 6000)
+    settings_caps(monkeypatch)
+
+
+def settings_caps(monkeypatch):
+    """Router tests here exercise the daily counters, not plans: caps read like an admin space's settings caps."""
+    from app.services.accounting.assistant import usage
+
+    async def caps(db, ent, user_id):
+        return usage.Caps(settings.assistant_firm_daily_tokens, settings.assistant_user_daily_tokens, plan=False)
+    monkeypatch.setattr(usage, "caps", caps)
 
 
 def transport(monkeypatch, handle):

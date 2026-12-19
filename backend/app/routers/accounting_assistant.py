@@ -22,6 +22,7 @@ from app.routers.accounting_scope import MANAGER_ROLES, scope_for
 from app.services.accounting.assistant import actions, loop, tools, usage
 from app.services.accounting.assistant import attachments as attachment_service, guard
 from app.services.accounting import qwen_reader
+from app.services.plans import allowance
 from app.schemas.accounting_assistant import ActionOut
 
 logger = logging.getLogger("assistant")
@@ -82,11 +83,13 @@ async def assistant_info(user: User = Depends(get_current_user), db: AsyncSessio
     ent = scope_for(user)
     day = usage.today()
     totals = await usage.daily(db, ent, user.id, day)
+    caps = await usage.caps(db, ent, user.id)
+    meter = usage.meter(usage.token_total(totals["user"]), caps)
     if user.role not in MANAGER_ROLES:
         totals.pop("firm")
     base = settings.assistant_llm_base_url.strip()
     return {"day": day, "usage": totals, "write": await actions.permission(db, user),
-            "caps": {"firm": settings.assistant_firm_daily_tokens, "user": settings.assistant_user_daily_tokens},
+            "caps": {"firm": caps.firm, "user": caps.user}, "meter": meter,
             "model": settings.assistant_llm_model, "provider": settings.assistant_llm_provider,
             "ready": bool(base), "local": any(h in base for h in ("localhost", "127.0.0.1", "host.docker.internal"))}
 
@@ -100,9 +103,11 @@ async def assistant_chat(body: ChatIn, user: User = Depends(get_current_user), d
     if usage.platform.limited(day):
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "The assistant is resting for today.",
                             headers={"Retry-After": str(usage.seconds_to_midnight())})
+    caps = await usage.caps(db, ent, user.id)
+    if caps.lapse is not None:
+        raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, allowance.lapsed_copy(caps.lapse))
     totals = await usage.daily(db, ent, user.id, day)
-    reason = usage.cap_reason(usage.token_total(totals["firm"]), usage.token_total(totals["user"]),
-                              settings.assistant_firm_daily_tokens, settings.assistant_user_daily_tokens)
+    reason = caps.reason(usage.token_total(totals["firm"]), usage.token_total(totals["user"]))
     if reason:
         raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS, usage.CAP_MESSAGES[reason],
                             headers={"Retry-After": str(usage.seconds_to_midnight())})

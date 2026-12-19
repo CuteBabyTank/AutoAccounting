@@ -33,7 +33,7 @@ from app.models.membership import Membership
 from app.models.plans import Plan
 from app.models.user import User, UserRole
 from app.services.plans.compute import (
-    PlanView, SeatUse, SubView, _old_custom_applies, admission_ok, cycle_window, lapse_reason, plan_state,
+    PlanView, SeatUse, SubView, old_custom_applies, admission_ok, cycle_window, lapse_reason, plan_state,
     seat_capacity, seat_limits, split_debit,
 )
 
@@ -112,13 +112,14 @@ async def load(db: AsyncSession, firm_id: uuid.UUID) -> tuple[SubView | None, Pl
     return sub, _plan_view(plan)
 
 
-def _lapse(sub: SubView | None, firm_id: uuid.UUID, now: datetime) -> str | None:
+def lapse(sub: SubView | None, firm_id: uuid.UUID, now: datetime) -> str | None:
+    """`lapse_reason`, logging a firm with no subscription row (treated as lapsed)."""
     if sub is None:
         logger.warning("plans.no_subscription firm=%s", firm_id)
     return lapse_reason(sub, now)
 
 
-async def _seat_levels(db: AsyncSession, firm_id: uuid.UUID) -> dict[uuid.UUID, str]:
+async def seat_levels(db: AsyncSession, firm_id: uuid.UUID) -> dict[uuid.UUID, str]:
     """Every live person of the firm with their seat level: the owner first, then live memberships (removed_at IS
     NULL, inactive ones included: they hold a seat) oldest first."""
     rows = (await db.execute(select(Membership.user_id, Membership.seat_level).where(
@@ -130,22 +131,33 @@ async def _seat_levels(db: AsyncSession, firm_id: uuid.UUID) -> dict[uuid.UUID, 
     return levels
 
 
-def seat_table(sub: SubView, plan: PlanView, levels: dict[uuid.UUID, str], now: datetime) -> dict[uuid.UUID, int]:
-    """Each person's page limit. `levels` is in seat order (owner first, then members oldest first); per level only
-    the first `seat_capacity` people get the level's limit, the rest 0. Personal and Custom plans (and the notice
-    after leaving Custom) have one kind of seat, so levels don't matter there."""
+def seat_limit_table(sub: SubView, plan: PlanView, levels: dict[uuid.UUID, str],
+                     now: datetime) -> dict[uuid.UUID, tuple[int, int]]:
+    """Each person's (pages, Casper tokens a day). `levels` is in seat order (owner first, then members oldest
+    first); per level only the first `seat_capacity` people get the level's limits, the rest (0, 0). Personal and
+    Custom plans (and the notice after leaving Custom) have one kind of seat, so levels don't matter there."""
     capacity = seat_capacity(sub, plan, now)
-    per_level = plan.kind == "seats" and not _old_custom_applies(sub, plan, now)
+    per_level = plan.kind == "seats" and not old_custom_applies(sub, plan, now)
     taken: dict[str, int] = {}
-    out: dict[uuid.UUID, int] = {}
+    out: dict[uuid.UUID, tuple[int, int]] = {}
     for person, level in levels.items():
         key = level if per_level else "pro"
         if taken.get(key, 0) < capacity.get(key, 0):
             taken[key] = taken.get(key, 0) + 1
-            out[person] = seat_limits(sub, plan, level, now)[0]
+            out[person] = seat_limits(sub, plan, level, now)
         else:
-            out[person] = 0
+            out[person] = (0, 0)
     return out
+
+
+def seat_table(sub: SubView, plan: PlanView, levels: dict[uuid.UUID, str], now: datetime) -> dict[uuid.UUID, int]:
+    """Each person's page limit (see `seat_limit_table`)."""
+    return {person: limits[0] for person, limits in seat_limit_table(sub, plan, levels, now).items()}
+
+
+def casper_table(sub: SubView, plan: PlanView, levels: dict[uuid.UUID, str], now: datetime) -> dict[uuid.UUID, int]:
+    """Each person's Casper tokens a day (see `seat_limit_table`)."""
+    return {person: limits[1] for person, limits in seat_limit_table(sub, plan, levels, now).items()}
 
 
 def _pages(col):
@@ -203,7 +215,7 @@ async def _pool(db: AsyncSession, firm_id: uuid.UUID) -> int:
 async def _seat_uses(db: AsyncSession, firm_id: uuid.UUID, sub: SubView, plan: PlanView,
                      now: datetime) -> tuple[dict[uuid.UUID, SeatUse], datetime]:
     start, end = cycle_window(sub, now)
-    levels = await _seat_levels(db, firm_id)
+    levels = await seat_levels(db, firm_id)
     used = await _used(db, firm_id, start)
     pending = await _pending(db, firm_id, levels)
     limits = seat_table(sub, plan, levels, now)
@@ -232,7 +244,7 @@ async def refusal(db: AsyncSession, owner: User, seat_id: uuid.UUID | None) -> P
         return None
     now = datetime.now(timezone.utc)
     sub, plan = await load(db, owner.id)
-    reason = _lapse(sub, owner.id, now)
+    reason = lapse(sub, owner.id, now)
     if reason is not None or sub is None or plan is None:
         return PageRefused(lapsed_copy(reason or "no_plan"), "plan_lapsed")
     seats, end = await _seat_uses(db, owner.id, sub, plan, now)
@@ -256,7 +268,7 @@ async def assert_admission(db: AsyncSession, owner: User) -> None:
         return
     now = datetime.now(timezone.utc)
     sub, plan = await load(db, owner.id)
-    reason = _lapse(sub, owner.id, now)
+    reason = lapse(sub, owner.id, now)
     if reason is not None or sub is None or plan is None:
         raise PageRefused(lapsed_copy(reason or "no_plan"), "plan_lapsed")
     seats, end = await _seat_uses(db, owner.id, sub, plan, now)
@@ -277,7 +289,7 @@ async def charge_pages(db: AsyncSession, owner: User, seat_id: uuid.UUID | None,
     now = datetime.now(timezone.utc)
     sub, plan = await load(db, owner.id)
     start, _ = cycle_window(sub or _NO_SUB, now)
-    levels = await _seat_levels(db, owner.id)
+    levels = await seat_levels(db, owner.id)
     seat = seat_of(seat_id, owner.id, levels)
     row = (await db.execute(select(AAPageUsage).where(
         AAPageUsage.enterprise_id == owner.id, AAPageUsage.user_id == seat, AAPageUsage.cycle_start == start,

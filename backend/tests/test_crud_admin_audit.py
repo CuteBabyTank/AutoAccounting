@@ -91,9 +91,12 @@ def test_admin_make_firm_keeps_the_persons_company_membership(monkeypatch):
     monkeypatch.setattr(r.memberships, 'remove_member', removed)
     calls = []
     monkeypatch.setattr(r.audit, 'record', lambda *a, **k: calls.append(k))
+    trial = AsyncMock()
+    monkeypatch.setattr(r.trials, 'grant_trial', trial)  # the trial row itself: tests/test_plans_trials.py
     db = SimpleNamespace(commit=AsyncMock())
     asyncio.run(r.promote_to_firm(person.id, PromoteFirmRequest(organization_name=' Acme '), db=db, _admin=admin))
     made.assert_awaited_once_with(db, person)
+    assert trial.await_args.args[:3] == (db, person.id, admin)
     removed.assert_not_awaited()
     assert person.enterprise_id == company and person.organization_name == 'Acme'
     assert calls[0]['entity'] == 'platform_account' and calls[0]['ent'] == admin.id

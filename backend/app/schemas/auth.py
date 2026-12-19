@@ -71,6 +71,7 @@ class InviteRequest(BaseModel):
     """Email someone a link to join the calling firm (``services/invites.py``)."""
     email: EmailStr
     role: Literal["manager", "employee"] = "employee"
+    seat_level: Literal["pro", "max"] = "pro"  # the plan seat the person takes (Company / Custom plans)
 
     @field_validator("email", mode="before")
     @classmethod

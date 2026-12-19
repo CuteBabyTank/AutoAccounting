@@ -16,6 +16,12 @@ import xml.etree.ElementTree as ET
 from app.routers.accounting_assistant import ChatIn
 
 
+@pytest.fixture(autouse=True)
+def _settings_caps(monkeypatch):
+    from tests.test_aa_assistant_usage import settings_caps
+    settings_caps(monkeypatch)
+
+
 def attachment(name, data):
     return {"name": name, "data": base64.b64encode(data).decode()}
 

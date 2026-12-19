@@ -12,6 +12,10 @@ Rules (constraints of the spaces design):
 * ``invites`` and ``memberships`` have no RLS: every query here filters by firm, id, email or token hash. Audit rows
   (aa_audit_events) are RLS-checked against the session's bound space when flushed, so acceptance writes them while
   bound to the invited firm, then puts the person's own binding back.
+* Seats: a personal plan (Pro, Max, trial) can't add people (409 ``upgrade``). On Company / Custom, the firm's live
+  memberships plus its pending unexpired invites at the invite's seat level must leave a free seat
+  (``compute.seat_capacity``; Custom has Pro seats only), else 409 ``no_seat``. Checked under the firm owner's row
+  lock, before the invite quota is spent. A lapsed plan still lets the firm invite (inviting does no paid work).
 * Logs carry ids only, never addresses or links.
 """
 
@@ -34,6 +38,8 @@ from app.models.membership import Invite, MemberRole, Membership
 from app.models.user import User, UserRole
 from app.services import email_service, memberships
 from app.services.accounting import audit
+from app.services.plans import allowance
+from app.services.plans.compute import PlanView, SubView, old_custom_applies, seat_capacity
 
 logger = logging.getLogger("auth.audit")
 
@@ -42,7 +48,8 @@ invite_firm_limiter = RateLimiter(max_attempts=50, window_seconds=86400)
 invite_address_limiter = RateLimiter(max_attempts=3, window_seconds=3600)
 
 # team_invite audit snapshots: never the token hash.
-AUDIT_FIELDS = ("email", "role", "invited_by", "expires_at", "accepted_at", "accepted_user_id", "revoked_at")
+AUDIT_FIELDS = ("email", "role", "seat_level", "invited_by", "expires_at", "accepted_at", "accepted_user_id",
+                "revoked_at")
 _MEMBER_FIELDS = ("firm_id", "role", "is_active", "access")  # same as routers/team._AUDIT_FIELDS
 
 NOT_VALID = "This invite link isn't valid."
@@ -55,6 +62,8 @@ PERSON_FALLBACK = "A team member"
 FIRM_FALLBACK = "a team"
 PENDING_ELSEWHERE = "There's already a pending invite for this address. Ask your firm owner to change it."
 NAME_MAX = 80
+UPGRADE = "Upgrade to Company to add people"
+SEAT_NAMES = {"pro": "Pro", "max": "Max"}
 
 # Platform admins have only their own space: they neither invite nor can be joined.
 _INVITER_ROLES = {
@@ -80,6 +89,25 @@ def new_token() -> tuple[str, str]:
 
 def can_invite(caller_role: UserRole, role: MemberRole) -> bool:
     return role in _INVITER_ROLES.get(caller_role, ())
+
+
+def seat_refusal(sub: SubView | None, plan: PlanView | None, level: str, taken: int,
+                 now: datetime) -> dict | None:
+    """The 409 detail when an invite at ``level`` has no seat, or None. ``taken`` counts the seats already held at
+    that level (all people on Custom, whose seats have one level)."""
+    if sub is None or plan is None:
+        return {"code": "upgrade", "message": UPGRADE}
+    custom = old_custom_applies(sub, plan, now)
+    if not custom and plan.kind != "seats":
+        return {"code": "upgrade", "message": UPGRADE}
+    if taken < seat_capacity(sub, plan, now).get(level, 0):
+        return None
+    out = {"code": "no_seat", "message": f"No free {SEAT_NAMES[level]} seat. Add a seat to invite someone.",
+           "level": level}
+    price = None if custom else ((plan.seat_levels or {}).get(level) or {}).get("price_month_cents")
+    if price is not None:
+        out["price_month_cents"] = int(price)
+    return out
 
 
 def mask_email(email: str) -> str:
@@ -233,6 +261,35 @@ async def _pending_for(db, firm: User, caller: User, email: str, now: datetime) 
     return rows
 
 
+async def _seats_taken(db, firm_id: uuid.UUID, level: str | None, replacing: list[uuid.UUID],
+                       now: datetime) -> int:
+    """Seats held at ``level`` (every level when None): live memberships (removed_at IS NULL; switched-off people
+    keep their seat) plus pending, unexpired invites, leaving out the invites this one replaces."""
+    members = select(func.count()).select_from(Membership).where(
+        Membership.firm_id == firm_id, Membership.removed_at.is_(None))
+    pending = select(func.count()).select_from(Invite).where(
+        Invite.firm_id == firm_id, Invite.accepted_at.is_(None), Invite.revoked_at.is_(None), Invite.expires_at > now)
+    if level is not None:
+        members = members.where(Membership.seat_level == level)
+        pending = pending.where(Invite.seat_level == level)
+    if replacing:
+        pending = pending.where(Invite.id.not_in(replacing))
+    return int((await db.execute(members)).scalar_one() or 0) + int((await db.execute(pending)).scalar_one() or 0)
+
+
+async def _check_seat(db, firm: User, level: str, replacing: list[Invite], now: datetime) -> None:
+    """409 ``upgrade`` / ``no_seat`` (see ``seat_refusal``). The caller holds the firm owner's row lock."""
+    sub, plan = await allowance.load(db, firm.id)
+    per_level = sub is not None and plan is not None and plan.kind == "seats" and not old_custom_applies(sub, plan, now)
+    taken = 0
+    if sub is not None and plan is not None:
+        taken = await _seats_taken(db, firm.id, level if per_level else None, [r.id for r in replacing], now)
+    problem = seat_refusal(sub, plan, level, taken, now)
+    if problem:
+        logger.info("invite.no_seat firm=%s code=%s level=%s", firm.id, problem["code"], level)
+        raise HTTPException(409, problem)
+
+
 async def _revoke_earlier(db, firm: User, caller: User, rows: list[Invite], now: datetime) -> None:
     """Cancel the earlier invites ``_pending_for`` returned (only those the caller can manage)."""
     for row in rows:
@@ -267,19 +324,24 @@ def _limit(firm_id: uuid.UUID, email: str) -> None:
 
 
 async def create_invite(db, *, firm: User, caller: User, email: str, role: MemberRole,
-                        now: datetime) -> tuple[Invite, str]:
+                        now: datetime, seat_level: str = "pro") -> tuple[Invite, str]:
     """A new invite (flushed, audited; the caller commits and sends). Returns the row and the raw token."""
     email = normalize_email(email)
+    if seat_level not in SEAT_NAMES:
+        raise HTTPException(400, "Choose a Pro or Max seat.")
     if not can_invite(caller.role, role):
         raise HTTPException(403, "You can't invite someone with that role.")
     if await _member_with_email(db, firm.id, email):
         raise HTTPException(409, f"{email} is already in your team.")
+    # The firm owner's row first (as every plan check), so two invites can't both take the last seat.
+    await db.execute(select(User.id).where(User.id == firm.id).with_for_update())
     earlier = await _pending_for(db, firm, caller, email, now)
+    await _check_seat(db, firm, seat_level, earlier, now)  # like _pending_for: refused before the quota is spent
     _limit(firm.id, email)
     await _revoke_earlier(db, firm, caller, earlier, now)
     raw, digest = new_token()
     row = Invite(id=uuid.uuid4(), firm_id=firm.id, email=email, role=role, token_hash=digest, invited_by=caller.id,
-                 expires_at=now + INVITE_TTL, created_at=now)
+                 expires_at=now + INVITE_TTL, created_at=now, seat_level=seat_level)
     db.add(row)
     audit.record(db, ent=firm.id, company_id=None, user=caller, entity="team_invite", entity_id=row.id,
                  action="create", before=None, after=audit.snapshot(row, AUDIT_FIELDS), label=email)
@@ -385,6 +447,7 @@ async def accept_row(db, row: Invite, user: User, now: datetime) -> Membership:
     membership = existing
     if membership is None:
         membership = await memberships.add_member(db, firm_id, user, row.role)  # flushes (no RLS on memberships)
+        membership.seat_level = row.seat_level or "pro"  # the seat the invite was sent for
     row.accepted_at = now
     row.accepted_user_id = user.id
     await db.flush()
@@ -461,6 +524,6 @@ async def paused_in(db, user: User) -> list[str]:
 async def firm_list(db, firm_id: uuid.UUID, now: datetime) -> list[dict]:
     rows = await _live_for_firm(db, firm_id, now)
     people = await _users(db, [r.invited_by for r in rows])
-    return [{"id": str(r.id), "email": r.email, "role": r.role.value,
+    return [{"id": str(r.id), "email": r.email, "role": r.role.value, "seat_level": r.seat_level,
              "invited_by_name": person_name(people.get(r.invited_by)), "expires_at": r.expires_at}
             for r in rows]

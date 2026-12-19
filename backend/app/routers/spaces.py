@@ -6,6 +6,7 @@ query here filters by user or firm itself.
 
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -114,6 +115,13 @@ async def start_own_space(user: User = Depends(get_current_user), db: AsyncSessi
         raise HTTPException(403, "Confirm your email first.")
     if await memberships.membership_or_none(db, user.id, user.id, lock=True) is not None:
         raise HTTPException(409, "You already have your own space.")
+    return await open_own_space(db, user)
+
+
+async def open_own_space(db: AsyncSession, user: User,
+                         also: Callable[[], Awaitable[None]] | None = None) -> TokenResponse:
+    """Create the person's own space, audit it, commit, and return a token for it. `also` writes more rows into
+    the new space (e.g. its trial subscription) while the session is bound to it."""
     row = await memberships.create_own_space(db, user)
     # Written while bound to the new firm (the audit table only takes rows for the bound space).
     prev_firm = getattr(user, "space_id", None)
@@ -121,6 +129,8 @@ async def start_own_space(user: User = Depends(get_current_user), db: AsyncSessi
     await bind_session_user(db, str(user.id), str(user.id))
     audit.record(db, ent=user.id, company_id=None, user=user, entity="team_member", entity_id=user.id,
                  action="create", before=None, after=audit.snapshot(row, _MEMBERSHIP_FIELDS), label=user.email)
+    if also is not None:
+        await also()
     await db.flush()
     await bind_session_user(db, str(user.id), str(prev_firm) if prev_firm else None)
     await db.commit()

@@ -24,6 +24,7 @@ from app.services.accounting import audit
 from app.services.accounting.extract import formats as extract_formats
 from app.services.accounting.extract import prompts as extract_prompts
 from app.services.budget_service import compute_new_budget
+from app.services.plans import trials
 
 router = APIRouter()
 
@@ -95,6 +96,8 @@ async def promote_to_firm(
     if req.organization_name is not None:
         target.organization_name = req.organization_name.strip() or None
     await memberships.create_own_space(db, target)  # own membership + firm settings, then the mirror
+    # A 30-day trial (no trial claim) unless the firm already has a subscription; the admin can set Custom later.
+    await trials.grant_trial(db, target.id, _admin, datetime.now(timezone.utc))
     # Platform operations live in the acting admin's ledger: inserting into another firm's audit ledger
     # would violate FORCE RLS for a NOBYPASSRLS admin. The target identity is preserved in the event.
     audit.record(db, ent=_admin.id, company_id=None, user=_admin, entity="platform_account", entity_id=target.id,

@@ -2,7 +2,8 @@
 
 import math
 import uuid
-from datetime import date, datetime, time, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
@@ -11,6 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.accounting import AAAssistantUsage
+from app.models.user import User, UserRole
+from app.services.plans import allowance
 
 MANILA = ZoneInfo("Asia/Manila")
 COUNTERS = ("turns", "calls", "prompt_tokens", "completion_tokens", "cached_tokens")
@@ -26,16 +29,60 @@ def today() -> date:
 
 def seconds_to_midnight(now: datetime | None = None) -> int:
     local = (now or datetime.now(MANILA)).astimezone(MANILA)
-    midnight = datetime.combine(local.date() + timedelta(days=1), time.min, tzinfo=MANILA)
-    return max(1, math.ceil((midnight - local).total_seconds()))
+    return max(1, math.ceil((next_midnight(local) - local).total_seconds()))
 
 
-def cap_reason(firm: int, user: int, firm_cap: int, user_cap: int) -> str | None:
-    if firm_cap and firm >= firm_cap:
+def next_midnight(now: datetime | None = None) -> datetime:
+    local = (now or datetime.now(MANILA)).astimezone(MANILA)
+    return datetime.combine(local.date() + timedelta(days=1), time.min, tzinfo=MANILA)
+
+
+def cap_reason(firm: int, user: int, firm_cap: int, user_cap: int, zero_disables: bool = True) -> str | None:
+    """Which daily cap is reached. Settings caps (`zero_disables`): 0 means no cap. Plan caps: 0 means none."""
+    if (firm_cap or not zero_disables) and firm >= firm_cap:
         return "firm"
-    if user_cap and user >= user_cap:
+    if (user_cap or not zero_disables) and user >= user_cap:
         return "user"
     return None
+
+
+@dataclass(frozen=True)
+class Caps:
+    """Daily token caps for one person in one space. `plan` caps come from the firm's plan (0 = no allowance);
+    otherwise they are the settings caps of a platform-admin space (0 = no cap). `lapse` is the plan's
+    `lapse_reason` when it has lapsed (no Casper at all)."""
+    firm: int
+    user: int
+    plan: bool = True
+    lapse: str | None = None
+
+    def reason(self, firm_used: int, user_used: int) -> str | None:
+        return cap_reason(firm_used, user_used, self.firm, self.user, zero_disables=not self.plan)
+
+
+def meter(used: int, caps: Caps, now: datetime | None = None) -> dict:
+    """The person's own usage against their cap, for the composer: percent used (0-100), when it resets, and a
+    warning from 80%. A plan cap of 0 reads as used up; a settings cap of 0 (no cap) as unused."""
+    if caps.user:
+        pct = min(100, max(0, used) * 100 // caps.user)
+    else:
+        pct = 100 if caps.plan else 0
+    return {"used_pct": pct, "resets_at": next_midnight(now).isoformat(), "warn": pct >= 80}
+
+
+async def caps(db: AsyncSession, ent: uuid.UUID, user_id: uuid.UUID) -> Caps:
+    """The caps for `user_id` in the firm `ent`: the casper tokens of their seat (0 without one), and for the firm
+    the sum over every seat (`allowance.casper_table`). A platform-admin space keeps the settings caps."""
+    owner = await db.get(User, ent)
+    if owner is not None and owner.role == UserRole.ADMIN:
+        return Caps(settings.assistant_firm_daily_tokens, settings.assistant_user_daily_tokens, plan=False)
+    now = datetime.now(timezone.utc)
+    sub, plan = await allowance.load(db, ent)
+    lapsed = allowance.lapse(sub, ent, now)
+    if lapsed is not None or sub is None or plan is None:
+        return Caps(0, 0, lapse=lapsed or "no_plan")
+    table = allowance.casper_table(sub, plan, await allowance.seat_levels(db, ent), now)
+    return Caps(sum(table.values()), table.get(user_id, 0))
 
 
 class PlatformUsage:

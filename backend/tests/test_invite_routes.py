@@ -39,6 +39,7 @@ def _fresh_limits(monkeypatch):
         limiter._attempts.clear()
     monkeypatch.setattr(invites.email_service, "ready", lambda: True)
     monkeypatch.setattr(invites.email_service, "send", AsyncMock())
+    monkeypatch.setattr(invites, "_check_seat", AsyncMock())  # seats: tests/test_plans_seats.py
 
 
 def ctx_for(role=UserRole.ENTERPRISE):

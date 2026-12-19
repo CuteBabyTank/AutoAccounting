@@ -155,7 +155,7 @@ def pending_due(sub: SubView, now: datetime) -> bool:
     return at is not None and at <= _utc(now)
 
 
-def _old_custom_applies(sub: SubView, plan: PlanView, now: datetime) -> bool:
+def old_custom_applies(sub: SubView, plan: PlanView, now: datetime) -> bool:
     """Custom limits apply on a custom plan, and during the notice after a move off Custom."""
     if sub.status == "custom" or plan.kind == "custom":
         return True
@@ -165,7 +165,7 @@ def _old_custom_applies(sub: SubView, plan: PlanView, now: datetime) -> bool:
 
 def seat_limits(sub: SubView, plan: PlanView, seat_level: str, now: datetime) -> tuple[int, int]:
     """(pages, Casper tokens per day) for one seat."""
-    if _old_custom_applies(sub, plan, now):
+    if old_custom_applies(sub, plan, now):
         c = sub.custom_limits or {}
         return int(c.get("pages", 0)), int(c.get("casper_tokens", 0))
     if plan.kind == "seats":
@@ -178,7 +178,7 @@ def seat_limits(sub: SubView, plan: PlanView, seat_level: str, now: datetime) ->
 
 def seat_capacity(sub: SubView, plan: PlanView, now: datetime) -> dict[str, int]:
     """Seats per level."""
-    if _old_custom_applies(sub, plan, now):
+    if old_custom_applies(sub, plan, now):
         return {"pro": int((sub.custom_limits or {}).get("seats", 1))}
     if plan.kind == "seats":
         return {k: int(v) for k, v in (sub.seats or {}).items()}

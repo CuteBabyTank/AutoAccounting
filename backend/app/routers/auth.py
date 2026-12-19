@@ -60,7 +60,9 @@ async def auth_config(db: AsyncSession = Depends(get_db)):
                                ).first() is not None
     return {"dev_login": dev_login_enabled(), "password_login": has_passwords,
             # Sign-up and "forgot password" need email to prove the inbox; hidden until a provider is set.
-            "password_signup": signup}
+            "password_signup": signup,
+            # "Start your own space" in the account menu only shows when the platform allows it.
+            "self_serve_spaces": bool(settings.self_serve_spaces)}
 
 
 def _throttle_email(http: Request, email: str) -> bool:

@@ -181,10 +181,7 @@ async def _get_active_user(db: AsyncSession, payload: dict) -> User:
     return user
 
 
-async def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-    db: AsyncSession = Depends(get_db),
-) -> User:
+async def _authenticate(credentials: HTTPAuthorizationCredentials, db: AsyncSession, *, any_space: bool) -> User:
     payload = verify_token(credentials.credentials)
     if payload is None:
         raise HTTPException(
@@ -207,11 +204,35 @@ async def get_current_user(
     # admit only a firm the person is a live, active member of. Done after
     # the user lookup because we need ``user.id`` first; the users table
     # itself is not under RLS, so the lookup above is unaffected.
-    await apply_space(db, user, payload.get("ws"))
+    try:
+        await apply_space(db, user, payload.get("ws"))
+    except HTTPException as exc:
+        if not (any_space and isinstance(exc.detail, dict) and exc.detail.get("code") == SPACE_GONE["code"]):
+            raise
+        # Recovery routes only: a token whose space is gone acts in the default space.
+        await apply_space(db, user, None)
     space_id = user.space_id
     await bind_session_user(db, str(user.id), str(space_id) if space_id else None)
 
     return user
+
+
+async def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: AsyncSession = Depends(get_db),
+) -> User:
+    return await _authenticate(credentials, db, any_space=False)
+
+
+async def get_current_user_any_space(
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+    db: AsyncSession = Depends(get_db),
+) -> User:
+    """Like ``get_current_user``, but a token whose space is gone falls back to the default space.
+
+    Only for listing spaces and switching, so a person with a stale token can recover.
+    """
+    return await _authenticate(credentials, db, any_space=True)
 
 
 def require_role(*roles: UserRole):

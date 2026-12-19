@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.jwt import create_access_token
 from app.auth.security import RateLimiter
 from app.config import settings
-from app.dependencies import SPACE_GONE, apply_space, bind_session_user, get_current_user, get_db
+from app.dependencies import SPACE_GONE, apply_space, bind_session_user, get_current_user, get_current_user_any_space, get_db
 from app.models.membership import Membership
 from app.models.user import User, UserRole
 from app.schemas.auth import TokenResponse, UserResponse
@@ -48,7 +48,7 @@ async def _token_response(db: AsyncSession, user: User, firm_id: uuid.UUID) -> T
 
 
 @router.get("/spaces")
-async def list_spaces(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+async def list_spaces(user: User = Depends(get_current_user_any_space), db: AsyncSession = Depends(get_db)):
     live = [m for m in await memberships.live_memberships(db, user.id) if m.is_active]
     if not live:
         return []
@@ -70,7 +70,7 @@ async def list_spaces(user: User = Depends(get_current_user), db: AsyncSession =
 
 
 @router.post("/switch", response_model=TokenResponse)
-async def switch_space(body: SwitchRequest, user: User = Depends(get_current_user),
+async def switch_space(body: SwitchRequest, user: User = Depends(get_current_user_any_space),
                        db: AsyncSession = Depends(get_db)):
     if switch_limiter.is_rate_limited(str(user.id)):
         raise HTTPException(429, "Too many switches. Please wait a few minutes.", headers={"Retry-After": "300"})

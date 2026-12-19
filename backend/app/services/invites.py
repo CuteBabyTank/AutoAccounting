@@ -438,6 +438,26 @@ async def mine(db, user: User, now: datetime) -> list[dict]:
             for r in rows if firm_open(owners.get(r.firm_id))]
 
 
+async def paused_in(db, user: User) -> list[str]:
+    """Names of the firms where the person's place is switched off (a live membership with is_active false), so the
+    Pending page can say so instead of asking for a new invite. Cleaned like any name that reaches a page."""
+    if user.role == UserRole.ADMIN:
+        return []
+    rows = (await db.execute(select(Membership).where(
+        Membership.user_id == user.id, Membership.removed_at.is_(None), Membership.is_active.is_(False),
+        Membership.firm_id != user.id).order_by(Membership.created_at))).scalars().all()
+    if not rows:
+        return []
+    owners = await _users(db, [r.firm_id for r in rows])
+    names: list[str] = []
+    for r in rows:
+        if r.firm_id in owners:
+            name = firm_label(owners[r.firm_id])
+            if name not in names:
+                names.append(name)
+    return names
+
+
 async def firm_list(db, firm_id: uuid.UUID, now: datetime) -> list[dict]:
     rows = await _live_for_firm(db, firm_id, now)
     people = await _users(db, [r.invited_by for r in rows])

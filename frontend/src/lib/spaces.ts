@@ -19,6 +19,7 @@ export const spacesApi = {
   invite: (token: string) => api.get<InviteInfo>(`/invites/${seg(token)}`).then((r) => r.data),
   acceptInvite: (token: string) => api.post<SpaceToken>(`/invites/${seg(token)}/accept`).then((r) => r.data),
   mine: () => api.get<MyInvite[]>("/invites/mine").then((r) => r.data),
+  paused: () => api.get<{ paused_in: string[] }>("/invites/paused").then((r) => r.data.paused_in),
   acceptMine: (id: string) => api.post<SpaceToken>(`/invites/mine/${seg(id)}/accept`).then((r) => r.data),
 };
 

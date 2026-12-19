@@ -141,8 +141,8 @@ async def set_user_role(
             except ValueError:
                 raise HTTPException(status_code=400, detail="Invalid enterprise_id")
             firm_id = (await _firm_or_404(db, firm_id)).id
-        elif target.enterprise_id is not None:
-            firm_id = target.enterprise_id  # the firm they already default to
+        elif staff:  # the firm they already default to, from their memberships (the mirror can be stale)
+            firm_id = min(staff, key=lambda m: (not m.is_active, m.created_at)).firm_id
         else:
             raise HTTPException(status_code=400, detail="Pick the firm this user belongs to.")
         keep = next((m for m in staff if m.firm_id == firm_id), None)

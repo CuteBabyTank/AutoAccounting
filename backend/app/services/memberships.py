@@ -9,7 +9,8 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, update
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.models.membership import MemberRole, Membership
 from app.models.user import User, UserRole
@@ -114,8 +115,20 @@ async def sync_user_row(db, user: User) -> None:
     if user.role == UserRole.ADMIN:
         return
     role, firm = mirror_for(user.id, await live_memberships(db, user.id))
-    user.role = role
-    user.enterprise_id = firm
+    # An explicit UPDATE: the caller's loaded role / enterprise_id are committed values already set to the space
+    # being acted in, so assigning them could look unchanged to the ORM and skip the column.
+    await db.execute(update(User).where(User.id == user.id).values(role=role, enterprise_id=firm))
+    set_committed_value(user, "role", role)
+    set_committed_value(user, "enterprise_id", firm)
+
+
+async def ensure_admin_space(db, user: User) -> Membership:
+    """A platform admin acts in their own space (RLS admits a firm only through a membership), so granting the
+    role also gives the admin that one row. Idempotent; the caller commits."""
+    existing = await membership_or_none(db, user.id, user.id)
+    if existing is not None:
+        return existing
+    return await add_member(db, user.id, user, MemberRole.ENTERPRISE)
 
 
 async def default_ws(db, user: User) -> str | None:

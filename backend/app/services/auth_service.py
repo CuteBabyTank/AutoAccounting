@@ -14,7 +14,7 @@ from sqlalchemy import func, inspect as sa_inspect, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.jwt import create_access_token
-from app.services.memberships import default_ws
+from app.services.memberships import default_ws, ensure_admin_space
 from app.config import settings
 from app.models.auth_token import AuthToken
 from app.models.user import User, UserRole
@@ -186,6 +186,7 @@ async def dev_login(db: AsyncSession, email: str | None) -> tuple[User, str]:
         )).first()
         if not has_admin:
             user.role = UserRole.ADMIN
+            await ensure_admin_space(db, user)
             await db.commit()
             await db.refresh(user)
             logger.info("dev_bootstrap_admin_granted user_id=%s email=%s", user.id, email)
@@ -207,6 +208,7 @@ async def _maybe_bootstrap_admin(db: AsyncSession, user: User) -> None:
     if has_admin:
         return
     user.role = UserRole.ADMIN
+    await ensure_admin_space(db, user)
     await db.commit()
     await db.refresh(user)
     logger.info("bootstrap_admin_granted user_id=%s email=%s", user.id, user.email)

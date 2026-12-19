@@ -38,6 +38,12 @@ async def my_invites(user: User = Depends(get_current_user), db: AsyncSession = 
     return await invites.mine(db, user, _now())
 
 
+@router.get("/paused")
+async def paused(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)) -> dict:
+    """Firms where this person's access is turned off: `{"paused_in": [firm names]}`."""
+    return {"paused_in": await invites.paused_in(db, user)}
+
+
 @router.post("/mine/{invite_id}/accept", response_model=TokenResponse)
 async def accept_mine(invite_id: uuid.UUID, user: User = Depends(get_current_user),
                       db: AsyncSession = Depends(get_db)):

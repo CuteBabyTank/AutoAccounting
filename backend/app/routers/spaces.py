@@ -86,7 +86,7 @@ async def leave_space(firm_id: uuid.UUID, user: User = Depends(get_current_user)
     if firm_id == user.id:
         raise HTTPException(400, "You can't leave your own space.")
     row = await memberships.membership_or_none(db, firm_id, user.id, lock=True)
-    if row is None:
+    if row is None or not row.is_active:  # an inactive row can't write the audit event (RLS), so it isn't leavable
         raise _gone()
     before = audit.snapshot(row, _MEMBERSHIP_FIELDS)
     # The audit row belongs to the space being left: write it while still a member there, then restore the bind.

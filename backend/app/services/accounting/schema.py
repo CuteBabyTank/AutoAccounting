@@ -48,6 +48,33 @@ def backfill_statements() -> list[str]:
     ]
 
 
+# Spaces: people who hold a staff / owner / admin role but no live membership (a revision that still served
+# requests during the rollout can attach someone after the one-time backfill ran).
+_UNMEMBERED = ("FROM users u WHERE u.role IN ('admin', 'enterprise', 'manager', 'employee') "
+               "AND NOT EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = u.id AND m.removed_at IS NULL)")
+
+
+def unmembered_query() -> str:
+    """Count and first 20 ids of people with a staff / owner / admin role and no live membership."""
+    return f"SELECT count(*) OVER () AS n, u.id {_UNMEMBERED} ORDER BY u.created_at LIMIT 20"
+
+
+def repair_unmembered_statement() -> str:
+    """Give a membership to people with NO membership row at all (a removed membership is history and is never
+    brought back): owners / admins their own space, staff their enterprise. Idempotent."""
+    return (
+        "INSERT INTO memberships (id, firm_id, user_id, role, access, is_active, suspended_with_firm, created_at) "
+        "SELECT gen_random_uuid(), firm_id, user_id, role::memberrole, access, is_active, suspended_with_firm, now() "
+        "FROM ("
+        "SELECT u.id AS firm_id, u.id AS user_id, 'enterprise' AS role, NULL::jsonb AS access, "
+        "true AS is_active, false AS suspended_with_firm FROM users u WHERE u.role IN ('admin', 'enterprise') "
+        "UNION ALL "
+        "SELECT u.enterprise_id, u.id, u.role::text, u.access, u.is_active, u.suspended_with_firm FROM users u "
+        "WHERE u.role IN ('manager', 'employee') AND u.enterprise_id IS NOT NULL"
+        ") src WHERE NOT EXISTS (SELECT 1 FROM memberships m WHERE m.user_id = src.user_id)"
+    )
+
+
 def column_statements() -> list[str]:
     return [
         "ALTER TABLE aa_firm_settings ADD COLUMN IF NOT EXISTS assistant_writes TEXT NOT NULL DEFAULT 'managers'",

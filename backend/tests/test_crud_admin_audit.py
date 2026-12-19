@@ -139,6 +139,11 @@ class _SpacesDb:
             return None
         if getattr(stmt, "is_insert", False):
             return None
+        if getattr(stmt, "is_update", False):  # the mirror write: apply it to the loaded user like the DB would
+            vals = {c.key: v.value for c, v in stmt._values.items()}
+            for u in self.users.values():
+                u.role, u.enterprise_id = vals["role"], vals["enterprise_id"]
+            return None
         desc = stmt.column_descriptions[0]
         live = [m for m in self.rows if m.removed_at is None]
         if desc["entity"] is Membership and desc["name"] == "id":  # has_own_space

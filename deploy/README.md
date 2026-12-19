@@ -79,6 +79,17 @@ Then in the **Google Cloud console → APIs & Services → Credentials → the O
 (printed by deploy.sh, `https://aa-frontend-<number>.asia-southeast1.run.app`) to *Authorized JavaScript origins*.
 Sign in with `BOOTSTRAP_ADMIN_EMAIL`; that account becomes the platform admin.
 
+**Before deploying the spaces branch (required).** The memberships backfill turns staff accounts with `is_active = false`
+and no `platform_disabled_at` back on (their deactivation moves to the membership), which erases the signal
+`platform_disabled_backfill` uses to tell a legacy individual platform disable from a firm deactivation. So, first, against
+prod: `python -m app.services.platform_disabled_backfill --dry-run`, and if it would restrict anyone, run it for real (no
+`--dry-run`). Only then deploy. (The code does not guard this: the backfill keeps no record that it ran, so the step is manual.)
+Deploy at a quiet time: during the swap the old revision may still serve requests and attach people through old routes
+without a membership. On start the new backend logs `spaces.unmembered count=<n> ids=<first 20>` for anyone with a role
+but no live membership and repairs those with no membership row at all (never someone whose memberships were removed).
+After deploy, run the count check below; if it differs from `users`, look for that log line, and for any remaining
+person add the membership by hand (or re-save their role on Platform admin).
+
 **Spaces and invites (first deploy of this branch).** On first start the backend backfills `memberships` from the existing
 `users.role` / `enterprise_id` (one-time, idempotent): afterwards check that every firm owner, manager and employee has one
 live row (`select role, count(*) from memberships where removed_at is null group by 1`) and that the counts match `users`.

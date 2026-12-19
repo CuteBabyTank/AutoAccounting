@@ -25,11 +25,13 @@ export default function PendingPage() {
   const { user, logout, enterSpace } = useAuth();
   const [copied, setCopied] = useState(false);
   const [invites, setInvites] = useState<MyInvite[] | null>(null);
+  const [pausedIn, setPausedIn] = useState<string[]>([]);
   const [joining, setJoining] = useState("");
   const [joinError, setJoinError] = useState("");
 
   useEffect(() => {
     spacesApi.mine().then(setInvites).catch(() => setInvites([]));
+    spacesApi.paused().then(setPausedIn).catch(() => setPausedIn([]));
   }, []);
 
   const join = async (invite: MyInvite) => {
@@ -163,6 +165,11 @@ export default function PendingPage() {
                     </div>
                   </>
                 )}
+                {pausedIn.map((firm) => (
+                  <p key={firm} className="mt-3 text-sm text-[var(--text-primary)]">
+                    Your access to {firm} is turned off. Ask your firm owner to turn it back on.
+                  </p>
+                ))}
                 {joinError && <p className="mt-2 text-sm text-[var(--alert-error-text)]">{joinError}</p>}
               </div>
             </div>

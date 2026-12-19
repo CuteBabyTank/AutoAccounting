@@ -125,6 +125,8 @@ def lapse_reason(sub: SubView | None, now: datetime) -> str | None:
     if sub.status == "canceled":
         return None if sub.current_period_end and _utc(sub.current_period_end) > now else "ended"
     if sub.status == "custom":
+        if sub.plan_key != "custom" and pending_due(sub, now):
+            return "ended"  # moved off Custom and the notice is over: choose a plan (a Polar payment sets active)
         ends = _custom_ends(sub)
         return None if ends is None or ends > now else "ended"
     if sub.status == "lapsed":

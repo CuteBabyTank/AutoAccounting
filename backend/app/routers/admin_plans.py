@@ -176,9 +176,9 @@ async def list_firm_plans(db: AsyncSession = Depends(get_db), _admin: User = Dep
                 "plan_key": None, "state": "lapsed", "seats": None, "pages_used": 0, "pages_limit": 0,
                 "trial_ends_at": None, "pending_change": None, "custom_limits": None, "resets_at": None}
         if row is not None:
-            sub = allowance._sub_view(row)
+            sub = allowance.sub_view(row)
             plan_row = plans.get(row.plan_key)
-            plan = (allowance._plan_view(plan_row) if plan_row is not None else
+            plan = (allowance.plan_view(plan_row) if plan_row is not None else
                     compute.PlanView(key=row.plan_key, kind="custom" if row.status == "custom" else "personal"))
             levels = {o.id: members.get(o.id, "pro")} | {u: lv for u, lv in members.items() if u != o.id}
             start, end = compute.cycle_window(sub, now)
@@ -212,6 +212,26 @@ async def _locked_subscription(db: AsyncSession, firm_id: uuid.UUID) -> AASubscr
                              .with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
 
 
+def _polar_live(sub: AASubscription, now: datetime) -> bool:
+    """Any followed Polar subscription still running: active / past_due, or canceled but not yet ended."""
+    for entry in (sub.polar_state or {}).values():
+        status = entry.get("status")
+        if status in ("active", "past_due"):
+            return True
+        if status == "canceled":
+            end = entry.get("period_end")
+            try:
+                if end and datetime.fromisoformat(str(end).replace("Z", "+00:00")) > now:
+                    return True
+            except ValueError:
+                return True  # unreadable: assume it is still running
+    return False
+
+
+def _refuse(status: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=status, detail={"code": code, "message": message})
+
+
 def _record(db, firm: User, admin: User, sub: AASubscription, action: str, before: dict | None, reason: str) -> None:
     audit.record(db, ent=firm.id, company_id=None, user=admin, entity="subscription", entity_id=sub.id,
                  action=action, before=before, after=audit.snapshot(sub, SUB_FIELDS), reason=reason,
@@ -226,6 +246,8 @@ def _custom_limits(c: CustomIn) -> dict:
 
 
 def _set_custom(db, firm: User, admin: User, sub: AASubscription | None, c: CustomIn, now: datetime) -> None:
+    if sub is not None and _polar_live(sub, now):
+        raise _refuse(409, "polar_live", "Cancel this firm's Polar plan first.")
     before = None if sub is None else audit.snapshot(sub, SUB_FIELDS)
     if sub is None:
         sub = AASubscription(id=uuid.uuid4(), enterprise_id=firm.id, plan_key="custom", status="custom",
@@ -256,6 +278,10 @@ async def _move_off_custom(db: AsyncSession, firm: User, admin: User, sub: AASub
                            now: datetime) -> None:
     if sub is None or sub.status != "custom":
         raise HTTPException(status_code=409, detail="Only a firm on Custom can be moved to another plan.")
+    if plan_key == "trial":
+        raise _refuse(409, "bad_move", "Use Set Custom or Extend trial instead.")
+    if sub.pending_change:
+        raise _refuse(409, "pending", "A plan change is already scheduled.")
     target = (await db.execute(select(Plan).where(Plan.key == plan_key))).scalar_one_or_none()
     if target is None or target.kind in ("custom", "pack") or target.archived_at is not None:
         raise HTTPException(status_code=400, detail="Pick a plan to move the firm to.")
@@ -263,11 +289,7 @@ async def _move_off_custom(db: AsyncSession, firm: User, admin: User, sub: AASub
     pending = compute.pending_change(plan_key, now)
     sub.plan_key = plan_key
     sub.pending_change = pending
-    if plan_key == "trial":  # the trial starts when the notice ends
-        at = datetime.fromisoformat(pending["at"])
-        sub.status = "trial"
-        sub.trial_ends_at = at + timedelta(days=compute.TRIAL_DAYS)
-    sub.updated_at = now  # a paid plan keeps status custom until the owner pays through Polar
+    sub.updated_at = now  # status stays custom until the owner pays through Polar; it lapses when the notice ends
     _record(db, firm, admin, sub, "move_plan", before, f"Moved off Custom to {target.name}; old limits last until "
             f"{pending['at'][:10]}")
 

@@ -85,7 +85,7 @@ def billed(owner: User | None) -> bool:
     return owner is not None and owner.role != UserRole.ADMIN
 
 
-def _sub_view(row: AASubscription) -> SubView:
+def sub_view(row: AASubscription) -> SubView:
     return SubView(
         plan_key=row.plan_key, status=row.status, trial_ends_at=row.trial_ends_at, cycle_anchor=row.cycle_anchor,
         current_period_start=row.current_period_start, current_period_end=row.current_period_end,
@@ -93,7 +93,7 @@ def _sub_view(row: AASubscription) -> SubView:
         custom_limits=row.custom_limits, pending_change=row.pending_change, created_at=row.created_at)
 
 
-def _plan_view(row: Plan) -> PlanView:
+def plan_view(row: Plan) -> PlanView:
     return PlanView(key=row.key, kind=row.kind, pages=row.pages or 0, casper_tokens=row.casper_tokens or 0,
                     seat_levels=row.seat_levels, min_seats=row.min_seats or 1, max_seats=row.max_seats)
 
@@ -104,12 +104,12 @@ async def load(db: AsyncSession, firm_id: uuid.UUID) -> tuple[SubView | None, Pl
                             .execution_options(populate_existing=True))).scalar_one_or_none()
     if row is None:
         return None, None
-    sub = _sub_view(row)
+    sub = sub_view(row)
     plan = (await db.execute(select(Plan).where(Plan.key == sub.plan_key))).scalar_one_or_none()
     if plan is None:
         logger.warning("plans.plan_missing firm=%s plan=%s", firm_id, sub.plan_key)
         return sub, PlanView(key=sub.plan_key, kind="custom" if sub.status == "custom" else "personal")
-    return sub, _plan_view(plan)
+    return sub, plan_view(plan)
 
 
 def lapse(sub: SubView | None, firm_id: uuid.UUID, now: datetime) -> str | None:

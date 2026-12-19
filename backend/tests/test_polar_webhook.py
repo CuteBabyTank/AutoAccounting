@@ -20,7 +20,7 @@ from app.models.user import User, UserRole
 from app.routers import billing
 from app.services import memberships
 from app.services.plans import compute
-from app.services.plans.allowance import _plan_view, _sub_view
+from app.services.plans.allowance import plan_view, sub_view
 from app.services.polar import apply as polar_apply
 from app.services.polar import webhook
 from app.services.polar.client import PolarClient
@@ -369,7 +369,7 @@ async def test_custom_firm_subscribing_to_pro_keeps_custom_limits_for_30_days(bo
     r = db.row
     assert (r.plan_key, r.status) == ("pro", "active") and r.custom_limits == custom
     assert r.pending_change == {"plan_key": "pro", "at": (NOW + timedelta(days=30)).isoformat()}
-    sub, plan = _sub_view(r), _plan_view(plans()[0])
+    sub, plan = sub_view(r), plan_view(plans()[0])
     assert compute.seat_limits(sub, plan, "pro", NOW + timedelta(days=29)) == (7000, 900000)
     assert compute.seat_limits(sub, plan, "pro", NOW + timedelta(days=30, seconds=1)) == (2000, 600000)
     # A later event doesn't restart the 30 days.
@@ -432,7 +432,7 @@ def test_product_map_reads_every_shape():
 # --- one row, several Polar subscriptions (fix round 1) ---------------------------------------------------------
 
 def view(row):
-    return _sub_view(row)
+    return sub_view(row)
 
 
 async def test_cancelling_the_max_level_never_ends_an_active_pro_level(bound):

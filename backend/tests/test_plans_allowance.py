@@ -188,6 +188,19 @@ async def test_trial_over_is_refused_with_the_trial_copy():
     assert str(error.value) == allowance.TRIAL_OVER_COPY and error.value.reason == "plan_lapsed"
 
 
+async def test_moved_off_custom_is_refused_with_the_plan_ended_copy_after_the_notice():
+    owner = firm()
+    db = FakeDB(owner, sub_row(plan_key="pro", status="custom",
+                               pending_change={"plan_key": "pro", "at": (NOW - timedelta(days=1)).isoformat()}))
+    assert await allowance.upload_refusal(db, owner, owner.id) == allowance.PLAN_ENDED_COPY
+    with pytest.raises(ValueError) as error:
+        await allowance.assert_admission(db, owner)
+    assert str(error.value) == allowance.PLAN_ENDED_COPY and error.value.reason == "plan_lapsed"
+    during = FakeDB(owner, sub_row(plan_key="pro", status="custom",
+                                   pending_change={"plan_key": "pro", "at": (NOW + timedelta(days=1)).isoformat()}))
+    assert await allowance.upload_refusal(during, owner, owner.id) is None
+
+
 async def test_no_subscription_is_lapsed_and_logged(caplog):
     owner = firm()
     db = FakeDB(owner)

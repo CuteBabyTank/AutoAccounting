@@ -151,7 +151,7 @@ function FirmDialog({ firm, plans, busy, onAction, onPool, onClose }: {
   const [moveTo, setMoveTo] = useState("");
   const [poolPages, setPoolPages] = useState("500");
   const [reason, setReason] = useState("");
-  const movable = plans.filter((p) => (p.kind === "personal" || p.kind === "seats") && !p.archived_at);
+  const movable = plans.filter((p) => (p.kind === "personal" || p.kind === "seats") && p.key !== "trial" && !p.archived_at);
   const trialish = firm.plan_key === "trial";
   const inRange = (v: string, lo: number, hi: number) => v.trim() !== "" && Number.isInteger(Number(v)) && Number(v) >= lo && Number(v) <= hi;
   const customOk = inRange(seats, 1, 1000) && inRange(pages, 0, 1_000_000) && inRange(tokens, 0, 100_000_000);

@@ -135,3 +135,16 @@ def test_exact_boundaries_are_lapsed():
 
 def test_googlemail_and_gmail_are_one_address():
     assert normalize_email("j.doe+x@googlemail.com") == normalize_email("jdoe@gmail.com") == "jdoe@gmail.com"
+
+
+def test_moved_off_custom_lapses_when_the_notice_ends():
+    def moved(at):
+        return SubView("pro", "custom", custom_limits=CL, pending_change={"plan_key": "pro", "at": at.isoformat()})
+    before, after = moved(NOW + D), moved(NOW - D)
+    assert (plan_state(before, NOW), lapse_reason(before, NOW)) == ("custom", None)
+    assert seat_limits(before, PRO, "pro", NOW) == (5000, 900000)
+    assert (plan_state(after, NOW), lapse_reason(after, NOW)) == ("lapsed", "ended")
+    assert lapse_reason(moved(NOW), NOW) == "ended"  # at == now is due
+    paid = SubView("pro", "active", custom_limits=CL, pending_change={"plan_key": "pro", "at": (NOW - D).isoformat()})
+    assert plan_state(paid, NOW) == "active"  # a Polar payment before or after `at` is unaffected
+    assert plan_state(SubView("custom", "custom", custom_limits=CL, pending_change={"at": (NOW - D).isoformat()}), NOW) == "custom"

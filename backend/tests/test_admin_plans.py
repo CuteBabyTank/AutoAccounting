@@ -177,13 +177,44 @@ def test_move_custom_to_pro_sets_a_30_day_notice(monkeypatch, world):
     assert events(world)[0].action == "move_plan"
 
 
-def test_move_to_trial_starts_the_trial_after_the_notice(monkeypatch, world):
+def test_move_to_trial_is_refused(monkeypatch, world):
     row = sub_row(world.firm, plan_key="custom", status="custom", trial_ends_at=None, custom_limits={"seats": 1})
     monkeypatch.setattr(ap, "_locked_subscription", AsyncMock(return_value=row))
-    world.db.execute.return_value = one(Plan(key="trial", name="Trial", kind="personal", public=True, sort=0))
-    put(world, move_to="trial")
-    at = datetime.fromisoformat(row.pending_change["at"])
-    assert row.status == "trial" and row.trial_ends_at == at + timedelta(days=30)
+    with pytest.raises(HTTPException) as e:
+        put(world, move_to="trial")
+    assert e.value.status_code == 409
+    assert e.value.detail == {"code": "bad_move", "message": "Use Set Custom or Extend trial instead."}
+    assert (row.plan_key, row.status, row.pending_change) == ("custom", "custom", None)
+    assert world.db.bound == str(world.admin.id)
+
+
+def test_move_is_refused_while_a_change_is_scheduled(monkeypatch, world):
+    row = sub_row(world.firm, plan_key="pro", status="custom", trial_ends_at=None,
+                  pending_change={"plan_key": "pro", "at": (NOW + timedelta(days=5)).isoformat()})
+    monkeypatch.setattr(ap, "_locked_subscription", AsyncMock(return_value=row))
+    with pytest.raises(HTTPException) as e:
+        put(world, move_to="max")
+    assert e.value.status_code == 409 and e.value.detail["code"] == "pending"
+    assert e.value.detail["message"] == "A plan change is already scheduled."
+
+
+def test_set_custom_is_refused_while_a_polar_plan_is_live(monkeypatch, world):
+    soon, past = (NOW + timedelta(days=3)).isoformat(), (NOW - timedelta(days=3)).isoformat()
+    body = {"custom": {"seats": 2, "pages": 10, "casper_tokens": 10}}
+    for state in ({"personal": {"status": "active"}}, {"pro": {"status": "past_due"}},
+                  {"pro": {"status": "canceled", "period_end": soon}}):
+        row = sub_row(world.firm, plan_key="pro", status="active", polar_state=state)
+        monkeypatch.setattr(ap, "_locked_subscription", AsyncMock(return_value=row))
+        with pytest.raises(HTTPException) as e:
+            put(world, **body)
+        assert e.value.status_code == 409 and e.value.detail == {"code": "polar_live",
+                                                                 "message": "Cancel this firm's Polar plan first."}
+        assert row.status == "active"
+    row = sub_row(world.firm, plan_key="pro", status="canceled", polar_state={"pro": {"status": "canceled",
+                                                                                      "period_end": past}})
+    monkeypatch.setattr(ap, "_locked_subscription", AsyncMock(return_value=row))
+    put(world, **body)
+    assert row.status == "custom"
 
 
 def test_move_refuses_a_firm_not_on_custom_and_bad_targets(monkeypatch, world):
@@ -213,6 +244,13 @@ def test_pool_grant_adds_an_entry_and_balance(world):
     for bad in (0, 100_001):
         with pytest.raises(ValidationError):
             ap.PoolIn(pages=bad, reason="x")
+
+
+def test_pool_error_restores_the_admin_binding(world):
+    world.db.execute.side_effect = RuntimeError("db down")
+    with pytest.raises(RuntimeError):
+        run(ap.grant_pool_pages(world.firm.id, ap.PoolIn(pages=5, reason="x"), db=world.db, admin=world.admin))
+    assert world.db.bound == str(world.admin.id)
 
 
 def test_pool_is_created_when_the_firm_has_none(world):
@@ -247,3 +285,27 @@ def test_firm_list_shows_state_usage_limit_and_pool(monkeypatch):
     assert len(out) == 1 and out[0]["firm_id"] == str(firm.id)
     assert (out[0]["plan_key"], out[0]["state"], out[0]["members"]) == ("pro", "active", 1)
     assert (out[0]["pages_used"], out[0]["pages_limit"], out[0]["pool_pages"]) == (120, 2000, 500)
+
+
+class R:
+    def __init__(self, rows): self.rows = rows
+    def scalars(self): return SimpleNamespace(all=lambda: self.rows)
+    def all(self): return self.rows
+
+
+def test_firm_list_empty():
+    admin = user(UserRole.ADMIN)
+    db = Db(admin.id)
+    db.execute = AsyncMock(side_effect=[R([]), R([])])  # owners, plans: nothing else is queried
+    assert run(ap.list_firm_plans(db=db, _admin=admin)) == []
+
+
+def test_firm_list_lapsed_trial_and_firm_without_a_row():
+    admin, a, b = user(UserRole.ADMIN), user(), user()
+    db = Db(admin.id)
+    trial = Plan(key="trial", name="Trial", kind="personal", pages=1000, casper_tokens=600000, min_seats=1)
+    over = sub_row(a, status="trial", trial_ends_at=NOW - timedelta(days=2))
+    db.execute = AsyncMock(side_effect=[R([a, b]), R([trial]), R([over]), R([(a.id, a.id, "pro")]), R([]), R([])])
+    out = {r["firm_id"]: r for r in run(ap.list_firm_plans(db=db, _admin=admin))}
+    assert out[str(a.id)]["state"] == "lapsed" and out[str(a.id)]["plan_key"] == "trial"
+    assert (out[str(b.id)]["plan_key"], out[str(b.id)]["state"], out[str(b.id)]["pages_limit"]) == (None, "lapsed", 0)

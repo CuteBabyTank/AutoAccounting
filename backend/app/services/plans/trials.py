@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.config import settings
 from app.dependencies import _SESSION_FIRM_KEY, _SESSION_USER_KEY, bind_session_user
@@ -112,5 +112,17 @@ async def grant_trial(db, firm_id: uuid.UUID, actor, now: datetime) -> None:
         await add_trial(db, firm_id, actor, now)
         await db.flush()
     finally:
-        if previous[0] is not None:
-            await bind_session_user(db, previous[0], previous[1])
+        await _restore(db, previous)
+
+
+async def _restore(db, previous: tuple[str | None, str | None]) -> None:
+    """Put back the binding read from `sync_session.info`; with none before, clear it (an unbound session: RLS
+    reads the empty settings as NULL and admits nothing)."""
+    if previous[0] is not None:
+        await bind_session_user(db, previous[0], previous[1])
+        return
+    info = db.sync_session.info
+    info.pop(_SESSION_USER_KEY, None)
+    info.pop(_SESSION_FIRM_KEY, None)
+    await db.execute(text("SELECT set_config('app.current_user_id', '', true), "
+                          "set_config('app.current_firm_id', '', true)"))

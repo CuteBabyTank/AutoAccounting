@@ -350,7 +350,9 @@ async def create_invite(db, *, firm: User, caller: User, email: str, role: Membe
 
 
 async def resend_invite(db, *, firm: User, caller: User, invite_id: uuid.UUID, now: datetime) -> tuple[Invite, str]:
-    """Same row, new token and expiry: the old link stops working. Audited; the caller commits and sends."""
+    """Same row, new token and expiry: the old link stops working. Audited; the caller commits and sends. The seat
+    is checked again (an expired invite holds none, and the plan may have changed), the invite itself left out."""
+    await db.execute(select(User.id).where(User.id == firm.id).with_for_update())  # the firm owner's row first
     row = await _invite_for_id(db, firm.id, invite_id)
     if row is None:
         raise HTTPException(404, "Invite not found")
@@ -358,6 +360,7 @@ async def resend_invite(db, *, firm: User, caller: User, invite_id: uuid.UUID, n
         raise HTTPException(403, "You can't invite someone with that role.")
     if row.accepted_at is not None or row.revoked_at is not None:
         raise HTTPException(409, "This invite was already accepted or cancelled.")
+    await _check_seat(db, firm, row.seat_level or "pro", [row], now)
     _limit(firm.id, row.email)
     before = audit.snapshot(row, AUDIT_FIELDS)
     raw, row.token_hash = new_token()

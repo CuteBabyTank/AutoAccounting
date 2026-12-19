@@ -240,3 +240,42 @@ async def test_admin_make_firm_keeps_an_existing_subscription(monkeypatch):
     monkeypatch.setattr(trials, "_subscription", AsyncMock(return_value=AASubscription(plan_key="custom")))
     await admin.promote_to_firm(target.id, admin.PromoteFirmRequest(), db=db, _admin=adm)
     assert not any(isinstance(r, AASubscription) for r, _ in db.written)
+
+
+async def test_a_firm_that_already_has_a_subscription_gets_no_trial_and_nothing_is_written(monkeypatch):
+    ready(monkeypatch)
+    monkeypatch.setattr(trials, "_subscription", AsyncMock(return_value=AASubscription(plan_key="custom")))
+    monkeypatch.setattr(memberships, "create_own_space", AsyncMock(return_value=Membership(
+        firm_id=uuid.uuid4(), user_id=uuid.uuid4(), role=MemberRole.ENTERPRISE, is_active=True)))
+    db = TrialDb(None)
+    monkeypatch.setattr(spaces, "bind_session_user", db.bind)
+    e = await refused(person(), db=db)
+    assert e.status_code == 409 and e.detail == {"code": "already_owner", "message": "You already have your own space."}
+    db.rollback.assert_awaited_once()
+    db.commit.assert_not_awaited()
+    assert not any(isinstance(r, AASubscription) for r, _ in db.written)
+
+
+async def test_grant_trial_clears_the_binding_when_there_was_none(monkeypatch):
+    db = TrialDb(None)
+    db.sync_session = SimpleNamespace(info={})
+
+    async def bind(_db, user_id, firm_id=None):
+        db.sync_session.info.update({_SESSION_USER_KEY: str(user_id), _SESSION_FIRM_KEY: str(firm_id)})
+    monkeypatch.setattr(trials, "bind_session_user", bind)
+    monkeypatch.setattr(trials, "_subscription", AsyncMock(return_value=None))
+    firm_id = uuid.uuid4()
+    await trials.grant_trial(db, firm_id, person(role=UserRole.ADMIN), NOW)
+    assert db.sync_session.info == {}
+    cleared = str(db.execute.await_args_list[-1].args[0])
+    assert "set_config('app.current_user_id', ''" in cleared and "set_config('app.current_firm_id', ''" in cleared
+
+
+async def test_grant_trial_restores_the_binding_even_when_it_fails(monkeypatch):
+    db = TrialDb("admin")
+    db.sync_session = SimpleNamespace(info={_SESSION_USER_KEY: "admin", _SESSION_FIRM_KEY: "admin"})
+    monkeypatch.setattr(trials, "bind_session_user", db.bind)
+    monkeypatch.setattr(trials, "_subscription", AsyncMock(side_effect=RuntimeError("db down")))
+    with pytest.raises(RuntimeError):
+        await trials.grant_trial(db, uuid.uuid4(), person(role=UserRole.ADMIN), NOW)
+    assert db.bound == "admin"

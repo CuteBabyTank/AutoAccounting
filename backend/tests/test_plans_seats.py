@@ -256,3 +256,72 @@ async def test_accept_writes_the_invites_seat_level(monkeypatch):
     db = SimpleNamespace(add=lambda r: None, flush=AsyncMock())
     membership = await invites.accept_row(db, row, user, NOW)
     assert membership.seat_level == "max"
+
+
+# --- resend checks the seat again ---------------------------------------------------------------------------------
+
+def stored_invite(seat_db, firm_id, **kw):
+    """An invite in the SQLite double plus the same row as a Python object (what _invite_for_id returns)."""
+    row_id = seat_db.invite(firm_id, **kw)
+    expired = kw.get("expired", False)
+    return Invite(id=row_id, firm_id=firm_id, email="ana@firm.ph", role=MemberRole.EMPLOYEE, token_hash="a" * 64,
+                  invited_by=firm_id, created_at=NOW, accepted_at=None, revoked_at=None,
+                  seat_level=kw.get("level", "pro"),
+                  expires_at=NOW - timedelta(hours=1) if expired else NOW + timedelta(days=7))
+
+
+async def resend(db, firm):
+    return await invites.resend_invite(db, firm=firm, caller=firm, invite_id=uuid.uuid4(), now=NOW)
+
+
+async def test_resending_an_expired_invite_needs_a_free_seat(monkeypatch, seat_db):
+    firm = owner_of(uuid.uuid4())
+    plan_is(monkeypatch, company(pro=2), COMPANY)
+    seat_db.member(firm.id)
+    old = stored_invite(seat_db, firm.id, expired=True)
+    seat_db.invite(firm.id)  # the seat filled by a newer invite while the old one was expired
+    monkeypatch.setattr(invites, "_invite_for_id", AsyncMock(return_value=old))
+    with pytest.raises(HTTPException) as e:
+        await resend(seat_db, firm)
+    assert e.value.status_code == 409 and e.value.detail["code"] == "no_seat"
+    assert old.expires_at < NOW and not invites.invite_firm_limiter._attempts  # untouched, no quota spent
+
+
+async def test_resending_on_a_personal_plan_is_upgrade(monkeypatch, seat_db):
+    firm = owner_of(uuid.uuid4())
+    plan_is(monkeypatch, SubView("pro", "active"), PRO)
+    seat_db.member(firm.id)
+    monkeypatch.setattr(invites, "_invite_for_id", AsyncMock(return_value=stored_invite(seat_db, firm.id)))
+    with pytest.raises(HTTPException) as e:
+        await resend(seat_db, firm)
+    assert e.value.status_code == 409 and e.value.detail["code"] == "upgrade"
+
+
+async def test_resending_a_live_invite_keeps_its_own_seat(monkeypatch, seat_db):
+    firm = owner_of(uuid.uuid4())
+    plan_is(monkeypatch, company(pro=2), COMPANY)
+    seat_db.member(firm.id)
+    live = stored_invite(seat_db, firm.id)  # holds the second seat itself
+    monkeypatch.setattr(invites, "_invite_for_id", AsyncMock(return_value=live))
+    row, raw = await resend(seat_db, firm)
+    assert row is live and raw and row.expires_at == NOW + invites.INVITE_TTL
+
+
+async def test_resend_locks_the_owner_row_before_the_invite(monkeypatch, seat_db):
+    firm = owner_of(uuid.uuid4())
+    plan_is(monkeypatch, company(pro=2), COMPANY)
+    seat_db.member(firm.id)
+    order = []
+    run = seat_db.execute
+
+    async def execute(statement, params=None):
+        order.append(str(statement).split()[1])
+        return await run(statement)
+    seat_db.execute = execute
+
+    async def invite_for_id(db, firm_id, invite_id):
+        order.append("invite")
+        return stored_invite(seat_db, firm_id)
+    monkeypatch.setattr(invites, "_invite_for_id", invite_for_id)
+    await resend(seat_db, firm)
+    assert order[:2] == ["users.id", "invite"]

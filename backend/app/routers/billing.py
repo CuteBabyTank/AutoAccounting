@@ -53,8 +53,16 @@ async def start_trial(request: Request, user: User = Depends(get_current_user), 
         raise _refuse("trial_used")
 
     async def subscription() -> None:
-        await trials.add_trial(db, user.id, user, now, label=user.email)
+        # Checked bound to the new space (RLS shows the firm's rows only there). A former owner's firm keeps its
+        # subscription row: no trial for it, and nothing is written (claim and space roll back).
+        if await trials.add_trial(db, user.id, user, now, label=user.email) is None:
+            raise _refuse("already_owner")
 
-    response = await open_own_space(db, user, also=subscription)
+    try:
+        response = await open_own_space(db, user, also=subscription)
+    except HTTPException:
+        await db.rollback()
+        logger.info("trial.refused user=%s reason=has_subscription", user.id)
+        raise
     logger.info("trial.started user=%s", user.id)
     return response

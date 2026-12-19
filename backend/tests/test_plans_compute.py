@@ -15,7 +15,7 @@ CUSTOM = PlanView("custom", "custom")
 
 
 def test_normalize_email():
-    assert normalize_email("J.Doe+x@GoogleMail.com") == "jdoe@googlemail.com"
+    assert normalize_email("J.Doe+x@GoogleMail.com") == "jdoe@gmail.com"
     assert normalize_email("a.b+c@firm.ph") == "a.b@firm.ph"
 
 
@@ -131,3 +131,7 @@ def test_exact_boundaries_are_lapsed():
     assert lapse_reason(SubView("pro", "canceled", current_period_end=NOW), NOW) == "ended"
     assert lapse_reason(SubView("custom", "custom", custom_limits={"ends_at": NOW.isoformat()}), NOW) == "ended"
     assert lapse_reason(SubView("trial", "lapsed"), NOW) == "trial_over"
+
+
+def test_googlemail_and_gmail_are_one_address():
+    assert normalize_email("j.doe+x@googlemail.com") == normalize_email("jdoe@gmail.com") == "jdoe@gmail.com"

@@ -48,11 +48,13 @@ class SeatUse(NamedTuple):
 
 
 def normalize_email(email: str) -> str:
-    """Lowercase; drop +tag everywhere; gmail.com / googlemail.com also drop dots in the name."""
+    """Lowercase; drop +tag everywhere; gmail.com / googlemail.com also drop dots in the name,
+    and googlemail.com reads as gmail.com."""
     local, _, domain = email.strip().lower().partition("@")
     local = local.split("+", 1)[0]
     if domain in _DOT_DOMAINS:
         local = local.replace(".", "")
+        domain = "gmail.com"  # the same mailbox
     return f"{local}@{domain}"
 
 

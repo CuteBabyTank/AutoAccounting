@@ -5,15 +5,20 @@ People join only through an emailed invite (``services/invites.py``); accepting 
 
 import uuid
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.dependencies import EnterpriseContext, get_db, get_enterprise_context, require_enterprise_owner
+from app.dependencies import (
+    EnterpriseContext, get_current_user, get_db, get_enterprise_context, require_enterprise_owner,
+)
 from app.models.membership import MemberRole, Membership
 from app.models.user import User, UserRole
+from app.routers.accounting_scope import scope_for
 from app.schemas.auth import FirmUsageResponse, InviteRequest, MemberAccess, MemberResponse, UpdateMemberRequest
 from app.services import access as access_rules
 from app.services import features, invites, memberships
@@ -40,6 +45,7 @@ def _member_response(membership: Membership, member: User, caller: User | None =
         access=MemberAccess(**access),
         access_summary=access_rules.summary(access, features.LABELS),
         can_edit_access=caller is not None and access_rules.can_manage(caller.role.value, membership.role.value),
+        seat_level=membership.seat_level or "pro",
     )
 
 
@@ -236,6 +242,27 @@ async def demote_to_employee(
 ):
     """Firm owner only: manager → employee."""
     return await _set_role(db, owner, member_id, MemberRole.MANAGER, MemberRole.EMPLOYEE)
+
+
+class SeatLevelIn(BaseModel):
+    level: Literal["pro", "max"]
+
+
+@router.put("/members/{member_id}/seat")
+async def set_member_seat(
+    member_id: uuid.UUID,
+    req: SeatLevelIn,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    """The space's owner only: move a person (the owner included) to a Pro or Max Company seat. 409 ``upgrade`` /
+    ``not_company`` off Company, ``no_seat`` (with the seat price) when the level is full."""
+    if user.role != UserRole.ENTERPRISE or scope_for(user) != user.id:
+        raise HTTPException(status_code=403, detail="Only the firm owner can change seats")
+    membership = await invites.set_seat_level(db, firm=user, caller=user, member_id=member_id, level=req.level,
+                                              now=datetime.now(timezone.utc))
+    await db.commit()
+    return {"user_id": str(member_id), "seat_level": membership.seat_level}
 
 
 # --- Invites ------------------------------------------------------------------------------------------------------

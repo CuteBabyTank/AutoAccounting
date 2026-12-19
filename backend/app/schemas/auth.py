@@ -99,6 +99,7 @@ class MemberResponse(BaseModel):
     access: MemberAccess = Field(default_factory=MemberAccess)
     access_summary: str = "Full access"
     can_edit_access: bool = False
+    seat_level: str = "pro"
 
 
 class FirmUsageResponse(BaseModel):

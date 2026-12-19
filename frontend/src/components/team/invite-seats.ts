@@ -2,7 +2,14 @@ import type { AxiosError } from "axios";
 import type { SeatLevel } from "@/types/plans";
 
 /** A 409 refusal from the invite route: `upgrade` (a personal plan) or `no_seat` (Company, no free seat). */
-export type SeatProblem = { code: "upgrade" | "no_seat"; message: string; level?: SeatLevel; price_month_cents?: number };
+export type SeatProblem = {
+  code: "upgrade" | "no_seat";
+  message: string;
+  level?: SeatLevel;
+  price_month_cents?: number;
+  /** Custom plan: seats are set by AutoAccounting, nothing to buy. */
+  custom?: boolean;
+};
 
 export const SEAT_PENDING = "Seat added, it will be ready in a moment. Try again shortly.";
 
@@ -13,11 +20,12 @@ export function seatProblem(e: unknown): SeatProblem | null {
 }
 
 /** What to offer next to a refusal: the Plans link for `upgrade`; "Add a seat" for `no_seat`, to the space's owner
- * only and only until a seat was bought here (never twice before a reload: each click would buy another seat). */
-export function seatOffer(problem: SeatProblem | null, owner: boolean, seatBought: boolean): "plans" | "add_seat" | null {
+ * on the Company plan only (never on Custom, whose seats AutoAccounting sets) and only until a seat was bought here
+ * (never twice before a reload: each click would buy another seat). */
+export function seatOffer(problem: SeatProblem | null, owner: boolean, seatBought: boolean, company: boolean): "plans" | "add_seat" | null {
   if (!problem) return null;
   if (problem.code === "upgrade") return "plans";
-  return owner && !seatBought ? "add_seat" : null;
+  return owner && company && !problem.custom && !seatBought ? "add_seat" : null;
 }
 
 export type SeatOutcome =

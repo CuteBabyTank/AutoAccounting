@@ -87,6 +87,9 @@ def new_token() -> tuple[str, str]:
     return raw, hash_token(raw)
 
 
+CUSTOM_NO_SEAT = "No free seat. Ask AutoAccounting to add a seat."
+
+
 def can_invite(caller_role: UserRole, role: MemberRole) -> bool:
     return role in _INVITER_ROLES.get(caller_role, ())
 
@@ -102,9 +105,11 @@ def seat_refusal(sub: SubView | None, plan: PlanView | None, level: str, taken: 
         return {"code": "upgrade", "message": UPGRADE}
     if taken < seat_capacity(sub, plan, now).get(level, 0):
         return None
+    if custom:  # seats on Custom are set by the platform admin: nothing to buy here
+        return {"code": "no_seat", "message": CUSTOM_NO_SEAT, "level": level, "custom": True}
     out = {"code": "no_seat", "message": f"No free {SEAT_NAMES[level]} seat. Add a seat to invite someone.",
            "level": level}
-    price = None if custom else ((plan.seat_levels or {}).get(level) or {}).get("price_month_cents")
+    price = ((plan.seat_levels or {}).get(level) or {}).get("price_month_cents")
     if price is not None:
         out["price_month_cents"] = int(price)
     return out
@@ -288,6 +293,48 @@ async def _check_seat(db, firm: User, level: str, replacing: list[Invite], now: 
     if problem:
         logger.info("invite.no_seat firm=%s code=%s level=%s", firm.id, problem["code"], level)
         raise HTTPException(409, problem)
+
+
+async def _live_membership(db, firm_id: uuid.UUID, user_id: uuid.UUID) -> Membership | None:
+    """The person's live membership of this firm (the owner's own included), locked."""
+    return (await db.execute(select(Membership).where(
+        Membership.firm_id == firm_id, Membership.user_id == user_id, Membership.removed_at.is_(None))
+        .with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
+
+
+async def set_seat_level(db, *, firm: User, caller: User, member_id: uuid.UUID, level: str,
+                         now: datetime) -> Membership:
+    """Move a live person of the firm (the owner included) to another Company seat level. Company plans only (409
+    ``upgrade`` on a personal plan, ``not_company`` on Custom, whose seats have one level); the target level needs a
+    free seat counting live members and pending invites at that level (the person isn't counted: they sit on the
+    other level), else 409 ``no_seat`` with the seat price. Under the firm owner's row lock, audited
+    (``team_member`` / ``seat_level``); the caller commits."""
+    if level not in SEAT_NAMES:
+        raise HTTPException(400, "Choose a Pro or Max seat.")
+    await db.execute(select(User.id).where(User.id == firm.id).with_for_update())  # the firm owner's row first
+    membership = await _live_membership(db, firm.id, member_id)
+    if membership is None:
+        raise HTTPException(404, "Member not found")
+    sub, plan = await allowance.load(db, firm.id)
+    if sub is not None and plan is not None and old_custom_applies(sub, plan, now):
+        raise HTTPException(409, {"code": "not_company", "message": "Seat levels are part of the Company plan.",
+                                  "custom": True})
+    if sub is None or plan is None or plan.kind != "seats":
+        raise HTTPException(409, {"code": "upgrade", "message": UPGRADE})
+    current = membership.seat_level or "pro"
+    if current == level:
+        return membership
+    taken = await _seats_taken(db, firm.id, level, [], now)
+    problem = seat_refusal(sub, plan, level, taken, now)
+    if problem:
+        logger.info("seat.no_seat firm=%s code=%s level=%s", firm.id, problem["code"], level)
+        raise HTTPException(409, problem)
+    membership.seat_level = level
+    audit.record(db, ent=firm.id, company_id=None, user=caller, entity="team_member", entity_id=member_id,
+                 action="seat_level", before={"seat_level": current}, after={"seat_level": level})
+    await db.flush()
+    logger.info("seat.level firm=%s member=%s level=%s", firm.id, member_id, level)
+    return membership
 
 
 async def _revoke_earlier(db, firm: User, caller: User, rows: list[Invite], now: datetime) -> None:

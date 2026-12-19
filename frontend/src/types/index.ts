@@ -29,6 +29,8 @@ export interface Member {
   access?: MemberAccess;
   access_summary?: string;
   can_edit_access?: boolean;
+  /** The Company seat they hold. */
+  seat_level?: "pro" | "max";
 }
 
 export type AssistantLevel = "off" | "read" | "write";

@@ -65,7 +65,7 @@ export default function InviteForm({ isOwner, onInvited }: { isOwner: boolean; o
 
   /** Owner, no free seat: buy one (prorated), then send the invite once more. A new level opens a Polar checkout. */
   async function addSeatAndRetry() {
-    if (busy || seatOffer(problem, buysSeats, seatBought) !== "add_seat" || !problem) return;
+    if (busy || seatOffer(problem, buysSeats, seatBought, company) !== "add_seat" || !problem) return;
     const value = email.trim();
     setError("");
     setNotice("");
@@ -158,10 +158,10 @@ export default function InviteForm({ isOwner, onInvited }: { isOwner: boolean; o
       {problem && (
         <div className="flex w-full flex-wrap items-center gap-2 text-sm text-[var(--alert-error-text)]">
           <span>{problem.message}</span>
-          {seatOffer(problem, buysSeats, seatBought) === "plans" && (
+          {seatOffer(problem, buysSeats, seatBought, company) === "plans" && (
             <Link href={PLANS_PATH} className="font-medium underline underline-offset-2">{buysSeats ? "Choose a plan" : "See plans"}</Link>
           )}
-          {seatOffer(problem, buysSeats, seatBought) === "add_seat" && (
+          {seatOffer(problem, buysSeats, seatBought, company) === "add_seat" && (
             <button
               type="button"
               disabled={busy}

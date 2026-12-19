@@ -91,6 +91,9 @@ export const teamApi = {
   accessCatalog: () => api.get<AccessArea[]>("/team/access-catalog").then((r) => r.data),
   setAccess: (id: string, access: MemberAccess) =>
     api.put<Member>(`/team/members/${seg(id)}/access`, access).then((r) => r.data),
+  /** Owner only, Company plans: move a person (the owner included) to a Pro or Max seat. */
+  setSeat: (id: string, level: "pro" | "max") =>
+    api.put<{ user_id: string; seat_level: "pro" | "max" }>(`/team/members/${seg(id)}/seat`, { level }).then((r) => r.data),
 };
 
 /** Platform admin. */

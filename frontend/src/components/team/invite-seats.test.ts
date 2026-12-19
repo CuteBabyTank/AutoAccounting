@@ -13,14 +13,20 @@ describe("seatProblem / seatOffer", () => {
     expect(seatProblem(refusal({ code: "other", message: "x" }))).toBeNull();
   });
   it("offers the Plans link on upgrade, to everyone", () => {
-    expect(seatOffer(seatProblem(refusal(UPGRADE)), false, false)).toBe("plans");
-    expect(seatOffer(seatProblem(refusal(UPGRADE)), true, false)).toBe("plans");
+    expect(seatOffer(seatProblem(refusal(UPGRADE)), false, false, false)).toBe("plans");
+    expect(seatOffer(seatProblem(refusal(UPGRADE)), true, false, false)).toBe("plans");
   });
   it("offers Add a seat to the owner only, and never after one was bought", () => {
     const p = seatProblem(refusal(NO_SEAT));
-    expect(seatOffer(p, true, false)).toBe("add_seat");
-    expect(seatOffer(p, false, false)).toBeNull();
-    expect(seatOffer(p, true, true)).toBeNull();
+    expect(seatOffer(p, true, false, true)).toBe("add_seat");
+    expect(seatOffer(p, false, false, true)).toBeNull();
+    expect(seatOffer(p, true, true, true)).toBeNull();
+  });
+  it("never offers Add a seat on Custom or off the Company plan", () => {
+    const custom = seatProblem(refusal({ code: "no_seat", message: "No free seat. Ask AutoAccounting to add a seat.", level: "pro", custom: true }));
+    expect(custom?.custom).toBe(true);
+    expect(seatOffer(custom, true, false, true)).toBeNull();
+    expect(seatOffer(seatProblem(refusal(NO_SEAT)), true, false, false)).toBeNull();
   });
 });
 
@@ -39,7 +45,7 @@ describe("buySeatThenInvite", () => {
     expect(out).toEqual({ bought: true, outcome: { kind: "pending" } });
     expect(buy).toHaveBeenCalledTimes(1);
     expect(invite).toHaveBeenCalledTimes(1);
-    expect(seatOffer(seatProblem(refusal(NO_SEAT)), true, out.bought)).toBeNull();
+    expect(seatOffer(seatProblem(refusal(NO_SEAT)), true, out.bought, true)).toBeNull();
   });
   it("a level with no subscription goes to checkout without retrying", async () => {
     const invite = vi.fn();

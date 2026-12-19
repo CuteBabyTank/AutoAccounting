@@ -43,6 +43,7 @@ export const ENTITY_LABELS: Record<string, string> = {
 
 const ACTION_LABELS: Record<string, string> = {
   access: "Changed access",
+  seat_level: "Changed seat",
   resend: "Resent",
   create: "Created",
   assign: "Assigned",

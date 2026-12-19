@@ -54,10 +54,12 @@ def test_company_needs_a_free_seat_at_the_level():
 
 
 def test_custom_has_only_pro_seats_and_no_price():
+    """Existing (Custom) firms can't buy seats: the refusal names AutoAccounting and offers no Add a seat."""
     sub = SubView("custom", "custom", custom_limits={"seats": 3, "pages": 2000, "casper_tokens": 600_000})
     assert invites.seat_refusal(sub, CUSTOM, "pro", 2, NOW) is None
     assert invites.seat_refusal(sub, CUSTOM, "pro", 3, NOW) == {
-        "code": "no_seat", "message": "No free Pro seat. Add a seat to invite someone.", "level": "pro"}
+        "code": "no_seat", "message": "No free seat. Ask AutoAccounting to add a seat.", "level": "pro",
+        "custom": True}
     assert invites.seat_refusal(sub, CUSTOM, "max", 0, NOW)["code"] == "no_seat"
 
 
@@ -325,3 +327,113 @@ async def test_resend_locks_the_owner_row_before_the_invite(monkeypatch, seat_db
     monkeypatch.setattr(invites, "_invite_for_id", invite_for_id)
     await resend(seat_db, firm)
     assert order[:2] == ["users.id", "invite"]
+
+
+# --- changing a person's seat level (PUT /api/team/members/{id}/seat) -------------------------------------------
+
+def held(firm_id, user_id=None, level="pro"):
+    return Membership(id=uuid.uuid4(), firm_id=firm_id, user_id=user_id or uuid.uuid4(), role=MemberRole.EMPLOYEE,
+                      is_active=True, seat_level=level, removed_at=None)
+
+
+@pytest.fixture
+def audits(monkeypatch):
+    seen = []
+    monkeypatch.setattr(invites, "audit", SimpleNamespace(
+        snapshot=lambda *a: {}, record=lambda *a, **k: seen.append(k)))
+    return seen
+
+
+def membership_is(monkeypatch, row):
+    monkeypatch.setattr(invites, "_live_membership", AsyncMock(return_value=row))
+
+
+async def change(db, firm, member_id, level):
+    return await invites.set_seat_level(db, firm=firm, caller=firm, member_id=member_id, level=level, now=NOW)
+
+
+async def test_owner_moves_a_member_to_a_free_max_seat(monkeypatch, seat_db, audits):
+    firm = owner_of(uuid.uuid4())
+    plan_is(monkeypatch, company(pro=2, max=1), COMPANY)
+    seat_db.member(firm.id)
+    row = held(firm.id)
+    membership_is(monkeypatch, row)
+    out = await change(seat_db, firm, row.user_id, "max")
+    assert out.seat_level == "max"
+    assert audits and audits[0]["entity"] == "team_member" and audits[0]["action"] == "seat_level"
+    assert (audits[0]["before"], audits[0]["after"]) == ({"seat_level": "pro"}, {"seat_level": "max"})
+
+
+async def test_a_full_level_is_no_seat_with_its_price(monkeypatch, seat_db, audits):
+    firm = owner_of(uuid.uuid4())
+    plan_is(monkeypatch, company(pro=2, max=1), COMPANY)
+    seat_db.member(firm.id)
+    seat_db.invite(firm.id, level="max")  # a pending Max invite holds the only Max seat
+    row = held(firm.id)
+    membership_is(monkeypatch, row)
+    with pytest.raises(HTTPException) as e:
+        await change(seat_db, firm, row.user_id, "max")
+    assert e.value.status_code == 409 and e.value.detail["code"] == "no_seat"
+    assert e.value.detail["level"] == "max" and e.value.detail["price_month_cents"] == 9000
+    assert row.seat_level == "pro" and not audits
+
+
+async def test_the_owner_can_change_their_own_seat(monkeypatch, seat_db, audits):
+    firm = owner_of(uuid.uuid4())
+    plan_is(monkeypatch, company(pro=1, max=1), COMPANY)
+    row = held(firm.id, firm.id)
+    membership_is(monkeypatch, row)
+    assert (await change(seat_db, firm, firm.id, "max")).seat_level == "max"
+
+
+async def test_the_same_level_changes_nothing(monkeypatch, seat_db, audits):
+    firm = owner_of(uuid.uuid4())
+    plan_is(monkeypatch, company(pro=1), COMPANY)
+    row = held(firm.id, firm.id)
+    membership_is(monkeypatch, row)
+    assert (await change(seat_db, firm, firm.id, "pro")).seat_level == "pro" and not audits
+
+
+@pytest.mark.parametrize("sub,plan,code", [
+    (SubView("pro", "active"), PRO, "upgrade"),
+    (None, None, "upgrade"),
+    (SubView("custom", "custom", custom_limits={"seats": 3}), CUSTOM, "not_company"),
+])
+async def test_seat_levels_are_for_company_only(monkeypatch, seat_db, audits, sub, plan, code):
+    firm = owner_of(uuid.uuid4())
+    plan_is(monkeypatch, sub, plan)
+    row = held(firm.id)
+    membership_is(monkeypatch, row)
+    with pytest.raises(HTTPException) as e:
+        await change(seat_db, firm, row.user_id, "max")
+    assert e.value.status_code == 409 and e.value.detail["code"] == code and row.seat_level == "pro"
+
+
+async def test_someone_not_in_the_firm_is_404(monkeypatch, seat_db, audits):
+    firm = owner_of(uuid.uuid4())
+    plan_is(monkeypatch, company(pro=2, max=1), COMPANY)
+    membership_is(monkeypatch, None)
+    with pytest.raises(HTTPException) as e:
+        await change(seat_db, firm, uuid.uuid4(), "max")
+    assert e.value.status_code == 404
+
+
+async def test_seat_route_is_for_the_spaces_owner_only(monkeypatch):
+    firm = owner_of(uuid.uuid4())
+    firm.space_id = firm.id
+    called = AsyncMock(return_value=held(firm.id, level="max"))
+    monkeypatch.setattr(invites, "set_seat_level", called)
+    body = team.SeatLevelIn(level="max")
+    db = SimpleNamespace(commit=AsyncMock())
+    out = await team.set_member_seat(uuid.uuid4(), body, db=db, user=firm)
+    assert out["seat_level"] == "max" and called.await_args.kwargs["firm"] is firm
+    mgr = User(id=uuid.uuid4(), email="m@firm.test", role=UserRole.MANAGER, is_active=True, enterprise_id=firm.id)
+    mgr.space_id = firm.id
+    elsewhere = owner_of(uuid.uuid4())
+    elsewhere.role, elsewhere.space_id = UserRole.EMPLOYEE, firm.id  # owns a firm, works in this one
+    for who in (mgr, elsewhere):
+        with pytest.raises(HTTPException) as e:
+            await team.set_member_seat(uuid.uuid4(), body, db=db, user=who)
+        assert e.value.status_code == 403
+    with pytest.raises(ValueError):
+        team.SeatLevelIn(level="gold")

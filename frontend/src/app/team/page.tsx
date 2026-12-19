@@ -5,6 +5,9 @@ import { ShieldCheck } from "@phosphor-icons/react";
 import InviteForm from "@/components/team/InviteForm";
 import PendingInvites from "@/components/team/PendingInvites";
 import AccessPanel from "@/components/team/AccessPanel";
+import SeatPicker from "@/components/team/SeatPicker";
+import { plansApi } from "@/lib/plans-api";
+import type { BillingStatus, SeatLevel } from "@/types/plans";
 import { useAuth } from "@/lib/auth";
 import Hint from "@/components/guide/Hint";
 import ChecklistTemplates from "@/components/work/ChecklistTemplates";
@@ -34,6 +37,8 @@ export default function TeamPage() {
   const [error, setError] = useState("");
   const [showAudit, setShowAudit] = useState(false);
   const [accessFor, setAccessFor] = useState<Member | null>(null);
+  const [plan, setPlan] = useState<BillingStatus | null>(null);
+  const [ownSeat, setOwnSeat] = useState<SeatLevel | null>(null);
   const { on } = useFeatures();
   const guide = useGuide("team");
 
@@ -46,7 +51,19 @@ export default function TeamPage() {
     } catch (e) {
       setError(apiErrorMessage(e, "Couldn't load your team"));
     }
-  }, []);
+    if (user?.role !== "enterprise") return;
+    // The owner on a Company plan picks each person's seat (their own included, read from the seat list).
+    try {
+      const status = await plansApi.status();
+      setPlan(status);
+      if (status.plan_key === "company" && status.status !== "custom") {
+        const seats = (await plansApi.usage()).seats ?? [];
+        setOwnSeat((seats.find((s) => s.user_id === user.id)?.level as SeatLevel | undefined) ?? "pro");
+      }
+    } catch {
+      /* no seat pickers without the plan */
+    }
+  }, [user?.role, user?.id]);
 
   useEffect(() => {
     load();
@@ -67,6 +84,8 @@ export default function TeamPage() {
 
   // Managers can't act on other managers; only the owner promotes/demotes.
   const canEdit = (m: Member) => isOwner || m.role === "employee";
+  // Seat levels: the space's owner, on a Company plan (Custom has one kind of seat, set by AutoAccounting).
+  const picksSeats = user?.role === "enterprise" && plan?.plan_key === "company" && plan.status !== "custom";
 
   return (
     <div className="lp relative min-h-screen">
@@ -123,6 +142,13 @@ export default function TeamPage() {
           </div>
         )}
 
+        {picksSeats && ownSeat && user && (
+          <div className="mb-3 flex flex-wrap items-center gap-2 text-sm text-[var(--text-secondary)]">
+            <span>Your seat</span>
+            <SeatPicker userId={user.id} level={ownSeat} label="you" onChanged={load} />
+          </div>
+        )}
+
         <div data-tour="members" className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)]">
           <table className="w-full text-sm">
             <thead>
@@ -132,6 +158,11 @@ export default function TeamPage() {
                   Role <Hint>Employees upload and review documents. Managers can also set up clients and invite or deactivate staff. Deactivated members keep their account but can&apos;t sign in.</Hint>
                 </th>
                 <th className="px-4 py-3 font-medium">Status</th>
+                {picksSeats && (
+                  <th className="px-4 py-3 font-medium">
+                    Seat <Hint>Pro and Max seats come with different monthly pages and Casper use. A full level offers to add a seat.</Hint>
+                  </th>
+                )}
                 <th className="px-4 py-3 font-medium">
                   Access <Hint>Choose which areas each person can use and what Casper may do for them. Anything turned off disappears from their screens. The firm owner always has full access.</Hint>
                 </th>
@@ -147,6 +178,11 @@ export default function TeamPage() {
                   </td>
                   <td className="px-4 py-3">{roleLabel(m.role)}</td>
                   <td className="px-4 py-3">{m.is_active ? "Active" : "Deactivated"}</td>
+                  {picksSeats && (
+                    <td className="px-4 py-3">
+                      <SeatPicker userId={m.id} level={m.seat_level ?? "pro"} label={m.nickname || m.email} onChanged={load} />
+                    </td>
+                  )}
                   <td className="px-4 py-3">
                     {m.can_edit_access ? (
                       <button
@@ -197,7 +233,7 @@ export default function TeamPage() {
               ))}
               {members.length === 0 && (
                 <tr>
-                  <td colSpan={5} className="px-4 py-8 text-center text-sm text-[var(--text-secondary)]">
+                  <td colSpan={picksSeats ? 6 : 5} className="px-4 py-8 text-center text-sm text-[var(--text-secondary)]">
                     Just you so far. Invite a colleague by email above.
                   </td>
                 </tr>

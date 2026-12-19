@@ -9,19 +9,19 @@ with no `POLAR_ACCESS_TOKEN` (or no product ids yet) they answer 503 "Billing is
 502 "Billing is unavailable right now". `GET /status` is for any member. The app owns who sits in a seat; Polar only
 holds the counts, and the subscription row changes only when Polar's webhook says so.
 
-The webhook stores the event id first (its own transaction; a repeat id answers 200 without applying, unless its
-earlier apply crashed), then applies it (`services.polar.apply`). An apply failure is kept on the event row and still answers 200; only a failure to store
+The webhook stores the event id first (its own transaction; a repeat id answers 200 without applying, unless it
+never finished: see `claim_event`), then applies it (`services.polar.apply`). An apply failure is kept on the event row and still answers 200; only a failure to store
 the event is a 500 (Polar retries).
 """
 
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -154,8 +154,15 @@ def _return_url() -> str:
     return f"{settings.public_app_url}{PLANS_PATH}"
 
 
-def _paid(row: AASubscription | None) -> bool:
-    return row is not None and bool(row.polar_subscription_ids) and row.status in ("active", "past_due")
+def _paid(row: AASubscription | None, now: datetime) -> bool:
+    """A Polar plan is live: active, past due, or cancelled but still running to its period end."""
+    if row is None or not row.polar_subscription_ids:
+        return False
+    if row.status in ("active", "past_due"):
+        return True
+    end = row.current_period_end
+    return row.status == "canceled" and end is not None and (end if end.tzinfo else end.replace(
+        tzinfo=timezone.utc)) > now
 
 
 def _audit(db: AsyncSession, user: User, row: AASubscription | None, action: str, after: dict) -> None:
@@ -194,9 +201,10 @@ async def checkout(body: CheckoutIn, user: User = Depends(get_current_user), db:
     c = _client()
     plans = await _plans(db)
     row = await _subscription(db, firm)
-    if _paid(row):
-        raise _conflict("has_plan", "You already have a plan. Change it or add seats instead.")
-    people = len(await allowance.seat_levels(db, firm))
+    if _paid(row, datetime.now(timezone.utc)):
+        raise _conflict("has_plan", "You already have a plan. Change it on the Plans page.")
+    levels = await allowance.seat_levels(db, firm)
+    people = len(levels)
     plan = plans.get(body.plan)
     then = None
     if body.plan == "company":
@@ -207,6 +215,11 @@ async def checkout(body: CheckoutIn, user: User = Depends(get_current_user), db:
             raise _invalid("min_seats", f"Company needs at least {need} seats.")
         if total < people:
             raise _invalid("seats_short", f"Company needs a seat for each of your {people} people.")
+        for lvl, bought in (("pro", seats.pro), ("max", seats.max)):
+            sitting = sum(1 for v in levels.values() if (v or "pro") == lvl)
+            if bought < sitting:
+                raise _invalid("seats_short", f"{sitting} people in your space are on {lvl.capitalize()} seats: "
+                               f"buy at least {sitting} {lvl.capitalize()} seats.")
         level = "pro" if seats.pro > 0 else "max"
         count = seats.pro if level == "pro" else seats.max
         if level == "pro" and seats.max > 0:
@@ -237,6 +250,8 @@ async def change_seats(body: SeatsIn, user: User = Depends(get_current_user), db
     if (body.add is None) == (body.remove is None):
         raise _invalid("add_or_remove", "Add or remove seats, one at a time.")
     c = _client()
+    # The firm owner's row first (as every plan write): two seat changes at once run one after the other.
+    await db.execute(select(User.id).where(User.id == firm).with_for_update())
     plans = await _plans(db)
     row = await _subscription(db, firm)
     if row is None or row.plan_key != "company" or row.status not in ("active", "past_due", "canceled"):
@@ -393,19 +408,30 @@ async def status(user: User = Depends(get_current_user), db: AsyncSession = Depe
 
 # --- Polar: webhook ----------------------------------------------------------------------------------------------
 
+RECLAIM_AFTER = timedelta(minutes=10)
+
+
+async def claim_event(db: AsyncSession, event_id: str, event_type: str) -> bool:
+    """Insert the event id (no commit); False when it was already stored (a repeat delivery). A repeat of an event
+    that never finished is claimed again so the redelivery applies it: one whose apply failed (unprocessed with an
+    error, e.g. Polar was down for the re-fetch), or one left unprocessed for `RECLAIM_AFTER` (the instance died
+    mid-apply, or recording the outcome failed). The claim is one UPDATE that also restarts `received_at`, so one
+    claimant wins and the next stale check starts over."""
+    found = await db.execute(pg_insert(PolarEvent).values(id=event_id, type=event_type[:100])
+                             .on_conflict_do_nothing(index_elements=["id"]).returning(PolarEvent.id))
+    if found.scalar_one_or_none() is not None:
+        return True
+    again = await db.execute(update(PolarEvent).where(
+        PolarEvent.id == event_id, PolarEvent.processed_at.is_(None),
+        or_(PolarEvent.error.is_not(None), PolarEvent.received_at < func.now() - RECLAIM_AFTER),
+    ).values(error=None, received_at=func.now()).returning(PolarEvent.id))
+    return again.scalar_one_or_none() is not None
+
+
 async def store_event(event_id: str, event_type: str) -> bool:
-    """Insert the event id in its own transaction; False when it was already stored (a repeat delivery). A repeat
-    of an event whose apply crashed (unprocessed, with an error: e.g. Polar was down for the re-fetch) is claimed
-    again so a redelivery from Polar's dashboard can apply it; one claimant wins."""
+    """`claim_event` in its own transaction."""
     async with async_session() as db:
-        found = await db.execute(pg_insert(PolarEvent).values(id=event_id, type=event_type[:100])
-                                 .on_conflict_do_nothing(index_elements=["id"]).returning(PolarEvent.id))
-        stored = found.scalar_one_or_none() is not None
-        if not stored:
-            again = await db.execute(update(PolarEvent).where(
-                PolarEvent.id == event_id, PolarEvent.processed_at.is_(None), PolarEvent.error.is_not(None),
-            ).values(error=None).returning(PolarEvent.id))
-            stored = again.scalar_one_or_none() is not None
+        stored = await claim_event(db, event_id, event_type)
         await db.commit()
     return stored
 

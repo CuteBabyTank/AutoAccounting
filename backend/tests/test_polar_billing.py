@@ -70,7 +70,7 @@ def people(monkeypatch, firm, *levels):
 
 
 def db():
-    return SimpleNamespace(commit=AsyncMock(), add=lambda row: None)
+    return SimpleNamespace(commit=AsyncMock(), add=lambda row: None, execute=AsyncMock())
 
 
 # --- checkout ---------------------------------------------------------------------------------------------------
@@ -335,3 +335,50 @@ def test_polar_server_must_be_sandbox_or_production(monkeypatch):
     monkeypatch.setattr(config.settings, "polar_server", "staging")  # the module's own (some tests reload config)
     with pytest.raises(SystemExit):
         config.validate_secrets_at_startup()
+
+
+# --- fix round 1 ------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("days_left,refused", [(5, True), (-1, False)])
+async def test_checkout_while_a_cancelled_plan_still_runs_is_409(monkeypatch, catalogue, days_left, refused):
+    Polar().install(monkeypatch)
+    u = owner()
+    people(monkeypatch, u.id)
+    from datetime import timedelta
+    row = sub_row(enterprise_id=u.id, plan_key="pro", status="canceled", polar_subscription_ids={"personal": "s"},
+                  current_period_end=datetime.now(timezone.utc) + timedelta(days=days_left))
+    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=row))
+    if refused:
+        with pytest.raises(HTTPException) as e:
+            await billing.checkout(billing.CheckoutIn(plan="max", interval="month"), user=u, db=db())
+        assert e.value.status_code == 409 and e.value.detail == {
+            "code": "has_plan", "message": "You already have a plan. Change it on the Plans page."}
+    else:
+        assert "url" in await billing.checkout(billing.CheckoutIn(plan="max", interval="month"), user=u, db=db())
+
+
+async def test_company_checkout_needs_seats_at_each_level_people_sit_on(monkeypatch, catalogue):
+    Polar().install(monkeypatch)
+    u = owner()
+    people(monkeypatch, u.id, "max", "max")  # owner on Pro, two people on Max
+    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=None))
+    body = billing.CheckoutIn(plan="company", interval="month", seats={"pro": 2, "max": 1})
+    with pytest.raises(HTTPException) as e:
+        await billing.checkout(body, user=u, db=db())
+    assert e.value.status_code == 422 and "Max" in e.value.detail["message"]
+
+
+async def test_seat_changes_lock_the_owner_row_first(monkeypatch, catalogue):
+    Polar(body={"id": "sub_p", "seats": 3}).install(monkeypatch)
+    u = owner()
+    people(monkeypatch, u.id, "pro")
+    order = []
+    session = db()
+    session.execute = AsyncMock(side_effect=lambda stmt: order.append(str(stmt)))
+
+    async def sub(db_, firm):
+        order.append("subscription")
+        return company_row(u.id)
+    monkeypatch.setattr(billing, "_subscription", sub)
+    await billing.change_seats(billing.SeatsIn(level="pro", add=1), user=u, db=session)
+    assert "FOR UPDATE" in order[0] and "users" in order[0] and order[1] == "subscription"

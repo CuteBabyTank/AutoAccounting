@@ -7,8 +7,9 @@ locked first (the plan lock order, see `plans.allowance`).
 
 Subscription events are never trusted alone: the subscription is fetched again from Polar and that state is applied,
 but only when its `modified_at` (else the event's `timestamp`) is newer than what was last applied for the same
-Polar subscription (`polar_modified_at`, one entry per subscription key: personal | pro | max, since a Company firm
-has one Polar subscription per seat level). A move off Custom writes the new plan but keeps `custom_limits` for
+Polar subscription. The row follows one subscription per key (`polar_state`: personal | pro | max, since a Company
+firm has one Polar subscription per seat level) and derives its status, period and seats from them; a subscription
+it doesn't follow changes nothing unless it is active and newer than all of them (`apply_state`). A move off Custom writes the new plan but keeps `custom_limits` for
 `compute.PENDING_DAYS` via `pending_change`. `order.paid` for the page pack adds its pages to the pool once per order.
 Changes are audited as system events (`SYSTEM`).
 """
@@ -116,64 +117,106 @@ def _seats(fresh: dict) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 1
 
 
+_RANK = {"active": 3, "past_due": 2, "canceled": 1}
+_EPOCH = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _when(entry: dict, field: str) -> datetime:
+    return parse_time(entry.get(field)) or _EPOCH
+
+
+def _conflicts(state: dict, key: str) -> list[str]:
+    """The followed keys a subscription for `key` would replace: the same key, and the other kind (a personal plan
+    and Company seats never run together)."""
+    other_kind = list(LEVELS) if key == "personal" else ["personal"]
+    return [k for k in state if k == key or k in other_kind]
+
+
 def apply_state(row: AASubscription, sub_id: str, fresh: dict, product: Product, status: str,
                 modified: datetime, now: datetime) -> str:
-    """Write Polar's state into the row (no I/O). Returns applied | stale | superseded."""
-    key = product.key
-    ids = dict(row.polar_subscription_ids or {})
-    times = dict(row.polar_modified_at or {})
-    last = parse_time(times.get(key))
-    if ids.get(key) == sub_id and last is not None and modified <= last:
-        return "stale"
-    if status == "lapsed":
-        if ids.get(key) != sub_id:
-            return "superseded"  # a subscription we no longer follow has ended
-        ids.pop(key, None)
-        times.pop(key, None)
-        seats = dict(row.seats or {})
-        if key in LEVELS:
-            seats.pop(key, None)
-        if row.plan_key == product.plan_key and key in LEVELS and any(k in ids for k in LEVELS):
-            row.seats = seats  # the other seat level carries on
-        else:
-            row.status = "lapsed"
-            row.cancel_at_period_end = False
+    """Write one Polar subscription's state into the row (no I/O). Returns applied | stale | superseded.
+
+    The row follows one subscription per key (`polar_state`). A followed subscription is updated when Polar's
+    state is newer than what was applied; it is dropped when it ends. A subscription the row doesn't follow may only
+    take over its key (or the other kind's keys) when Polar says it is active and it was created after every followed
+    one; else it changes nothing (an old plan still billing, its scheduled cancel, its end, a losing parallel
+    checkout). The row's own fields are then derived from what is followed (`derive`)."""
+    state = {k: dict(v) for k, v in (row.polar_state or {}).items() if isinstance(v, dict)}
+    key = next((k for k, v in state.items() if v.get("id") == sub_id), None)
+    if key is not None:
+        if modified <= _when(state[key], "modified_at"):
+            return "stale"
+        if key != product.key:  # the same subscription moved to another product kind
+            state.pop(key)
+            for k in _conflicts(state, product.key):
+                state.pop(k)
     else:
-        leaving_custom = row.status == "custom" or row.plan_key == "custom"
-        if leaving_custom and row.custom_limits and not row.pending_change:
+        if status == "lapsed":
+            return "superseded"
+        conflicts = _conflicts(state, product.key)
+        if conflicts:
+            created = parse_time(fresh.get("created_at")) or parse_time(fresh.get("started_at"))
+            newest = max(_when(v, "created_at") for v in state.values())
+            if status != "active" or created is None or created <= newest:
+                return "superseded"
+            for k in conflicts:
+                logger.warning("polar.replaced firm=%s key=%s by=%s", row.enterprise_id, k, sub_id)
+                state.pop(k)
+    if status == "lapsed":
+        state.pop(product.key, None)
+    else:
+        was_custom = row.status == "custom" or row.plan_key == "custom"
+        if was_custom and row.custom_limits and not row.pending_change:
             row.pending_change = compute.pending_change(product.plan_key, now)
-        # One kind at a time: a personal subscription replaces seat subscriptions and the other way round
-        # (the old one is billed until the owner cancels it in the portal; logged).
-        other_kind = list(LEVELS) if key == "personal" else ["personal"]
-        replaced = [k for k in other_kind if k in ids] + ([key] if ids.get(key) not in (None, sub_id) else [])
-        for k in replaced:
-            logger.warning("polar.overlap firm=%s replaced=%s by=%s", row.enterprise_id, k, sub_id)
-            ids.pop(k, None)
-            times.pop(k, None)
-        if key == "personal":
-            seats = {"pro": 1}
-        else:
-            kept = row.seats if row.plan_key == product.plan_key else {}
-            seats = {k: v for k, v in (kept or {}).items() if k in LEVELS and k in ids}
-            seats[key] = _seats(fresh)
-        ids[key] = sub_id
-        times[key] = modified.isoformat()
-        row.plan_key = product.plan_key
-        row.status = status
-        row.interval = product.interval
-        row.seats = seats
         start, end = parse_time(fresh.get("current_period_start")), parse_time(fresh.get("current_period_end"))
-        row.current_period_start, row.current_period_end = start, end
-        if start is not None:
-            row.cycle_anchor = start  # yearly plans reset monthly from here (compute.cycle_window)
-        row.cancel_at_period_end = bool(fresh.get("cancel_at_period_end"))
+        created = parse_time(fresh.get("created_at")) or parse_time(fresh.get("started_at")) or start or modified
+        previous = state.get(product.key) or {}
+        state[product.key] = {
+            "id": sub_id, "plan_key": product.plan_key, "interval": product.interval, "status": status,
+            "seats": _seats(fresh), "period_start": start.isoformat() if start else None,
+            "period_end": end.isoformat() if end else None,
+            "cancel_at_period_end": bool(fresh.get("cancel_at_period_end")),
+            "created_at": previous.get("created_at") or created.isoformat(), "modified_at": modified.isoformat(),
+        }
         if isinstance(fresh.get("customer_id"), str):
             row.polar_customer_id = fresh["customer_id"][:100]
-    row.polar_subscription_ids = ids
-    row.polar_modified_at = times
+    row.polar_state = state
+    derive(row)
     if row.updated_from_event_at is None or modified > row.updated_from_event_at:
         row.updated_from_event_at = modified
     return "applied"
+
+
+def derive(row: AASubscription) -> None:
+    """The row's plan, status, period and seats from the followed subscriptions: the best status (active > past_due
+    > canceled), and the period of the first-bought one while it lives (then the next earliest), so buying or
+    cancelling another seat level never moves the page cycle; when all are cancelled, the latest period end. Nothing
+    followed = lapsed."""
+    state = row.polar_state or {}
+    row.polar_subscription_ids = {k: v["id"] for k, v in state.items()}
+    if not state:
+        row.status = "lapsed"
+        row.cancel_at_period_end = False
+        return
+    entries = list(state.values())
+    anchor = min(entries, key=lambda v: (_when(v, "created_at"), v["id"]))
+    row.plan_key = anchor["plan_key"]
+    row.interval = anchor["interval"]
+    row.status = max((v["status"] for v in entries), key=lambda s: _RANK.get(s, 0))
+    row.cancel_at_period_end = all(v.get("cancel_at_period_end") for v in entries)
+    start = parse_time(anchor.get("period_start"))
+    ends = [e for e in (parse_time(v.get("period_end")) for v in entries) if e is not None]
+    row.current_period_start = start
+    # The page cycle runs on the anchor's period. Only when everything followed is cancelled does the end decide
+    # when the plan stops (`compute.lapse_reason`), and then the latest one counts.
+    row.current_period_end = (max(ends) if ends else None) if row.status == "canceled" else \
+        parse_time(anchor.get("period_end"))
+    if start is not None:
+        row.cycle_anchor = start  # yearly plans reset monthly from here (compute.cycle_window)
+    if "personal" in state:
+        row.seats = {"pro": 1}
+    else:
+        row.seats = {k: int(state[k]["seats"]) for k in LEVELS if k in state}
 
 
 async def _plans(db: AsyncSession) -> list[Plan]:
@@ -225,7 +268,7 @@ async def _subscription_event(db: AsyncSession, event: dict, client: PolarClient
         if status == "lapsed":
             return "superseded"
         row = AASubscription(id=uuid.uuid4(), enterprise_id=owner.id, plan_key=product.plan_key, status=status,
-                             seats={}, polar_subscription_ids={}, polar_modified_at={}, cancel_at_period_end=False,
+                             seats={}, polar_subscription_ids={}, polar_state={}, cancel_at_period_end=False,
                              created_at=now, updated_at=now)
         db.add(row)
     before = None if created else audit.snapshot(row, AUDIT_FIELDS)

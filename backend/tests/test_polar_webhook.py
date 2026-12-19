@@ -222,17 +222,19 @@ def plans():
 
 def sub_row(**kw):
     base = dict(id=uuid.uuid4(), enterprise_id=FIRM, plan_key="trial", status="trial", seats={"pro": 1},
-                polar_subscription_ids={}, polar_modified_at={}, cancel_at_period_end=False, custom_limits=None,
+                polar_subscription_ids={}, cancel_at_period_end=False, custom_limits=None,
                 pending_change=None, updated_from_event_at=None, created_at=NOW - timedelta(days=3))
     base.update(kw)
     return AASubscription(**base)
 
 
-def polar_sub(sid="sub_1", product="prod_pro_m", status="active", modified=NOW, seats=None, **kw):
+def polar_sub(sid="sub_1", product="prod_pro_m", status="active", modified=NOW, seats=None, created=NOW,
+              start=NOW, **kw):
     out = {"id": sid, "status": status, "product_id": product, "customer_id": "cus_1",
-           "customer": {"external_id": str(FIRM)}, "current_period_start": NOW.isoformat(),
-           "current_period_end": (NOW + timedelta(days=31)).isoformat(), "cancel_at_period_end": False,
-           "modified_at": modified.isoformat() if modified else None, "seats": seats, "ended_at": None}
+           "customer": {"external_id": str(FIRM)}, "current_period_start": start.isoformat(),
+           "current_period_end": (start + timedelta(days=31)).isoformat(), "cancel_at_period_end": False,
+           "modified_at": modified.isoformat() if modified else None, "seats": seats, "ended_at": None,
+           "created_at": created.isoformat()}
     out.update(kw)
     return out
 
@@ -425,3 +427,114 @@ def test_product_map_reads_every_shape():
     assert found["prod_cm_m"] == polar_apply.Product("company", "month", "max")
     assert found["prod_pack"] == polar_apply.Product("pack", None, "pack")
     assert len(found) == 9
+
+
+# --- one row, several Polar subscriptions (fix round 1) ---------------------------------------------------------
+
+def view(row):
+    return _sub_view(row)
+
+
+async def test_cancelling_the_max_level_never_ends_an_active_pro_level(bound):
+    db = FakeDb(owner(), sub_row())
+    pro = {"sub_p": polar_sub("sub_p", "prod_cp_m", seats=3)}
+    await polar_apply.handle(db, sub_event(sid="sub_p"), mock_client(pro), NOW)
+    mid = NOW + timedelta(days=5)
+    before = compute.cycle_window(view(db.row), mid)
+    later = NOW + timedelta(days=10)
+    mx = {"sub_m": polar_sub("sub_m", "prod_cm_m", seats=1, created=later, start=later, modified=later)}
+    await polar_apply.handle(db, sub_event(sid="sub_m"), mock_client(mx), later)
+    assert compute.cycle_window(view(db.row), mid) == before  # buying Max seats doesn't move the page cycle
+    cancel = {"sub_m": polar_sub("sub_m", "prod_cm_m", seats=1, created=later, start=later,
+                                 modified=later + timedelta(hours=1), cancel_at_period_end=True)}
+    await polar_apply.handle(db, sub_event("subscription.canceled", "sub_m"), mock_client(cancel), later)
+    r = db.row
+    max_end = later + timedelta(days=31)
+    assert r.status == "active" and r.cancel_at_period_end is False
+    assert compute.plan_state(view(r), max_end + timedelta(days=1)) == "active"
+    assert compute.cycle_window(view(r), mid) == before
+    gone = {"sub_m": polar_sub("sub_m", "prod_cm_m", status="canceled", created=later, start=later,
+                               modified=max_end)}
+    await polar_apply.handle(db, sub_event("subscription.revoked", "sub_m"), mock_client(gone), max_end)
+    assert (r.status, r.seats, r.polar_subscription_ids) == ("active", {"pro": 3}, {"pro": "sub_p"})
+    assert compute.cycle_window(view(r), mid) == before
+
+
+async def test_the_cycle_reanchors_on_the_next_level_when_the_first_ends(bound):
+    db = FakeDb(owner(), sub_row())
+    later = NOW + timedelta(days=10)
+    await polar_apply.handle(db, sub_event(sid="sub_p"), mock_client({"sub_p": polar_sub("sub_p", "prod_cp_m")}), NOW)
+    mx = {"sub_m": polar_sub("sub_m", "prod_cm_m", created=later, start=later, modified=later)}
+    await polar_apply.handle(db, sub_event(sid="sub_m"), mock_client(mx), later)
+    gone = {"sub_p": polar_sub("sub_p", "prod_cp_m", status="canceled", modified=later + timedelta(hours=1))}
+    await polar_apply.handle(db, sub_event("subscription.revoked", "sub_p"), mock_client(gone), later)
+    assert db.row.current_period_start == later and db.row.seats == {"max": 1}
+
+
+async def test_all_levels_cancelled_run_to_the_latest_end(bound):
+    db = FakeDb(owner(), sub_row())
+    later = NOW + timedelta(days=10)
+    for sid, product, created in (("sub_p", "prod_cp_m", NOW), ("sub_m", "prod_cm_m", later)):
+        state = {sid: polar_sub(sid, product, created=created, start=created, modified=created,
+                                cancel_at_period_end=True)}
+        await polar_apply.handle(db, sub_event(sid=sid), mock_client(state), created)
+    assert db.row.status == "canceled" and db.row.current_period_end == later + timedelta(days=31)
+
+
+async def company_firm(bound_db=None):
+    db = bound_db or FakeDb(owner(), sub_row())
+    pro = {"sub_p": polar_sub("sub_p", "prod_cp_m", seats=3, created=NOW)}
+    await polar_apply.handle(db, sub_event(sid="sub_p"), mock_client(pro), NOW)
+    return db
+
+
+def snapshot(row):
+    return (row.plan_key, row.status, dict(row.seats), dict(row.polar_subscription_ids), row.current_period_end,
+            row.cancel_at_period_end)
+
+
+async def test_an_old_personal_plans_scheduled_cancel_leaves_company_alone(bound):
+    db = await company_firm()
+    before = snapshot(db.row)
+    old = {"sub_old": polar_sub("sub_old", "prod_pro_m", created=NOW - timedelta(days=60),
+                                modified=NOW + timedelta(hours=1), cancel_at_period_end=True)}
+    assert await polar_apply.handle(db, sub_event("subscription.updated", "sub_old"), mock_client(old), NOW) \
+        == "superseded"
+    assert snapshot(db.row) == before
+    ended = {"sub_old": polar_sub("sub_old", "prod_pro_m", status="canceled", created=NOW - timedelta(days=60),
+                                  modified=NOW + timedelta(days=2))}
+    assert await polar_apply.handle(db, sub_event("subscription.revoked", "sub_old"), mock_client(ended), NOW) \
+        == "superseded"
+    assert snapshot(db.row) == before
+    renewal = {"sub_old": polar_sub("sub_old", "prod_pro_m", created=NOW - timedelta(days=60),
+                                    modified=NOW + timedelta(days=3))}
+    assert await polar_apply.handle(db, sub_event("subscription.updated", "sub_old"), mock_client(renewal), NOW) \
+        == "superseded"
+    assert snapshot(db.row) == before
+
+
+async def test_a_newer_active_personal_plan_replaces_company(bound):
+    db = await company_firm()
+    newer = {"sub_new": polar_sub("sub_new", "prod_max_m", created=NOW + timedelta(days=1),
+                                  modified=NOW + timedelta(days=1))}
+    assert await polar_apply.handle(db, sub_event(sid="sub_new"), mock_client(newer), NOW) == "applied"
+    assert (db.row.plan_key, db.row.polar_subscription_ids, db.row.seats) == ("max", {"personal": "sub_new"},
+                                                                               {"pro": 1})
+
+
+async def test_a_newer_scheduled_cancel_never_replaces(bound):
+    db = await company_firm()
+    before = snapshot(db.row)
+    newer = {"sub_new": polar_sub("sub_new", "prod_max_m", created=NOW + timedelta(days=1),
+                                  modified=NOW + timedelta(days=1), cancel_at_period_end=True)}
+    assert await polar_apply.handle(db, sub_event(sid="sub_new"), mock_client(newer), NOW) == "superseded"
+    assert snapshot(db.row) == before
+
+
+async def test_parallel_personal_checkouts_settle_on_the_newest(bound):
+    db = FakeDb(owner(), sub_row())
+    a = {"sub_a": polar_sub("sub_a", "prod_pro_m", created=NOW, modified=NOW)}
+    b = {"sub_b": polar_sub("sub_b", "prod_max_m", created=NOW + timedelta(minutes=1), modified=NOW)}
+    await polar_apply.handle(db, sub_event(sid="sub_b"), mock_client(b), NOW)
+    assert await polar_apply.handle(db, sub_event(sid="sub_a"), mock_client(a), NOW) == "superseded"
+    assert db.row.polar_subscription_ids == {"personal": "sub_b"} and db.row.plan_key == "max"

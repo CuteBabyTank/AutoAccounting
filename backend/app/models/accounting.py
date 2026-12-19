@@ -1347,6 +1347,9 @@ class AASubscription(Base):
     custom_limits: Mapped[dict | None] = mapped_column(JSONB, nullable=True)  # {seats, pages, casper_tokens, ends_at}
     pending_change: Mapped[dict | None] = mapped_column(JSONB, nullable=True)  # {plan_key, at}
     updated_from_event_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Polar's modified_at last applied per subscription key (personal|pro|max): a Company firm has one Polar
+    # subscription per seat level, so out-of-order checks are per subscription, not per row.
+    polar_modified_at: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now, server_default=text("now()"))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_now, onupdate=_now, server_default=text("now()"))
 

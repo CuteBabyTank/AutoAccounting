@@ -1,0 +1,427 @@
+"""Polar webhooks: Standard Webhooks signatures, stored-then-applied events, out-of-order safety, page packs."""
+
+import base64
+import hashlib
+import hmac
+import json
+import uuid
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from app.config import settings
+from app.models.accounting import AAPagePool, AAPagePoolEntry, AASubscription
+from app.models.plans import Plan
+from app.models.user import User, UserRole
+from app.routers import billing
+from app.services import memberships
+from app.services.plans import compute
+from app.services.plans.allowance import _plan_view, _sub_view
+from app.services.polar import apply as polar_apply
+from app.services.polar import webhook
+from app.services.polar.client import PolarClient
+
+NOW = datetime(2026, 12, 19, 3, tzinfo=timezone.utc)
+
+# The Standard Webhooks specification's own example.
+SPEC_SECRET = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+SPEC_ID = "msg_p5jXN8AQM9LWM0D4loKWxJek"
+SPEC_TS = "1614265330"
+SPEC_BODY = b'{"test": 2432232314}'
+SPEC_SIG = "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+SPEC_NOW = datetime.fromtimestamp(int(SPEC_TS), tz=timezone.utc)
+
+
+def headers(sig, msg_id=SPEC_ID, ts=SPEC_TS):
+    return {"webhook-id": msg_id, "webhook-timestamp": ts, "webhook-signature": sig}
+
+
+# --- signatures -------------------------------------------------------------------------------------------------
+
+def test_known_answer_signature():
+    assert webhook.sign(SPEC_BODY, SPEC_ID, SPEC_TS, SPEC_SECRET) == SPEC_SIG
+    with pytest.raises(ValueError, match="not an event"):  # signature good; the spec body just isn't an event
+        webhook.verify(SPEC_BODY, headers(SPEC_SIG), SPEC_SECRET, SPEC_NOW)
+
+
+def event_body(etype="order.paid", data=None):
+    return json.dumps({"type": etype, "timestamp": NOW.isoformat(), "data": data or {}}).encode()
+
+
+def test_good_signature_returns_the_event():
+    body = event_body()
+    sig = webhook.sign(body, SPEC_ID, SPEC_TS, SPEC_SECRET)
+    assert webhook.verify(body, headers(sig), SPEC_SECRET, SPEC_NOW)["type"] == "order.paid"
+
+
+def test_wrong_signature_is_refused():
+    body = event_body()
+    bad = "v1," + base64.b64encode(b"x" * 32).decode()
+    with pytest.raises(ValueError, match="bad signature"):
+        webhook.verify(body, headers(bad), SPEC_SECRET, SPEC_NOW)
+    with pytest.raises(ValueError):
+        webhook.verify(body, headers(webhook.sign(body, SPEC_ID, SPEC_TS, SPEC_SECRET)), "whsec_b3RoZXI=", SPEC_NOW)
+
+
+def test_timestamp_301_seconds_old_is_refused_300_is_fine():
+    body = event_body()
+    sig = webhook.sign(body, SPEC_ID, SPEC_TS, SPEC_SECRET)
+    assert webhook.verify(body, headers(sig), SPEC_SECRET, SPEC_NOW + timedelta(seconds=300))
+    with pytest.raises(ValueError, match="timestamp"):
+        webhook.verify(body, headers(sig), SPEC_SECRET, SPEC_NOW + timedelta(seconds=301))
+    with pytest.raises(ValueError, match="timestamp"):
+        webhook.verify(body, headers(sig), SPEC_SECRET, SPEC_NOW - timedelta(seconds=301))
+
+
+def test_several_signatures_one_valid_is_ok():
+    body = event_body()
+    good = webhook.sign(body, SPEC_ID, SPEC_TS, SPEC_SECRET)
+    other = "v1," + base64.b64encode(b"y" * 32).decode()
+    assert webhook.verify(body, headers(f"{other} v2,abc {good}"), SPEC_SECRET, SPEC_NOW)
+
+
+def test_legacy_raw_secret_is_used_as_utf8_bytes():
+    secret = "polar_whs_legacyraw0123456789"
+    body = event_body()
+    raw = hmac.new(secret.encode(), f"{SPEC_ID}.{SPEC_TS}.".encode() + body, hashlib.sha256).digest()
+    sig = "v1," + base64.b64encode(raw).decode()
+    assert webhook.verify(body, headers(sig), secret, SPEC_NOW)["type"] == "order.paid"
+
+
+def test_missing_headers_are_refused():
+    with pytest.raises(ValueError, match="missing"):
+        webhook.verify(event_body(), {"webhook-id": "x", "webhook-timestamp": SPEC_TS}, SPEC_SECRET, SPEC_NOW)
+
+
+# --- the route --------------------------------------------------------------------------------------------------
+
+_real_apply_event = billing.apply_event
+
+
+class Events:
+    """polar_events in memory, and what was applied."""
+
+    def __init__(self):
+        self.rows, self.applied = {}, []
+
+    def install(self, monkeypatch, outcome=(None, True)):
+        async def store(event_id, etype):
+            if event_id in self.rows:
+                return False
+            self.rows[event_id] = {"type": etype, "error": None, "processed": False}
+            return True
+
+        async def apply(event_id, event, now):
+            self.applied.append(event_id)
+            return outcome
+
+        async def finish(event_id, error, processed, now):
+            self.rows[event_id].update(error=error, processed=processed)
+        monkeypatch.setattr(billing, "store_event", store)
+        monkeypatch.setattr(billing, "apply_event", apply)
+        monkeypatch.setattr(billing, "finish_event", finish)
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setattr(settings, "polar_webhook_secret", SPEC_SECRET)
+    app = FastAPI()
+    app.include_router(billing.webhook_router, prefix="/api/polar")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+async def post(client, body, msg_id="msg_1", sig=None, now=None):
+    ts = str(int((now or datetime.now(timezone.utc)).timestamp()))
+    sig = sig or webhook.sign(body, msg_id, ts, SPEC_SECRET)
+    return await client.post("/api/polar/webhook", content=body, headers=headers(sig, msg_id, ts))
+
+
+async def test_route_refuses_a_bad_signature_with_401(client, monkeypatch):
+    events = Events()
+    events.install(monkeypatch)
+    r = await post(client, event_body(), sig="v1," + base64.b64encode(b"z" * 32).decode())
+    assert r.status_code == 401 and not events.rows
+
+
+async def test_route_without_a_secret_is_503(client, monkeypatch):
+    monkeypatch.setattr(settings, "polar_webhook_secret", "")
+    assert (await post(client, event_body())).status_code == 503
+
+
+async def test_duplicate_webhook_id_is_applied_once(client, monkeypatch):
+    events = Events()
+    events.install(monkeypatch)
+    assert (await post(client, event_body(), "msg_dup")).status_code == 200
+    r = await post(client, event_body(), "msg_dup")
+    assert r.status_code == 200 and r.json().get("duplicate") is True
+    assert events.applied == ["msg_dup"]
+
+
+async def test_storing_failure_is_500_and_nothing_applied(client, monkeypatch):
+    events = Events()
+    events.install(monkeypatch)
+    monkeypatch.setattr(billing, "store_event", AsyncMock(side_effect=RuntimeError("db down")))
+    assert (await post(client, event_body())).status_code == 500
+    assert events.applied == []
+
+
+async def test_unknown_customer_is_200_and_kept_as_an_error(client, monkeypatch):
+    events = Events()
+    events.install(monkeypatch)
+
+    class Session:
+        async def __aenter__(self): return SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock())
+        async def __aexit__(self, *a): return False
+    monkeypatch.setattr(billing, "apply_event", _real_apply_event)
+    monkeypatch.setattr(billing, "async_session", Session)
+    monkeypatch.setattr(polar_apply, "handle", AsyncMock(side_effect=polar_apply.Unapplied("unknown_customer")))
+    r = await post(client, event_body("order.paid"), "msg_unknown")
+    assert r.status_code == 200
+    assert events.rows["msg_unknown"] == {"type": "order.paid", "error": "unknown_customer", "processed": True}
+
+
+async def test_apply_crash_is_200_kept_unprocessed(client, monkeypatch):
+    events = Events()
+    events.install(monkeypatch)
+
+    class Session:
+        async def __aenter__(self): return SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock())
+        async def __aexit__(self, *a): return False
+    monkeypatch.setattr(billing, "apply_event", _real_apply_event)
+    monkeypatch.setattr(billing, "async_session", Session)
+    monkeypatch.setattr(polar_apply, "handle", AsyncMock(side_effect=KeyError("boom")))
+    assert (await post(client, event_body("subscription.updated"), "msg_crash")).status_code == 200
+    assert events.rows["msg_crash"]["error"] == "KeyError" and events.rows["msg_crash"]["processed"] is False
+
+
+# --- applying events --------------------------------------------------------------------------------------------
+
+FIRM = uuid.uuid4()
+
+
+def plans():
+    return [
+        Plan(key="pro", name="Pro", kind="personal", pages=2000, casper_tokens=600000, min_seats=1,
+             polar_product_ids={"month": "prod_pro_m", "year": "prod_pro_y"}, sort=10),
+        Plan(key="max", name="Max", kind="personal", pages=10000, casper_tokens=3000000, min_seats=1,
+             polar_product_ids={"month": "prod_max_m", "year": "prod_max_y"}, sort=20),
+        Plan(key="company", name="Company", kind="seats", pages=0, casper_tokens=0, min_seats=2,
+             seat_levels={"pro": {"pages": 2000, "casper_tokens": 600000},
+                          "max": {"pages": 10000, "casper_tokens": 3000000}},
+             polar_product_ids={"pro": {"month": "prod_cp_m", "year": "prod_cp_y"},
+                                "max": {"month": "prod_cm_m", "year": "prod_cm_y"}}, sort=30),
+        Plan(key="pack", name="Page pack", kind="pack", pages=500, casper_tokens=0, min_seats=1,
+             polar_product_ids={"once": "prod_pack"}, sort=40),
+        Plan(key="custom", name="Custom", kind="custom", pages=0, casper_tokens=0, min_seats=1, sort=50),
+    ]
+
+
+def sub_row(**kw):
+    base = dict(id=uuid.uuid4(), enterprise_id=FIRM, plan_key="trial", status="trial", seats={"pro": 1},
+                polar_subscription_ids={}, polar_modified_at={}, cancel_at_period_end=False, custom_limits=None,
+                pending_change=None, updated_from_event_at=None, created_at=NOW - timedelta(days=3))
+    base.update(kw)
+    return AASubscription(**base)
+
+
+def polar_sub(sid="sub_1", product="prod_pro_m", status="active", modified=NOW, seats=None, **kw):
+    out = {"id": sid, "status": status, "product_id": product, "customer_id": "cus_1",
+           "customer": {"external_id": str(FIRM)}, "current_period_start": NOW.isoformat(),
+           "current_period_end": (NOW + timedelta(days=31)).isoformat(), "cancel_at_period_end": False,
+           "modified_at": modified.isoformat() if modified else None, "seats": seats, "ended_at": None}
+    out.update(kw)
+    return out
+
+
+def mock_client(state: dict) -> PolarClient:
+    """A client whose GET /subscriptions/{id} answers `state[id]` (never the real Polar)."""
+    def answer(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET" and request.url.path.startswith("/v1/subscriptions/")
+        return httpx.Response(200, json=state[request.url.path.rsplit("/", 1)[1]])
+    return PolarClient("tok", "sandbox", transport=httpx.MockTransport(answer))
+
+
+class FakeDb:
+    """Just enough of a session for apply: users, the plan catalogue, one subscription row, the page pool."""
+
+    def __init__(self, owner, row=None):
+        self.owner, self.row, self.pool, self.entries, self.audits, self.added = owner, row, None, [], [], []
+        self.refresh, self.flush = AsyncMock(), AsyncMock()
+
+    def add(self, obj):
+        self.added.append(obj)
+        if isinstance(obj, AASubscription):
+            self.row = obj
+        elif isinstance(obj, AAPagePool):
+            self.pool = obj
+        elif isinstance(obj, AAPagePoolEntry):
+            self.entries.append(obj)
+        else:
+            self.audits.append(obj)
+
+    async def execute(self, stmt):
+        entity = stmt.column_descriptions[0]["entity"]
+        name = stmt.column_descriptions[0]["name"]
+        params = set(map(str, stmt.compile().params.values()))
+        if entity is Plan:
+            rows = plans()
+        elif entity is User:
+            rows = [self.owner] if self.owner and str(self.owner.id) in params else []
+        elif entity is AASubscription:
+            rows = [self.row] if self.row else []
+        elif entity is AAPagePool:
+            rows = [self.pool] if self.pool else []
+        elif entity is AAPagePoolEntry and name == "id":
+            rows = [e.id for e in self.entries if e.order_id in params]
+        else:
+            raise AssertionError(f"unexpected query {entity}")
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: rows),
+                               scalar_one_or_none=lambda: rows[0] if rows else None)
+
+
+def owner():
+    return User(id=FIRM, email="owner@example.test", role=UserRole.ENTERPRISE, is_active=True)
+
+
+@pytest.fixture
+def bound(monkeypatch):
+    binds = []
+
+    async def bind(db, user_id, firm_id=None):
+        binds.append((user_id, firm_id))
+    monkeypatch.setattr(polar_apply, "bind_session_user", bind)
+    monkeypatch.setattr(memberships, "membership_or_none",
+                        AsyncMock(side_effect=lambda db, f, u, lock=False: object() if f == u == FIRM else None))
+    return binds
+
+
+def sub_event(etype="subscription.updated", sid="sub_1"):
+    return {"type": etype, "timestamp": NOW.isoformat(), "data": {"id": sid}}
+
+
+async def test_subscription_event_applies_the_refetched_state_bound_to_the_owner(bound):
+    db = FakeDb(owner(), sub_row())
+    state = {"sub_1": polar_sub(product="prod_max_y")}
+    assert await polar_apply.handle(db, sub_event(), mock_client(state), NOW) == "applied"
+    r = db.row
+    assert (r.plan_key, r.status, r.interval, r.polar_subscription_ids) == ("max", "active", "year", {"personal": "sub_1"})
+    assert r.current_period_start == NOW and r.cycle_anchor == NOW and r.polar_customer_id == "cus_1"
+    assert bound == [(str(FIRM), str(FIRM))]
+    db.refresh.assert_awaited()  # the owner row lock
+    assert db.audits and db.audits[0].user_label.startswith("AutoAccounting (Polar")
+
+
+async def test_older_event_after_newer_is_ignored(bound):
+    db = FakeDb(owner(), sub_row())
+    newer = {"sub_1": polar_sub(product="prod_max_m", modified=NOW)}
+    assert await polar_apply.handle(db, sub_event(), mock_client(newer), NOW) == "applied"
+    older = {"sub_1": polar_sub(product="prod_pro_m", modified=NOW - timedelta(minutes=5))}
+    assert await polar_apply.handle(db, sub_event(), mock_client(older), NOW) == "stale"
+    assert db.row.plan_key == "max" and db.row.updated_from_event_at == NOW
+
+
+async def test_two_seat_levels_are_tracked_apart(bound):
+    """A Company firm's max-seat event modified earlier than the pro one still applies (another subscription)."""
+    db = FakeDb(owner(), sub_row())
+    pro = {"sub_p": polar_sub("sub_p", "prod_cp_m", seats=3, modified=NOW)}
+    await polar_apply.handle(db, sub_event(sid="sub_p"), mock_client(pro), NOW)
+    mx = {"sub_m": polar_sub("sub_m", "prod_cm_m", seats=1, modified=NOW - timedelta(hours=1))}
+    assert await polar_apply.handle(db, sub_event(sid="sub_m"), mock_client(mx), NOW) == "applied"
+    assert db.row.plan_key == "company" and db.row.seats == {"pro": 3, "max": 1}
+    gone = {"sub_m": polar_sub("sub_m", "prod_cm_m", status="canceled", modified=NOW + timedelta(hours=1))}
+    assert await polar_apply.handle(db, sub_event("subscription.revoked", "sub_m"), mock_client(gone), NOW) == "applied"
+    assert db.row.status == "active" and db.row.seats == {"pro": 3} and db.row.polar_subscription_ids == {"pro": "sub_p"}
+
+
+@pytest.mark.parametrize("status,cancel,etype,ours", [
+    ("trialing", False, "subscription.updated", "active"),
+    ("active", False, "subscription.active", "active"),
+    ("active", True, "subscription.canceled", "canceled"),
+    ("past_due", False, "subscription.updated", "past_due"),
+    ("unpaid", False, "subscription.updated", "past_due"),
+    ("canceled", True, "subscription.canceled", "canceled"),
+    ("canceled", False, "subscription.revoked", "lapsed"),
+    ("incomplete_expired", False, "subscription.updated", "lapsed"),
+    ("incomplete", False, "subscription.created", None),
+])
+def test_status_mapping(status, cancel, etype, ours):
+    assert polar_apply.map_status(etype, {"status": status, "cancel_at_period_end": cancel}) == ours
+
+
+async def test_revoked_lapses_the_plan(bound):
+    db = FakeDb(owner(), sub_row())
+    await polar_apply.handle(db, sub_event(), mock_client({"sub_1": polar_sub()}), NOW)
+    gone = {"sub_1": polar_sub(status="canceled", modified=NOW + timedelta(days=1))}
+    await polar_apply.handle(db, sub_event("subscription.revoked"), mock_client(gone), NOW)
+    assert db.row.status == "lapsed" and db.row.polar_subscription_ids == {}
+
+
+async def test_custom_firm_subscribing_to_pro_keeps_custom_limits_for_30_days(bound):
+    custom = {"seats": 4, "pages": 7000, "casper_tokens": 900000}
+    db = FakeDb(owner(), sub_row(plan_key="custom", status="custom", custom_limits=custom, seats={}))
+    await polar_apply.handle(db, sub_event(), mock_client({"sub_1": polar_sub()}), NOW)
+    r = db.row
+    assert (r.plan_key, r.status) == ("pro", "active") and r.custom_limits == custom
+    assert r.pending_change == {"plan_key": "pro", "at": (NOW + timedelta(days=30)).isoformat()}
+    sub, plan = _sub_view(r), _plan_view(plans()[0])
+    assert compute.seat_limits(sub, plan, "pro", NOW + timedelta(days=29)) == (7000, 900000)
+    assert compute.seat_limits(sub, plan, "pro", NOW + timedelta(days=30, seconds=1)) == (2000, 600000)
+    # A later event doesn't restart the 30 days.
+    later = {"sub_1": polar_sub(modified=NOW + timedelta(days=2))}
+    await polar_apply.handle(db, sub_event(), mock_client(later), NOW + timedelta(days=2))
+    assert r.pending_change["at"] == (NOW + timedelta(days=30)).isoformat()
+
+
+async def test_unknown_customer_or_product_is_unapplied(bound):
+    db = FakeDb(owner(), sub_row())
+    stranger = {"sub_1": polar_sub(customer={"external_id": str(uuid.uuid4())})}
+    with pytest.raises(polar_apply.Unapplied, match="unknown_customer"):
+        await polar_apply.handle(db, sub_event(), mock_client(stranger), NOW)
+    junk = {"sub_1": polar_sub(customer={"external_id": "not-a-uuid"})}
+    with pytest.raises(polar_apply.Unapplied, match="unknown_customer"):
+        await polar_apply.handle(db, sub_event(), mock_client(junk), NOW)
+    odd = {"sub_1": polar_sub(product="prod_other")}
+    with pytest.raises(polar_apply.Unapplied, match="unknown_product"):
+        await polar_apply.handle(db, sub_event(), mock_client(odd), NOW)
+    assert bound == [] and db.row.plan_key == "trial"  # nothing bound or written for strangers
+
+
+def order(order_id="ord_1", product="prod_pack", external=None):
+    return {"type": "order.paid", "timestamp": NOW.isoformat(),
+            "data": {"id": order_id, "product_id": product, "customer": {"external_id": external or str(FIRM)}}}
+
+
+async def test_order_paid_twice_adds_500_pages_once(bound):
+    db = FakeDb(owner())
+    assert await polar_apply.handle(db, order(), None, NOW) == "applied"
+    assert await polar_apply.handle(db, order(), None, NOW) == "duplicate_order"
+    assert db.pool.pages == 500 and len(db.entries) == 1
+    assert (db.entries[0].reason, db.entries[0].order_id) == ("pack", "ord_1")
+    assert bound and all(b == (str(FIRM), str(FIRM)) for b in bound)
+    assert await polar_apply.handle(db, order("ord_2"), None, NOW) == "applied"
+    assert db.pool.pages == 1000
+
+
+async def test_order_for_a_subscription_is_ignored(bound):
+    db = FakeDb(owner())
+    assert await polar_apply.handle(db, order(product="prod_pro_m"), None, NOW) == "ignored"
+    assert db.pool is None
+
+
+async def test_order_from_an_unknown_customer_is_unapplied(bound):
+    db = FakeDb(owner())
+    with pytest.raises(polar_apply.Unapplied, match="unknown_customer"):
+        await polar_apply.handle(db, order(external=str(uuid.uuid4())), None, NOW)
+    assert db.pool is None
+
+
+def test_product_map_reads_every_shape():
+    found = polar_apply.product_map(plans())
+    assert found["prod_pro_y"] == polar_apply.Product("pro", "year", "personal")
+    assert found["prod_cm_m"] == polar_apply.Product("company", "month", "max")
+    assert found["prod_pack"] == polar_apply.Product("pack", None, "pack")
+    assert len(found) == 9

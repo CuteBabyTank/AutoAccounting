@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     enable_dev_login: bool = False
     # Lets a signed-in person start their own space (POST /api/auth/spaces/own). Off by default.
     self_serve_spaces: bool = False
+    # Polar (the firm's own plan): API token ("" = "Billing isn't set up yet"; trials still work), the webhook's
+    # Standard Webhooks secret ("" = the webhook answers 503) and which Polar to use (sandbox | production).
+    polar_access_token: str = ""
+    polar_webhook_secret: str = ""
+    polar_server: str = "sandbox"
     # Shared with the Cloudflare Worker, which adds it as the X-AA-Origin header. With it, the Worker's
     # X-AA-Client-IP is trusted; with origin_lock too, requests without it (direct run.app calls) are refused.
     origin_secret: str = ""
@@ -170,6 +175,9 @@ settings = Settings()
 
 def validate_secrets_at_startup() -> None:
     """Refuse to start in production with default/insecure secrets."""
+    if settings.polar_server not in ("sandbox", "production"):
+        print("SECURITY ERROR: POLAR_SERVER must be sandbox or production", file=sys.stderr)
+        sys.exit(1)
     if settings.environment == "development":
         return
     errors: list[str] = []

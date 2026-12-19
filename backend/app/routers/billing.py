@@ -1,28 +1,58 @@
-"""Plans and billing for the firm's own AutoAccounting subscription (mounted at /api/billing).
+"""Plans and billing for the firm's own AutoAccounting subscription (mounted at /api/billing), and Polar's webhook
+(`webhook_router`, mounted at /api/polar).
 
 Outside /api/accounting, so no feature gate. `POST /trial` starts a free 30-day trial in a new own space; it opens
 together with "Start your own space" behind `SELF_SERVE_SPACES` (404 while that is off).
+
+Polar routes (checkout, seats, change, portal, pack) are for the owner of the current space only (403 otherwise);
+with no `POLAR_ACCESS_TOKEN` (or no product ids yet) they answer 503 "Billing isn't set up yet", and Polar trouble is
+502 "Billing is unavailable right now". `GET /status` is for any member. The app owns who sits in a seat; Polar only
+holds the counts, and the subscription row changes only when Polar's webhook says so.
+
+The webhook stores the event id first (its own transaction; a repeat id answers 200 without applying, unless its
+earlier apply crashed), then applies it (`services.polar.apply`). An apply failure is kept on the event row and still answers 200; only a failure to store
+the event is a 500 (Polar retries).
 """
 
 import logging
+import uuid
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import select
+from pydantic import BaseModel, Field
+from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.database import async_session
 from app.dependencies import get_current_user, get_db
 from app.edge import client_ip
+from app.models.accounting import AASubscription
+from app.models.plans import Plan, PolarEvent
 from app.models.user import User, UserRole
+from app.routers.accounting_scope import scope_for
 from app.routers.spaces import open_own_space
 from app.schemas.auth import TokenResponse
 from app.services import memberships
-from app.services.plans import trials
+from app.services.accounting import audit
+from app.services.plans import allowance, trials
+from app.services.plans.compute import plan_state
+from app.services.polar import apply as polar_apply
+from app.services.polar import client as polar_client
+from app.services.polar import webhook as polar_webhook
+from app.services.polar.client import PolarUnavailable
 
 logger = logging.getLogger("auth.audit")
+billing_log = logging.getLogger("billing")
 router = APIRouter()
+webhook_router = APIRouter()
+
+NOT_SET_UP = "Billing isn't set up yet"
+UNAVAILABLE = "Billing is unavailable right now"
+PLANS_PATH = "/accounting/plans"
 
 
 def _refuse(code: str) -> HTTPException:
@@ -66,3 +96,371 @@ async def start_trial(request: Request, user: User = Depends(get_current_user), 
         raise
     logger.info("trial.started user=%s", user.id)
     return response
+
+
+# --- Polar: owner routes -----------------------------------------------------------------------------------------
+
+def _owner_firm(user: User) -> uuid.UUID:
+    """The current space's firm id when the caller owns it; 403 for anyone else (managers, employees, the admin)."""
+    if user.role != UserRole.ENTERPRISE or scope_for(user) != user.id:
+        raise HTTPException(403, "Only the firm owner can change the plan")
+    return user.id
+
+
+def _client() -> polar_client.PolarClient:
+    if not polar_client.configured():
+        raise HTTPException(503, NOT_SET_UP)
+    return polar_client.get_client()
+
+
+def _conflict(code: str, message: str) -> HTTPException:
+    return HTTPException(409, {"code": code, "message": message})
+
+
+def _invalid(code: str, message: str) -> HTTPException:
+    return HTTPException(422, {"code": code, "message": message})
+
+
+def _unavailable(e: PolarUnavailable, firm: uuid.UUID, action: str) -> HTTPException:
+    billing_log.warning("polar.call_failed firm=%s action=%s error=%s", firm, action, type(e).__name__)
+    return HTTPException(502, UNAVAILABLE)
+
+
+async def _plans(db: AsyncSession) -> dict[str, Plan]:
+    return {p.key: p for p in (await db.execute(select(Plan))).scalars().all()}
+
+
+def product_id(plan: Plan | None, interval: str | None, level: str | None = None) -> str:
+    """The plan's Polar product id (`polar_product_ids`); 503 until `scripts.polar_setup` has written it."""
+    ids = (plan.polar_product_ids if plan else None) or {}
+    if level:
+        ids = ids.get(level) or {}
+    found = ids.get(interval or "once")
+    if not isinstance(found, str) or not found:
+        raise HTTPException(503, NOT_SET_UP)
+    return found
+
+
+async def _subscription(db: AsyncSession, firm: uuid.UUID) -> AASubscription | None:
+    return (await db.execute(select(AASubscription).where(AASubscription.enterprise_id == firm)
+                             .execution_options(populate_existing=True))).scalar_one_or_none()
+
+
+def _success_url() -> str:
+    return f"{settings.public_app_url}{PLANS_PATH}?checkout={{CHECKOUT_ID}}"
+
+
+def _return_url() -> str:
+    return f"{settings.public_app_url}{PLANS_PATH}"
+
+
+def _paid(row: AASubscription | None) -> bool:
+    return row is not None and bool(row.polar_subscription_ids) and row.status in ("active", "past_due")
+
+
+def _audit(db: AsyncSession, user: User, row: AASubscription | None, action: str, after: dict) -> None:
+    audit.record(db, ent=user.id, company_id=None, user=user, entity="subscription",
+                 entity_id=row.id if row is not None else user.id, action=action, before={}, after=after,
+                 always=True)
+
+
+class SeatCounts(BaseModel):
+    pro: int = Field(0, ge=0, le=10000)
+    max: int = Field(0, ge=0, le=10000)
+
+
+class CheckoutIn(BaseModel):
+    plan: Literal["pro", "max", "company"]
+    interval: Literal["month", "year"]
+    seats: SeatCounts | None = None
+
+
+class SeatsIn(BaseModel):
+    level: Literal["pro", "max"]
+    add: int | None = Field(None, ge=1, le=1000)
+    remove: int | None = Field(None, ge=1, le=1000)
+
+
+class ChangeIn(BaseModel):
+    plan: Literal["pro", "max", "company"]
+    interval: Literal["month", "year"]
+
+
+@router.post("/checkout")
+async def checkout(body: CheckoutIn, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """A Polar checkout for a new plan. Company buys one seat level per checkout (one Polar subscription per level):
+    Pro seats first when both are asked for; `then` names the level still to buy (POST /seats after this one)."""
+    firm = _owner_firm(user)
+    c = _client()
+    plans = await _plans(db)
+    row = await _subscription(db, firm)
+    if _paid(row):
+        raise _conflict("has_plan", "You already have a plan. Change it or add seats instead.")
+    people = len(await allowance.seat_levels(db, firm))
+    plan = plans.get(body.plan)
+    then = None
+    if body.plan == "company":
+        seats = body.seats or SeatCounts()
+        total = seats.pro + seats.max
+        need = max(plan.min_seats if plan else 2, 1)
+        if total < need:
+            raise _invalid("min_seats", f"Company needs at least {need} seats.")
+        if total < people:
+            raise _invalid("seats_short", f"Company needs a seat for each of your {people} people.")
+        level = "pro" if seats.pro > 0 else "max"
+        count = seats.pro if level == "pro" else seats.max
+        if level == "pro" and seats.max > 0:
+            then = {"level": "max", "seats": seats.max}
+        products, seat_count = [product_id(plan, body.interval, level)], count
+        meta = {"firm_id": str(firm), "plan_key": "company", "level": level}
+    else:
+        if people > 1:
+            raise _invalid("has_members", f"Your space has {people} people. Choose Company to keep them.")
+        products, seat_count = [product_id(plan, body.interval)], None
+        meta = {"firm_id": str(firm), "plan_key": body.plan}
+    try:
+        url = await c.create_checkout(products, str(firm), meta, _success_url(), seat_count, user.email or None)
+    except PolarUnavailable as e:
+        raise _unavailable(e, firm, "checkout") from None
+    billing_log.info("polar.checkout firm=%s plan=%s interval=%s seats=%s", firm, body.plan, body.interval,
+                     seat_count)
+    out: dict = {"url": url}
+    if then:
+        out["then"] = then
+    return out
+
+
+@router.post("/seats")
+async def change_seats(body: SeatsIn, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """Add or remove Company seats of one level. Adding to a level with no subscription opens a checkout for it."""
+    firm = _owner_firm(user)
+    if (body.add is None) == (body.remove is None):
+        raise _invalid("add_or_remove", "Add or remove seats, one at a time.")
+    c = _client()
+    plans = await _plans(db)
+    row = await _subscription(db, firm)
+    if row is None or row.plan_key != "company" or row.status not in ("active", "past_due", "canceled"):
+        raise _conflict("not_company", "Seats are part of the Company plan.")
+    sub_id = (row.polar_subscription_ids or {}).get(body.level)
+    try:
+        if body.add is not None:
+            if not sub_id:
+                plan = plans.get("company")
+                url = await c.create_checkout(
+                    [product_id(plan, row.interval or "month", body.level)], str(firm),
+                    {"firm_id": str(firm), "plan_key": "company", "level": body.level}, _success_url(), body.add,
+                    user.email or None)
+                billing_log.info("polar.seat_checkout firm=%s level=%s seats=%d", firm, body.level, body.add)
+                return {"url": url}
+            current = _seat_count(await c.get_subscription(sub_id))
+            seats = current + body.add
+            await c.update_seats(sub_id, seats)
+            action = "seats_add"
+        else:
+            if not sub_id:
+                raise _conflict("no_seats", f"There are no {body.level.capitalize()} seats to remove.")
+            current = _seat_count(await c.get_subscription(sub_id))
+            seats = current - body.remove
+            levels = await allowance.seat_levels(db, firm)
+            occupied = sum(1 for lvl in levels.values() if (lvl or "pro") == body.level)
+            if seats < occupied:
+                raise _conflict("seats_in_use", f"{occupied} {body.level.capitalize()} seats are in use. Remove "
+                                "someone or move them to another level first.")
+            others = sum(int(v) for k, v in (row.seats or {}).items() if k != body.level)
+            need = (plans["company"].min_seats if "company" in plans else 2)
+            if seats + others < need:
+                raise _conflict("min_seats", f"Company needs at least {need} seats.")
+            if seats == 0:
+                await c.cancel_at_period_end(sub_id, True)
+            else:
+                await c.update_seats(sub_id, seats)
+            action = "seats_remove"
+    except PolarUnavailable as e:
+        raise _unavailable(e, firm, "seats") from None
+    _audit(db, user, row, action, {"level": body.level, "seats": seats})
+    await db.commit()
+    billing_log.info("polar.seats firm=%s level=%s seats=%d", firm, body.level, seats)
+    return {"level": body.level, "seats": seats}
+
+
+def _seat_count(fresh: dict) -> int:
+    value = fresh.get("seats")
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 1
+
+
+@router.post("/change")
+async def change_plan(body: ChangeIn, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """Pro <-> Max and monthly <-> yearly through Polar's product change (prorated). Moving between a personal plan
+    and Company goes through the Polar portal (`{portal}`); Company -> personal is refused while others are in the
+    space."""
+    firm = _owner_firm(user)
+    c = _client()
+    plans = await _plans(db)
+    row = await _subscription(db, firm)
+    ids = (row.polar_subscription_ids if row else None) or {}
+    if row is None or not ids or row.status not in ("active", "past_due", "canceled"):
+        raise _conflict("no_subscription", "Choose a plan first.")
+    current_company = row.plan_key == "company"
+    if current_company and body.plan != "company":
+        people = len(await allowance.seat_levels(db, firm))
+        if people > 1:
+            raise _conflict("has_members", f"Your space has {people} people. Remove them before moving to a "
+                            "personal plan.")
+    try:
+        if current_company != (body.plan == "company"):
+            url = await c.customer_portal(str(firm), _return_url())
+            return {"portal": url}
+        if row.plan_key == body.plan and row.interval == body.interval:
+            return {"ok": True}
+        plan = plans.get(body.plan)
+        if current_company:
+            targets = [(ids[lvl], product_id(plan, body.interval, lvl)) for lvl in ("pro", "max") if ids.get(lvl)]
+        else:
+            if not ids.get("personal"):
+                raise _conflict("no_subscription", "Choose a plan first.")
+            targets = [(ids["personal"], product_id(plan, body.interval))]
+        for sub_id, pid in targets:
+            await c.change_product(sub_id, pid)
+    except PolarUnavailable as e:
+        raise _unavailable(e, firm, "change") from None
+    _audit(db, user, row, "change_request", {"plan_key": body.plan, "interval": body.interval})
+    await db.commit()
+    billing_log.info("polar.change firm=%s plan=%s interval=%s", firm, body.plan, body.interval)
+    return {"ok": True}
+
+
+@router.get("/portal")
+async def portal(user: User = Depends(get_current_user)):
+    firm = _owner_firm(user)
+    c = _client()
+    try:
+        return {"url": await c.customer_portal(str(firm), _return_url())}
+    except PolarUnavailable as e:
+        raise _unavailable(e, firm, "portal") from None
+
+
+@router.post("/pack")
+async def buy_pack(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """A checkout for one page pack (500 pages into the firm's pool once Polar says the order is paid)."""
+    firm = _owner_firm(user)
+    c = _client()
+    plans = await _plans(db)
+    try:
+        url = await c.create_checkout([product_id(plans.get("pack"), None)], str(firm),
+                                      {"firm_id": str(firm), "plan_key": "pack"}, _success_url(), None,
+                                      user.email or None)
+    except PolarUnavailable as e:
+        raise _unavailable(e, firm, "pack") from None
+    billing_log.info("polar.pack_checkout firm=%s", firm)
+    return {"url": url}
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return dt.isoformat() if dt else None
+
+
+@router.get("/status")
+async def status(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """The space's plan for any member; plan prices for the owner only."""
+    firm = scope_for(user)
+    owner = user.role == UserRole.ENTERPRISE and firm == user.id
+    sub, plan = await allowance.load(db, firm)
+    now = datetime.now(timezone.utc)
+    plans = await _plans(db)
+    out: dict = {
+        "plan_key": sub.plan_key if sub else None,
+        "plan_name": plans[sub.plan_key].name if sub and sub.plan_key in plans else None,
+        "state": plan_state(sub, now),
+        "status": sub.status if sub else None,
+        "seats": dict(sub.seats or {}) if sub else {},
+        "interval": sub.interval if sub else None,
+        "period_end": _iso(sub.current_period_end) if sub else None,
+        "trial_ends_at": _iso(sub.trial_ends_at) if sub else None,
+        "cancel_at_period_end": bool(sub.cancel_at_period_end) if sub else False,
+        "pending_change": sub.pending_change if sub else None,
+        "billing_configured": polar_client.configured(),
+        "is_owner": owner,
+    }
+    if owner:
+        out["prices"] = [
+            {"key": p.key, "name": p.name, "kind": p.kind, "price_month_cents": p.price_month_cents,
+             "price_year_cents": p.price_year_cents, "pages": p.pages, "casper_tokens": p.casper_tokens,
+             "seat_levels": p.seat_levels, "min_seats": p.min_seats, "currency": "usd"}
+            for p in sorted(plans.values(), key=lambda p: p.sort) if p.archived_at is None and (p.public or
+                                                                                            p.key == "pack")]
+    return out
+
+
+# --- Polar: webhook ----------------------------------------------------------------------------------------------
+
+async def store_event(event_id: str, event_type: str) -> bool:
+    """Insert the event id in its own transaction; False when it was already stored (a repeat delivery). A repeat
+    of an event whose apply crashed (unprocessed, with an error: e.g. Polar was down for the re-fetch) is claimed
+    again so a redelivery from Polar's dashboard can apply it; one claimant wins."""
+    async with async_session() as db:
+        found = await db.execute(pg_insert(PolarEvent).values(id=event_id, type=event_type[:100])
+                                 .on_conflict_do_nothing(index_elements=["id"]).returning(PolarEvent.id))
+        stored = found.scalar_one_or_none() is not None
+        if not stored:
+            again = await db.execute(update(PolarEvent).where(
+                PolarEvent.id == event_id, PolarEvent.processed_at.is_(None), PolarEvent.error.is_not(None),
+            ).values(error=None).returning(PolarEvent.id))
+            stored = again.scalar_one_or_none() is not None
+        await db.commit()
+    return stored
+
+
+async def apply_event(event_id: str, event: dict, now: datetime) -> tuple[str | None, bool]:
+    """(error, processed): apply under its own session. `Unapplied` events are processed with their code as the
+    error; any other failure keeps the exception's class name and stays unprocessed."""
+    async with async_session() as db:
+        try:
+            await polar_apply.handle(db, event, polar_client.get_client(), now)
+            await db.commit()
+            return None, True
+        except polar_apply.Unapplied as e:
+            await db.rollback()
+            return e.code, True
+        except Exception as e:  # noqa: BLE001 - kept on the event row; Polar's retry would be a duplicate id anyway
+            billing_log.exception("polar.apply_failed event=%s type=%s", event_id, event.get("type"))
+            await db.rollback()
+            return type(e).__name__[:100], False
+
+
+async def finish_event(event_id: str, error: str | None, processed: bool, now: datetime) -> None:
+    async with async_session() as db:
+        await db.execute(update(PolarEvent).where(PolarEvent.id == event_id).values(
+            processed_at=now if processed else None, error=error))
+        await db.commit()
+
+
+@webhook_router.post("/webhook")
+async def polar_webhook_route(request: Request):
+    secret = settings.polar_webhook_secret
+    if not secret:
+        raise HTTPException(503, NOT_SET_UP)
+    body = await request.body()
+    now = datetime.now(timezone.utc)
+    try:
+        event = polar_webhook.verify(body, request.headers, secret, now)
+    except ValueError:
+        raise HTTPException(401, "Unauthorized") from None
+    event_id = request.headers.get("webhook-id", "")
+    if len(event_id) > 100:
+        raise HTTPException(400, "Bad webhook id")
+    try:
+        stored = await store_event(event_id, str(event.get("type")))
+    except Exception:
+        billing_log.exception("polar.store_failed event=%s", event_id)
+        raise HTTPException(500, "Could not store the event") from None
+    if not stored:
+        billing_log.info("polar.duplicate event=%s", event_id)
+        return {"ok": True, "duplicate": True}
+    error, processed = await apply_event(event_id, event, now)
+    if error and processed:
+        billing_log.warning("polar.unapplied event=%s type=%s reason=%s", event_id, event.get("type"), error)
+    try:
+        await finish_event(event_id, error, processed, now)
+    except Exception:
+        billing_log.exception("polar.finish_failed event=%s", event_id)
+    return {"ok": True}

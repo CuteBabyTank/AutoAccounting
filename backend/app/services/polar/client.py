@@ -1,0 +1,118 @@
+"""Polar API client (plain httpx; never called from tests: they pass an ``httpx.MockTransport``).
+
+Paths checked against https://polar.sh/docs/api-reference (2026-12): ``POST /checkouts/``, ``POST /customer-sessions/``,
+``GET`` / ``PATCH /subscriptions/{id}`` (the update accepts ``seats`` + ``proration_behavior``,
+``cancel_at_period_end``, or ``product_id`` + ``proration_behavior`` for a plan change), ``POST /products/``.
+"""
+
+from __future__ import annotations
+
+import logging
+
+import httpx
+
+from app.config import settings
+
+logger = logging.getLogger(__name__)
+
+BASE_URLS = {"sandbox": "https://sandbox-api.polar.sh/v1", "production": "https://api.polar.sh/v1"}
+TIMEOUT_SECONDS = 15.0
+
+
+class PolarUnavailable(Exception):
+    """Polar can't be used right now: a transport error, a 5xx or a 401 (bad token)."""
+
+
+class PolarRejected(PolarUnavailable):
+    """Polar refused the request (any other 4xx). ``status`` is the HTTP status."""
+
+    def __init__(self, status: int, path: str) -> None:
+        super().__init__(f"Polar refused {path} ({status})")
+        self.status = status
+
+
+class PolarClient:
+    def __init__(self, token: str, server: str = "sandbox", transport: httpx.AsyncBaseTransport | None = None):
+        if server not in BASE_URLS:
+            raise ValueError(f"Unknown Polar server {server!r}")
+        self.token, self.base_url, self.transport = token, BASE_URLS[server], transport
+
+    async def _call(self, method: str, path: str, body: dict | None = None) -> dict:
+        try:
+            async with httpx.AsyncClient(base_url=self.base_url, timeout=TIMEOUT_SECONDS, transport=self.transport,
+                                         headers={"Authorization": f"Bearer {self.token}",
+                                                  "Accept": "application/json"}) as http:
+                resp = await http.request(method, path, json=body)
+        except httpx.HTTPError as e:
+            logger.warning("polar.transport_error method=%s path=%s error=%s", method, path, type(e).__name__)
+            raise PolarUnavailable(f"Polar unreachable ({type(e).__name__})") from e
+        if resp.status_code == 401 or resp.status_code >= 500:
+            logger.warning("polar.unavailable method=%s path=%s status=%d", method, path, resp.status_code)
+            raise PolarUnavailable(f"Polar answered {resp.status_code}")
+        if resp.status_code >= 400:
+            logger.warning("polar.rejected method=%s path=%s status=%d", method, path, resp.status_code)
+            raise PolarRejected(resp.status_code, path)
+        try:
+            data = resp.json()
+        except ValueError as e:
+            raise PolarUnavailable("Polar answered with something that isn't JSON") from e
+        if not isinstance(data, dict):
+            raise PolarUnavailable("Polar answered with something unexpected")
+        return data
+
+    @staticmethod
+    def _field(data: dict, key: str) -> str:
+        value = data.get(key)
+        if not isinstance(value, str) or not value:
+            raise PolarUnavailable(f"Polar's answer has no {key}")
+        return value
+
+    async def create_checkout(self, products: list[str], external_customer_id: str, metadata: dict,
+                              success_url: str, seats: int | None = None, customer_email: str | None = None) -> str:
+        body: dict = {"products": list(products), "external_customer_id": external_customer_id,
+                      "metadata": {str(k): str(v) for k, v in metadata.items()}, "success_url": success_url}
+        if seats is not None:
+            body["seats"] = int(seats)
+        if customer_email:
+            body["customer_email"] = customer_email
+        return self._field(await self._call("POST", "/checkouts/", body), "url")
+
+    async def customer_portal(self, external_customer_id: str, return_url: str) -> str:
+        data = await self._call("POST", "/customer-sessions/",
+                                {"external_customer_id": external_customer_id, "return_url": return_url})
+        return self._field(data, "customer_portal_url")
+
+    async def get_subscription(self, subscription_id: str) -> dict:
+        return await self._call("GET", f"/subscriptions/{_safe(subscription_id)}")
+
+    async def update_seats(self, subscription_id: str, seats: int) -> dict:
+        return await self._call("PATCH", f"/subscriptions/{_safe(subscription_id)}",
+                                {"seats": int(seats), "proration_behavior": "prorate"})
+
+    async def cancel_at_period_end(self, subscription_id: str, flag: bool) -> dict:
+        return await self._call("PATCH", f"/subscriptions/{_safe(subscription_id)}",
+                                {"cancel_at_period_end": bool(flag)})
+
+    async def change_product(self, subscription_id: str, product_id: str) -> dict:
+        return await self._call("PATCH", f"/subscriptions/{_safe(subscription_id)}",
+                                {"product_id": product_id, "proration_behavior": "prorate"})
+
+    async def create_product(self, body: dict) -> dict:
+        """Used only by ``scripts.polar_setup`` (run by a person)."""
+        return await self._call("POST", "/products/", body)
+
+
+def _safe(subscription_id: str) -> str:
+    """An id from Polar or our row, never a path: refuse anything but letters, digits, - and _."""
+    if not subscription_id or not all(c.isalnum() or c in "-_" for c in subscription_id):
+        raise PolarRejected(400, "/subscriptions/{id}")
+    return subscription_id
+
+
+def configured() -> bool:
+    return bool(settings.polar_access_token)
+
+
+def get_client() -> PolarClient:
+    """The configured client (callers check ``configured()`` first)."""
+    return PolarClient(settings.polar_access_token, settings.polar_server)

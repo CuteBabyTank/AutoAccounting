@@ -100,6 +100,7 @@ def column_statements() -> list[str]:
     return [
         "ALTER TABLE memberships ADD COLUMN IF NOT EXISTS seat_level VARCHAR(10) NOT NULL DEFAULT 'pro'",
         "ALTER TABLE invites ADD COLUMN IF NOT EXISTS seat_level VARCHAR(10) NOT NULL DEFAULT 'pro'",
+        "ALTER TABLE aa_subscriptions ADD COLUMN IF NOT EXISTS polar_modified_at JSONB NOT NULL DEFAULT '{}'::jsonb",
         "ALTER TABLE aa_firm_settings ADD COLUMN IF NOT EXISTS assistant_writes TEXT NOT NULL DEFAULT 'managers'",
         "ALTER TABLE aa_documents ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE aa_companies ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ",

@@ -165,6 +165,16 @@ _BLOCKED_UA_SUBSTRINGS = (
 _ALLOWED_UA_PREFIXES = ("aa-edge-mail/", "aa-edge-cron/")
 
 
+_POLAR_WEBHOOK_HEADERS = ("webhook-id", "webhook-timestamp", "webhook-signature")
+
+
+def _polar_webhook(method: str, path: str, headers) -> bool:
+    """Polar's webhook delivery (its client UA may look automated): POST /api/polar/webhook carrying all three
+    Standard Webhooks headers. Only the bot-UA check is skipped; the route verifies the signature."""
+    return (method == "POST" and path == "/api/polar/webhook"
+            and all(headers.get(h) for h in _POLAR_WEBHOOK_HEADERS))
+
+
 def _bot_ua(ua: str) -> bool:
     ua_lower = ua.lower()
     if ua_lower.startswith(_ALLOWED_UA_PREFIXES):
@@ -197,7 +207,7 @@ async def abuse_protection_middleware(request: Request, call_next) -> Response:
 
     # --- Bot detection: block known automated tooling in production ---
     if settings.environment != "development":
-        if _bot_ua(ua):
+        if _bot_ua(ua) and not _polar_webhook(request.method, request.url.path, request.headers):
             logger.warning("blocked reason=bot_ua ip=%s ua=%s path=%s rid=%s", ip, ua[:80], request.url.path, request_id)
             return JSONResponse(
                 status_code=403,
@@ -318,6 +328,8 @@ app.include_router(team.router, prefix="/api/team", tags=["team"], dependencies=
 app.include_router(admin.router, prefix="/api/admin", tags=["admin"])
 # The firm's own plan (trials; Polar later): signed in, any role, outside the accounting feature gate.
 app.include_router(billing.router, prefix="/api/billing", tags=["billing"])
+# Polar's webhook: Standard Webhooks signature checked in the route; no user, no feature gate, default 1 MiB body.
+app.include_router(billing.webhook_router, prefix="/api/polar", tags=["billing"])
 # Invitee side of team invites: no firm context yet, so no feature gate (the team side lives under /api/team).
 app.include_router(invites.router, prefix="/api/invites", tags=["invites"])
 app.include_router(features.router, prefix="/api/features", tags=["features"])

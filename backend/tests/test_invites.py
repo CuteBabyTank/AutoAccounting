@@ -88,3 +88,13 @@ def test_clean_name_strips_control_text_links_and_domains():
     assert clean_name(None, "A team member") == "A team member"
     long = clean_name("x" * 200, "a team")
     assert len(long) == 80 and long.endswith("…")
+
+
+def test_clean_name_normalizes_before_checking_domains():
+    assert clean_name("evil．com", "a team") == "a team"            # fullwidth full stop
+    assert clean_name("Visit www．evil．com", "a team") == "Visit"
+    assert clean_name("evil。com", "a team") == "a team"            # ideographic full stop
+    assert clean_name("evil｡com", "a team") == "a team"             # halfwidth ideographic full stop
+    assert clean_name("Ana evil.\u200bcom", "A team member") == "Ana"  # zero-width space split
+    assert clean_name("Ana\u200d Cruz", "A team member") == "Ana Cruz"
+    assert clean_name("Ｂｏｓｓ ＆ Ｃｏ", "a team") == "Boss & Co"

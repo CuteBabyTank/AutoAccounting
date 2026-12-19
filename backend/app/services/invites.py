@@ -18,6 +18,7 @@ Rules (constraints of the spaces design):
 import hashlib
 import logging
 import re
+import unicodedata
 import secrets
 import uuid
 from datetime import datetime, timedelta
@@ -134,8 +135,12 @@ _DOMAIN_LIKE = re.compile(r"\.[^\W\d_]{2,}")
 def clean_name(raw: str | None, fallback: str) -> str:
     """A user-typed name safe to put in an email or page: no control characters or newlines, whitespace collapsed,
     no word that looks like a link or domain ("://", "www.", a dot followed by 2+ letters), at most 80 characters.
-    Empty after cleaning = ``fallback``."""
-    words = _CONTROL.sub(" ", raw or "").split()
+    Empty after cleaning = ``fallback``. Normalized with NFKC first, with format characters dropped."""
+    # NFKC first: fullwidth / ideographic dots ("．", "。", "｡") become "." so the domain check sees them; format
+    # characters (zero-width spaces and joiners, category Cf) are dropped so they can't split a domain.
+    text = unicodedata.normalize("NFKC", raw or "").replace("。", ".")
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    words = _CONTROL.sub(" ", text).split()
     kept = [w for w in words if "://" not in w and "www." not in w.lower() and not _DOMAIN_LIKE.search(w)]
     text = " ".join(kept)
     if len(text) > NAME_MAX:
@@ -216,14 +221,20 @@ async def _users(db, ids) -> dict[uuid.UUID, User]:
     return {u.id: u for u in (await db.execute(select(User).where(User.id.in_(ids)))).scalars().all()}
 
 
-async def _revoke_earlier(db, firm: User, caller: User, email: str, now: datetime) -> None:
-    """Cancel the firm's earlier unused invites to this address (one live link per firm and address). A live one
-    with a role the caller can't manage (a manager over the owner's manager invite) is refused, not replaced."""
-    rows = (await db.execute(select(Invite).where(
+async def _pending_for(db, firm: User, caller: User, email: str, now: datetime) -> list[Invite]:
+    """The firm's earlier unused invites to this address, locked (one live link per firm and address). A live one
+    with a role the caller can't manage (a manager over the owner's manager invite) is refused, not replaced.
+    Runs before the rate limits, so a refused invite spends no quota."""
+    rows = list((await db.execute(select(Invite).where(
         Invite.firm_id == firm.id, Invite.email == email, Invite.accepted_at.is_(None),
-        Invite.revoked_at.is_(None)).with_for_update())).scalars().all()
+        Invite.revoked_at.is_(None)).with_for_update())).scalars().all())
     if any(r.expires_at > now and not can_invite(caller.role, r.role) for r in rows):
         raise HTTPException(409, PENDING_ELSEWHERE)
+    return rows
+
+
+async def _revoke_earlier(db, firm: User, caller: User, rows: list[Invite], now: datetime) -> None:
+    """Cancel the earlier invites ``_pending_for`` returned (only those the caller can manage)."""
     for row in rows:
         if not can_invite(caller.role, row.role):
             continue  # expired and not the caller's to touch
@@ -263,8 +274,9 @@ async def create_invite(db, *, firm: User, caller: User, email: str, role: Membe
         raise HTTPException(403, "You can't invite someone with that role.")
     if await _member_with_email(db, firm.id, email):
         raise HTTPException(409, f"{email} is already in your team.")
+    earlier = await _pending_for(db, firm, caller, email, now)
     _limit(firm.id, email)
-    await _revoke_earlier(db, firm, caller, email, now)
+    await _revoke_earlier(db, firm, caller, earlier, now)
     raw, digest = new_token()
     row = Invite(id=uuid.uuid4(), firm_id=firm.id, email=email, role=role, token_hash=digest, invited_by=caller.id,
                  expires_at=now + INVITE_TTL, created_at=now)

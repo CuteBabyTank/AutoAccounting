@@ -81,6 +81,7 @@ async def test_create_invite_stores_only_the_hash_and_audits(monkeypatch):
     ctx = ctx_for()
     monkeypatch.setattr(invites, "_member_with_email", AsyncMock(return_value=False))
     monkeypatch.setattr(invites, "_revoke_earlier", AsyncMock())
+    monkeypatch.setattr(invites, "_pending_for", AsyncMock(return_value=[]))
     db = Db(str(ctx.enterprise.id))
     out = await team.create_invite(team.InviteRequest(email="Ana@firm.ph", role="manager"), db=db, ctx=ctx)
     events = db.check()
@@ -112,6 +113,7 @@ async def test_invite_in_development_without_email_returns_the_link(monkeypatch)
     monkeypatch.setattr(settings, "environment", "development")
     monkeypatch.setattr(invites, "_member_with_email", AsyncMock(return_value=False))
     monkeypatch.setattr(invites, "_revoke_earlier", AsyncMock())
+    monkeypatch.setattr(invites, "_pending_for", AsyncMock(return_value=[]))
     ctx = ctx_for()
     out = await team.create_invite(team.InviteRequest(email="a@b.ph", role="employee"), db=Db(str(ctx.enterprise.id)),
                                    ctx=ctx)
@@ -131,6 +133,7 @@ async def test_invites_are_rate_limited_per_address(monkeypatch):
     ctx = ctx_for()
     monkeypatch.setattr(invites, "_member_with_email", AsyncMock(return_value=False))
     monkeypatch.setattr(invites, "_revoke_earlier", AsyncMock())
+    monkeypatch.setattr(invites, "_pending_for", AsyncMock(return_value=[]))
     for _ in range(3):
         await team.create_invite(team.InviteRequest(email="a@b.ph", role="employee"),
                                  db=Db(str(ctx.enterprise.id)), ctx=ctx)
@@ -384,6 +387,7 @@ async def test_email_names_are_cleaned(monkeypatch):
     ctx.caller.nickname = "Ana\r\nBcc: www.evil"
     monkeypatch.setattr(invites, "_member_with_email", AsyncMock(return_value=False))
     monkeypatch.setattr(invites, "_revoke_earlier", AsyncMock())
+    monkeypatch.setattr(invites, "_pending_for", AsyncMock(return_value=[]))
     await team.create_invite(team.InviteRequest(email="a@b.ph", role="employee"), db=Db(str(ctx.enterprise.id)),
                              ctx=ctx)
     _, subject, text = invites.email_service.send.await_args.args
@@ -406,6 +410,21 @@ async def test_manager_reinvite_keeps_the_owners_manager_invite(monkeypatch):
         await team.create_invite(team.InviteRequest(email="ana@firm.ph", role="employee"), db=db, ctx=mctx)
     assert e.value.status_code == 409 and e.value.detail == invites.PENDING_ELSEWHERE
     assert owners.revoked_at is None and not db.written and not db.pending
+
+
+async def test_pending_invite_conflict_spends_no_quota(monkeypatch):
+    mctx = ctx_for(UserRole.MANAGER)
+    owners = an_invite(mctx.enterprise.id, role=MemberRole.MANAGER)
+    monkeypatch.setattr(invites, "_member_with_email", AsyncMock(return_value=False))
+    for _ in range(5):  # more than the address's 3 per hour
+        db = Db(str(mctx.enterprise.id))
+        db.execute = AsyncMock(return_value=_rows(owners))
+        with pytest.raises(HTTPException) as e:
+            await team.create_invite(team.InviteRequest(email="ana@firm.ph", role="employee"), db=db, ctx=mctx)
+        assert e.value.status_code == 409
+    firm_key = str(mctx.enterprise.id)
+    assert not invites.invite_firm_limiter._attempts.get(firm_key)
+    assert not invites.invite_address_limiter._attempts.get(f"{firm_key}:ana@firm.ph")
 
 
 async def test_manager_reinvite_replaces_an_employee_invite(monkeypatch):

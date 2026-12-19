@@ -10,7 +10,8 @@ a restart (files left in `detecting` / `reading` are requeued on the next read o
 and pages charged once per file, only when it was read. One file's failure never stops the others.
 
 Lock order, everywhere in Extract (routes and this job): the run row first, then the firm owner's `users` row (the
-budget lock: `lock_firm`, `assert_pending_page_budget`, `charge_for_pages`), then file rows (records last). A
+page lock: `lock_firm`, `allowance.assert_admission`, `allowance.charge_pages`, which takes the seat's usage row
+and the pool row only while holding it), then file rows (records last). A
 transaction may skip a level but never takes an earlier one after a later one. Rows a transaction has just inserted
 are invisible to others and don't count. Creating a run or a draft therefore takes the owner lock first, before its
 first insert (the run row doesn't exist yet): inserting a row that references the owner takes FOR KEY SHARE on the
@@ -41,7 +42,8 @@ from app.services.accounting.jobs import (
     INTERRUPTED_MESSAGE, MAX_INTERRUPTS, STALE_AFTER, JobSlots, after_interrupt, stale_action,
 )
 from app.services.accounting.storage import extract_run_dir, is_stored_path_safe
-from app.services.usage_service import charge_for_pages, increment_usage
+from app.services.plans import allowance
+from app.services.usage_service import increment_usage
 
 logger = logging.getLogger(__name__)
 
@@ -422,7 +424,7 @@ async def _job(run_id: uuid.UUID, user_id: str, firm_id: uuid.UUID) -> None:
             f = await _next_queued(db, run_id, firm_id)
             if f is None:
                 break
-            await _process(db, f, snapshots, user_id, firm_id, building)
+            await _process(db, f, snapshots, user_id, firm_id, building, seat=run.created_by)
         run = (await db.execute(select(AAExtractRun).where(              # the run row first (lock order)
             AAExtractRun.id == run_id, AAExtractRun.enterprise_id == firm_id,
         ).with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
@@ -485,7 +487,8 @@ def _records(found: list[list[dict]], snap: dict, today: date) -> list[dict]:
 
 
 async def _process(db: AsyncSession, f: AAExtractFile, snapshots: dict, user_id: str, firm_id: uuid.UUID,
-                   building: asyncio.Lock) -> None:
+                   building: asyncio.Lock, seat: uuid.UUID | None = None) -> None:
+    """Read one file; its pages count against ``seat`` (the run's creator; the owner's when None or gone)."""
     file_id, run_id = f.id, f.run_id
     if (f.interrupts or 0) >= MAX_INTERRUPTS:
         f.status, f.error = "error", INTERRUPTED_MESSAGE
@@ -529,7 +532,7 @@ async def _process(db: AsyncSession, f: AAExtractFile, snapshots: dict, user_id:
         owner = await db.get(User, firm_id)  # users is outside accounting RLS
         billable = (owner is not None and owner.role != UserRole.ADMIN and await is_firm_owner(db, owner))
         if chargeable(True, f.pages_charged, billable):
-            await charge_for_pages(db, owner, page_count)  # locks the owner row first, then the month's usage row
+            await allowance.charge_pages(db, owner, seat, page_count)  # the owner row first, then the seat's usage row
             await increment_usage(db, firm_id, page_count)
             f.pages_charged = True
         f.status, f.error = "done", ""

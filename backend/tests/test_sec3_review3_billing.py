@@ -1,88 +1,38 @@
-"""Upload budget pre-check before streaming, bounded reservation time, and audited failed-job cleanup."""
+"""Upload plan pre-check before streaming, and audited failed-job cleanup."""
 
-import random
-import time
 import uuid
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 
-from app.models.accounting import AAAuditEvent
+from app.models.accounting import AAAuditEvent, AASubscription
 from app.models.user import User, UserRole
 from app.routers import accounting
-from app.services import usage_service
 from app.services.accounting import pipeline, upload_ingest
+from app.services.plans import allowance
 from tests.test_sec3_failed_reservations import FailureDB
 from tests.test_sec3_job_boundaries import session_factory
 
 
-class NoQueries:
-    """The pre-check needs nothing from the DB for a firm with its own rate and no free-page cap."""
+class NoSubscription:
+    """The pre-check's only query: the firm's subscription, which this firm doesn't have (lapsed, fail closed)."""
 
     async def execute(self, stmt):
-        raise AssertionError("no query expected")
+        assert stmt.column_descriptions[0]["entity"] is AASubscription
+        return SimpleNamespace(scalar_one_or_none=lambda: None)
 
 
-def _firm(budget: float, cap: int | None = None) -> User:
-    return User(id=uuid.uuid4(), role=UserRole.ENTERPRISE, budget=budget, special_page_rate=2.0,
-                page_rate_tiers=None, usage_cap=cap, global_usage_cap=None)
-
-
-async def test_empty_budget_is_refused_before_any_file_is_streamed(monkeypatch):
+async def test_lapsed_plan_is_refused_before_any_file_is_streamed(monkeypatch):
     async def never(*args, **kwargs):
         raise AssertionError("the upload must not be streamed or compressed")
 
     monkeypatch.setattr(upload_ingest, "stream_upload", never)
+    owner = User(id=uuid.uuid4(), role=UserRole.ENTERPRISE, budget=50.0)  # a peso balance no longer admits pages
     with pytest.raises(HTTPException) as error:
         await accounting.create_upload([SimpleNamespace(filename="a.pdf")], company_id=None, shrunk=[],
-                                       user=_firm(0.0), db=NoQueries())
-    assert error.value.status_code == 402 and "Budget depleted" in error.value.detail
-
-
-async def test_precheck_allows_billing_off_budget_left_or_free_pages_left():
-    off = User(id=uuid.uuid4(), role=UserRole.ENTERPRISE, budget=0.0, special_page_rate=None, page_rate_tiers=None,
-               usage_cap=None, global_usage_cap=None)
-
-    class AdminRate:  # billing off: the platform owner set no rate either
-        async def execute(self, stmt):
-            return SimpleNamespace(first=lambda: (None, None))
-
-    assert await usage_service.upload_budget_refusal(AdminRate(), off) is None
-    assert await usage_service.upload_budget_refusal(NoQueries(), _firm(5.0)) is None
-
-    class Usage:
-        def __init__(self, used):
-            self.used = used
-
-        async def execute(self, stmt):
-            return SimpleNamespace(scalar_one_or_none=lambda: self.used)
-
-    assert await usage_service.upload_budget_refusal(Usage(10), _firm(0.0, cap=50)) is None
-    assert await usage_service.upload_budget_refusal(Usage(50), _firm(0.0, cap=50))
-
-
-@pytest.mark.parametrize("seed", range(40))
-def test_closed_form_bound_never_under_reserves(seed):
-    rng = random.Random(seed)
-    counts = [rng.randint(1, 12) for _ in range(rng.randint(1, 14))]
-    free = rng.randint(0, sum(counts) + 3)
-    tiers = [{"up_to": 3, "rate": 1.37}, {"up_to": 8, "rate": 0.91}, {"up_to": None, "rate": 0.333}]
-    for flat, tier in ((0.777, None), (None, tiers)):
-        exact = usage_service.page_batch_reservation(counts, free, flat, tier)
-        assert usage_service.reservation_upper_bound(counts, free, flat, tier) >= exact
-
-
-def test_large_reservation_is_bounded_in_time_and_still_conservative():
-    counts = [((i * 7) % 9) + 1 for i in range(2000)]
-    tiers = [{"up_to": 3, "rate": 1.5}, {"up_to": None, "rate": 0.5}]
-    started = time.perf_counter()
-    reserved = usage_service.page_batch_reservation(counts, 5_000, None, tiers)
-    assert time.perf_counter() - started < 0.5
-    billable = sum(counts) - 5_000
-    assert billable > 1000
-    assert reserved >= billable * 0.5  # at least the cheapest possible charge
-    assert reserved <= usage_service.reservation_upper_bound(counts, 5_000, None, tiers)
+                                       user=owner, db=NoSubscription())
+    assert error.value.status_code == 402 and error.value.detail == allowance.PLAN_ENDED_COPY
 
 
 @pytest.mark.parametrize("bind_fails", [False, True])

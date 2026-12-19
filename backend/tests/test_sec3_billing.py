@@ -23,7 +23,7 @@ def _extraction(monkeypatch, moved: bool):
     other = User(id=uuid.uuid4(), role=UserRole.ENTERPRISE, is_active=True)
     uploader = User(id=uuid.uuid4(), role=UserRole.EMPLOYEE if moved else UserRole.UNVERIFIED,
                     enterprise_id=other.id if moved else None)
-    upload = SimpleNamespace(id=uuid.uuid4(), enterprise_id=owner.id, uploaded_by=uploader.id,
+    upload = SimpleNamespace(id=uuid.uuid4(), enterprise_id=owner.id, uploaded_by=uploader.id, source="drop",
                              total_files=1, processed_files=0, status="extracting")
     company = SimpleNamespace(id=uuid.uuid4(), enterprise_id=owner.id, registered_name="Firm A client",
                               tin="123456789", business_type="services")
@@ -70,7 +70,7 @@ def _extraction(monkeypatch, moved: bool):
     monkeypatch.setattr(pipeline, "relink_receipts", AsyncMock())
     monkeypatch.setattr(pipeline.duplicates, "refresh_flags", AsyncMock())
     monkeypatch.setattr(pipeline.bank, "rematch", AsyncMock())
-    monkeypatch.setattr(pipeline, "charge_for_pages", AsyncMock())
+    monkeypatch.setattr(pipeline.allowance, "charge_pages", AsyncMock())
     monkeypatch.setattr(pipeline, "increment_usage", AsyncMock())
     return db, upload, file, owner, users, added
 
@@ -85,11 +85,11 @@ async def test_extraction_bills_upload_owner_after_membership_change(monkeypatch
     assert len(added) == 1 and added[0].enterprise_id == owner.id
     assert file.status == "extracted"
     if admin_scope:
-        pipeline.charge_for_pages.assert_not_awaited()
+        pipeline.allowance.charge_pages.assert_not_awaited()
         pipeline.increment_usage.assert_not_awaited()
         assert not file.pages_charged
     else:
-        pipeline.charge_for_pages.assert_awaited_once_with(db, owner, 5)
+        pipeline.allowance.charge_pages.assert_awaited_once_with(db, owner, upload.uploaded_by, 5)
         pipeline.increment_usage.assert_awaited_once_with(db, owner.id, 5)
         assert file.pages_charged
 
@@ -104,6 +104,13 @@ async def test_missing_or_invalid_upload_owner_is_an_error(monkeypatch, invalid)
     with pytest.raises(ValueError, match="firm owner"):
         await pipeline.run_extraction(upload.id, str(upload.uploaded_by), owner.id)
     assert not added and not file.pages_charged
-    pipeline.charge_for_pages.assert_not_awaited()
+    pipeline.allowance.charge_pages.assert_not_awaited()
     pipeline.increment_usage.assert_not_awaited()
 
+
+
+async def test_email_upload_pages_charge_the_owner_seat(monkeypatch):
+    db, upload, file, owner, users, added = _extraction(monkeypatch, False)
+    upload.source = "email"
+    await pipeline.run_extraction(upload.id, str(upload.uploaded_by), owner.id)
+    pipeline.allowance.charge_pages.assert_awaited_once_with(db, owner, None, 5)

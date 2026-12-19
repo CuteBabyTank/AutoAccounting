@@ -61,6 +61,7 @@ from app.services.accounting.storage import (
 )
 from app.services.accounting.books import bank as bank_service
 from app.services.accounting.tree import TreeCompanyInput, bank_nodes, build_tree, folder_counts, stale_periods
+from app.services.plans import allowance
 from app.services.usage_service import get_enterprise_for_user
 
 router = APIRouter()
@@ -76,15 +77,14 @@ def _require_manager(user: User) -> None:
 
 
 async def _precheck_budget(db: AsyncSession, user: User) -> None:
-    """Refuse a drop at once when no page could be admitted, before anything is streamed or compressed."""
+    """Refuse a drop at once when the plan has lapsed or the uploader's seat is out of pages (and the pool is empty),
+    before anything is streamed or compressed."""
     if user.role == UserRole.ADMIN:
         return
     enterprise = await get_enterprise_for_user(db, user)
     if enterprise is None:
         return
-    from app.services.usage_service import upload_budget_refusal
-
-    refusal = await upload_budget_refusal(db, enterprise)
+    refusal = await allowance.upload_refusal(db, enterprise, user.id)
     if refusal:
         raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, refusal)
 
@@ -95,10 +95,8 @@ async def _assert_budget(db: AsyncSession, user: User) -> None:
     enterprise = await get_enterprise_for_user(db, user)
     if enterprise is None:
         return
-    from app.services.usage_service import assert_pending_page_budget
-
     try:
-        await assert_pending_page_budget(db, enterprise)
+        await allowance.assert_admission(db, enterprise)
     except ValueError as exc:
         raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, str(exc)) from None
 

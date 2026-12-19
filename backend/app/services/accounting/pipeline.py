@@ -44,7 +44,8 @@ from app.services.accounting.extraction import (
 from app.services.accounting.matching import (
     CompanyCandidate, detection_json, file_options, is_ambiguous, match_company,
 )
-from app.services.usage_service import charge_for_pages, increment_usage
+from app.services.plans import allowance
+from app.services.usage_service import increment_usage
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -426,6 +427,8 @@ async def run_extraction(upload_id: uuid.UUID, user_id: str, firm_id: uuid.UUID)
         enterprise_scope = firm_id
         # Only an explicitly admin-owned scope is exempt. Uploader membership cannot change the payer.
         enterprise_id = None if owner.role == UserRole.ADMIN else enterprise_scope
+        # The pages count against the uploader's seat (the owner's for email; allowance checks membership).
+        seat = None if upload.source == "email" else upload.uploaded_by
         building = asyncio.Lock()  # this job's chunk builds, one at a time across all its files
 
         files = (await db.execute(
@@ -529,7 +532,7 @@ async def run_extraction(upload_id: uuid.UUID, user_id: str, firm_id: uuid.UUID)
                         ent = await db.get(User, enterprise_id)
                         if ent is None or not await is_firm_owner(db, ent):  # never an admin here (unbilled)
                             raise ValueError("Upload firm owner is missing or invalid")
-                        await charge_for_pages(db, ent, page_count)
+                        await allowance.charge_pages(db, ent, seat, page_count)
                         await increment_usage(db, enterprise_id, page_count)
                         f.pages_charged = True
                     f.status = "extracted"

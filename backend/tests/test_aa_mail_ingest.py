@@ -20,6 +20,7 @@ from app.services.accounting import pipeline, upload_ingest
 from app.services.accounting.mail import ingest as mail_ingest
 from app.services.accounting.mail.parse import ParsedPart
 from app.services.accounting.storage import UploadRejected
+from app.services.plans import allowance
 
 SECRET = "s" * 40
 MIB = 1024 * 1024
@@ -112,7 +113,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(mail_ingest, "is_firm_member", AsyncMock(side_effect=lambda *a: state.member))
     monkeypatch.setattr(mail_ingest, "thread_senders", AsyncMock(side_effect=lambda *a: state.trusted))
     monkeypatch.setattr(mail_ingest, "lock_message", lock_message)
-    monkeypatch.setattr(mail_ingest.usage_service, "upload_budget_refusal", AsyncMock(side_effect=lambda *a: state.refusal))
+    monkeypatch.setattr(mail_ingest.allowance, "refusal", AsyncMock(side_effect=lambda *a: state.refusal))
     monkeypatch.setattr(upload_ingest, "ingest_files", state.ingest)
     monkeypatch.setattr(mail_ingest.features, "firm_switches", AsyncMock(side_effect=lambda *a: state.switches))
     monkeypatch.setattr(mail_ingest, "inbound_firm_limiter", RateLimiter(max_attempts=200, window_seconds=3600))
@@ -183,13 +184,22 @@ async def test_dmarc_fail_holds_even_for_company_address(world):
     world.ingest.assert_not_awaited()
 
 
-async def test_budget_refusal_holds_files(world):
-    world.refusal = "Budget depleted."
+@pytest.mark.parametrize("reason", ["plan_inactive", "pages_used"])
+async def test_page_refusal_holds_files(world, reason):
+    world.refusal = allowance.PageRefused("No pages.", reason)
     out = await inbound.inbound_email(request(raw_mail(attach=ATTACHED)))
     assert out == {"ok": True, "outcome": "thread"}
     (msg,) = world.db.messages()
-    assert msg.sender_ok is True and msg.ingest_state == "held" and msg.hold_reason == "budget"
+    assert msg.sender_ok is True and msg.ingest_state == "held" and msg.hold_reason == reason
     world.ingest.assert_not_awaited()
+
+
+@pytest.mark.parametrize("reason", ["plan_inactive", "pages_used"])
+async def test_admission_refusal_at_filing_holds_files(world, reason):
+    world.ingest.side_effect = upload_ingest.BudgetExceeded("No pages.", reason)
+    await inbound.inbound_email(request(raw_mail(attach=ATTACHED)))
+    (msg,) = world.db.messages()
+    assert msg.ingest_state == "held" and msg.hold_reason == reason
 
 
 async def test_archived_company_holds_files(world):

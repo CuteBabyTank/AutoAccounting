@@ -35,9 +35,8 @@ from app.services.accounting.xlsx_preview import workbook_preview
 from app.services.accounting.storage import (
     UploadRejected, extract_draft_dir, extract_run_dir, read_page_bytes, stream_upload,
 )
-from app.services.usage_service import (
-    assert_pending_page_budget, charge_for_pages, get_enterprise_for_user, increment_usage, upload_budget_refusal,
-)
+from app.services.plans import allowance
+from app.services.usage_service import get_enterprise_for_user, increment_usage
 
 router = APIRouter(prefix="/extract")
 logger = logging.getLogger(__name__)
@@ -71,23 +70,23 @@ def _require_manager(user: User) -> None:
 
 
 async def _precheck_budget(db: AsyncSession, user: User) -> None:
-    """Refuse a sample at once when billing is on and no page could be paid for (as uploads do)."""
+    """Refuse a drop at once when the plan has lapsed or the person's seat is out of pages (as uploads do)."""
     if user.role == UserRole.ADMIN:
         return
     enterprise = await get_enterprise_for_user(db, user)
     if enterprise is None:
         return
-    refusal = await upload_budget_refusal(db, enterprise)
+    refusal = await allowance.upload_refusal(db, enterprise, user.id)
     if refusal:
         raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, refusal)
 
 
-async def _charge(db: AsyncSession, ent: uuid.UUID, pages: int) -> None:
-    """Bill the sample's pages to the firm like upload pages (a platform-admin scope is never billed)."""
+async def _charge(db: AsyncSession, ent: uuid.UUID, seat: uuid.UUID, pages: int) -> None:
+    """Count the sample's pages on the person's seat like upload pages (a platform-admin scope is never charged)."""
     owner = await db.get(User, ent)  # users is outside accounting RLS
     if owner is None or owner.role == UserRole.ADMIN or not await is_firm_owner(db, owner):
         return
-    await charge_for_pages(db, owner, pages)  # locks the owner row first, then the month's usage row
+    await allowance.charge_pages(db, owner, seat, pages)  # locks the owner row first, then the seat's usage row
     await increment_usage(db, ent, pages)
 
 
@@ -292,7 +291,7 @@ async def create_draft(file: UploadFile = File(...), format_key: str | None = Fo
             proposal=proposal, asks=0, added=0,
         ))
         await db.flush()
-        await _charge(db, ent, min(stored.page_count, builder.SAMPLE_PAGES))  # re-takes the owner lock it holds
+        await _charge(db, ent, user.id, min(stored.page_count, builder.SAMPLE_PAGES))  # re-takes the owner lock it holds
         await db.commit()
     except BaseException:
         await db.rollback()
@@ -403,7 +402,7 @@ async def _reserve_pages(db: AsyncSession, user: User) -> None:
     if enterprise is None:
         return
     try:
-        await assert_pending_page_budget(db, enterprise)
+        await allowance.assert_admission(db, enterprise)
     except ValueError as exc:
         raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, str(exc)) from None
 

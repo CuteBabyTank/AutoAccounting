@@ -8,10 +8,10 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi import HTTPException, UploadFile
 
-from app.models.accounting import AACompany, AAExtractFile, AAFile
+from app.models.accounting import AACompany, AAFile
 from app.models.user import User, UserRole
 from app.routers import accounting, accounting_employees
-from app.services import usage_service as billing
+from app.services.plans import allowance as billing
 
 
 @pytest.mark.parametrize("row_count", [2, 7])
@@ -34,15 +34,12 @@ async def test_employee_preview_bounds_cells_and_rows(monkeypatch, row_count):
 
 
 @pytest.mark.parametrize(
-    "flat,budget,pending_pages,refused",
-    [(1.0, 10.0, [3], True), (1.0, 10.0, [2], False), (None, 0.0, [3], False)],
-    ids=["pending-and-retried-pages-exceed-budget", "exact-budget", "billing-off"],
+    "limit,pending_pages,refused",
+    [(10, [3], True), (10, [2], False)],
+    ids=["pending-and-retried-pages-exceed-the-seat", "exactly-the-seat"],
 )
-async def test_retry_admits_flushed_pages_under_firm_lock(
-    monkeypatch, flat, budget, pending_pages, refused,
-):
-    owner = SimpleNamespace(id=uuid.uuid4(), role=UserRole.ENTERPRISE, budget=budget,
-                            usage_cap=None, global_usage_cap=None)
+async def test_retry_admits_flushed_pages_under_firm_lock(monkeypatch, limit, pending_pages, refused):
+    owner = SimpleNamespace(id=uuid.uuid4(), role=UserRole.ENTERPRISE, budget=0.0)
     upload_id = uuid.uuid4()
     file = SimpleNamespace(id=uuid.uuid4(), company_id=uuid.uuid4(), page_count=8,
                            status="error", error_message="Reader unavailable", original_filename="dummy.pdf")
@@ -66,18 +63,8 @@ async def test_retry_admits_flushed_pages_under_firm_lock(
             assert self.locked
             if column["entity"] is AACompany:
                 return SimpleNamespace(first=lambda: None)
-            if column["entity"] is AAExtractFile:  # unread Extract pages: none here
-                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
             assert column["entity"] is AAFile
-            if column["name"] == "page_count":
-                events.append("budget")
-                pages = pending_pages + ([file.page_count] if self.stored_status == "uploaded" else [])
-                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: pages))
             return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [file]))
-
-        async def refresh(self, row, **kwargs):
-            assert self.locked and row is owner
-            assert kwargs == {"with_for_update": True}
 
         async def flush(self):
             assert self.locked
@@ -88,26 +75,37 @@ async def test_retry_admits_flushed_pages_under_firm_lock(
             assert self.stored_status == "uploaded"
             events.append("commit")
 
-    monkeypatch.setattr(billing, "get_effective_rate_config", AsyncMock(return_value=(flat, None)))
-    monkeypatch.setattr(billing, "get_or_create_usage", AsyncMock(return_value=SimpleNamespace(pages_used=0)))
+    db = DB()
+
+    async def admission(session, firm_owner):
+        # The real check reads the flushed rows: the retried file is pending only once its status is stored.
+        assert session is db and firm_owner is owner and db.locked
+        events.append("admission")
+        pages = pending_pages + ([file.page_count] if db.stored_status == "uploaded" else [])
+        if sum(pages) > limit:
+            raise billing.PageRefused("You've used this month's pages.", "pages_used")
+
+    async def enterprise(*args):
+        return owner
+
+    monkeypatch.setattr(accounting, "get_enterprise_for_user", enterprise)
+    monkeypatch.setattr(billing, "assert_admission", admission)
     monkeypatch.setattr(accounting.audit, "record", lambda *args, **kwargs: events.append("audit"))
     extraction = Mock(side_effect=lambda *args: events.append("extract"))
     monkeypatch.setattr(accounting.pipeline, "start_extraction", extraction)
     result = object()
     monkeypatch.setattr(accounting, "_upload_out", AsyncMock(return_value=result))
-    db = DB()
 
     if refused:
         with pytest.raises(HTTPException) as error:
             await accounting.retry_upload(upload_id, user=owner, db=db)
         assert error.value.status_code == 402
-        assert "budget" in error.value.detail.lower()
-        assert events == ["lock", "flush", "budget"]
+        assert "used this month's pages" in error.value.detail
+        assert events == ["lock", "flush", "admission"]
         extraction.assert_not_called()
     else:
         assert await accounting.retry_upload(upload_id, user=owner, db=db) is result
-        admission = ["budget"] if flat else []
-        assert events == ["lock", "flush", *admission, "audit", "commit", "extract"]
+        assert events == ["lock", "flush", "admission", "audit", "commit", "extract"]
         extraction.assert_called_once_with(upload_id, str(owner.id), owner.id)
         assert file.status == "uploaded" and file.error_message is None
-    assert owner.budget == budget  # Admission reserves headroom without charging again.
+    assert owner.budget == 0.0  # the peso balance is never read or debited

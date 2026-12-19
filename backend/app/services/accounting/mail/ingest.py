@@ -27,7 +27,8 @@ from app.config import settings
 from app.database import async_session
 from app.models.accounting import AACompany, AAMailMessage, AAMailThread
 from app.models.user import User, UserRole
-from app.services import features, memberships, usage_service
+from app.services import features, memberships
+from app.services.plans import allowance
 from app.services.accounting import audit, pipeline, upload_ingest
 from app.services.accounting.mail import compose
 from app.services.accounting.mail.handles import RESERVED, firm_for_handle
@@ -41,7 +42,7 @@ from app.services.accounting.storage import (
 
 logger = logging.getLogger(__name__)
 
-HOLD_REASONS = ("off", "sender", "budget", "archived", "unmatched", "rate", "error")
+HOLD_REASONS = ("off", "sender", "budget", "plan_inactive", "pages_used", "archived", "unmatched", "rate", "error")
 READING = "reading"  # files are being filed; a retried delivery finishes the job
 TOO_MANY = "Too many files in one email. Ask the client to send the rest separately."
 _MAX_REFS = 50  # Message-IDs looked up per email (In-Reply-To + the newest References)
@@ -335,9 +336,9 @@ async def _store(db: AsyncSession, firm_id: uuid.UUID, owner: User, decided: Rou
         reason = hold_reason_for(firm_off=await firm_mail_off(db, owner), has_company=company is not None,
                                  sender_is_ok=ok,
                                  archived=company is not None and company.archived_at is not None, rate_ok=rate_ok)
-        if reason is None and owner.role != UserRole.ADMIN \
-                and await usage_service.upload_budget_refusal(db, owner) is not None:
-            reason = "budget"
+        if reason is None and owner.role != UserRole.ADMIN:
+            refused = await allowance.refusal(db, owner, owner.id)  # email pages count against the owner's seat
+            reason = refused.reason if refused is not None else None
 
     message_id = uuid.uuid4()
     folder = mail_thread_dir(firm_id, thread.id)
@@ -426,8 +427,8 @@ async def _file_attachments(db: AsyncSession, firm_id: uuid.UUID, owner: User, m
     except upload_ingest.CompanyArchived:
         await _hold(db, firm_id, message_id, "archived", parsed)
         return
-    except upload_ingest.BudgetExceeded:
-        await _hold(db, firm_id, message_id, "budget", parsed)
+    except upload_ingest.BudgetExceeded as exc:
+        await _hold(db, firm_id, message_id, exc.reason, parsed)
         return
     except Exception:
         logger.exception("mail_inbound_ingest_failed firm=%s message=%s", firm_id, message_id)

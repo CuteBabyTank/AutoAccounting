@@ -38,7 +38,7 @@ class JobDB:
         self.actor = User(id=uuid.uuid4(), role=UserRole.EMPLOYEE, enterprise_id=self.owner.id)
         self.users = {u.id: u for u in (self.owner, self.other, self.actor)}
         self.upload = SimpleNamespace(id=uuid.uuid4(), enterprise_id=self.owner.id, uploaded_by=self.actor.id,
-                                      total_files=1, processed_files=0, status="extracting")
+                                      source="drop", total_files=1, processed_files=0, status="extracting")
         self.company = AACompany(id=uuid.uuid4(), enterprise_id=self.owner.id, registered_name="Client",
                                  tin="123456789", aliases=[], owner_names=[], books_signatory="",
                                  vat_status="non-vat", fiscal_year_end_month=12, business_type="services",

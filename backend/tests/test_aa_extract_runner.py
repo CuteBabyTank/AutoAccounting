@@ -3,7 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 from app.models.accounting import EXTRACT_FILE_PENDING
-from app.services import usage_service
+from app.services.plans import allowance
 from app.services.accounting.extract import builtins, formats, runner
 from app.services.accounting.jobs import INTERRUPTED_MESSAGE, MAX_INTERRUPTS
 
@@ -154,8 +154,9 @@ def test_unread_extract_pages_query_counts_only_live_unread_files_of_the_firm():
     from sqlalchemy.dialects import postgresql
 
     firm = uuid.uuid4()
-    stmt = usage_service.extract_pending_pages_query(firm)
+    stmt = allowance.extract_pending_query(firm)
     sql = str(stmt.compile(dialect=postgresql.dialect()))
+    assert "aa_extract_runs.created_by" in sql and "GROUP BY aa_extract_runs.created_by" in sql
     assert "aa_extract_files.page_count" in sql and "JOIN aa_extract_runs" in sql
     assert "aa_extract_files.pages_charged IS false" in sql
     assert "aa_extract_runs.deleted_at IS NULL" in sql

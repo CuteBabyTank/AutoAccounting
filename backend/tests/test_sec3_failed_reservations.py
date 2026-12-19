@@ -9,11 +9,15 @@ import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.sql.elements import TextClause
 
-from app.models.accounting import AAAuditEvent, AACompany, AAExtractFile, AAExtractRun, AAFile, AAUpload
+from app.models.accounting import (
+    AAAuditEvent, AACompany, AAExtractFile, AAExtractRun, AAFile, AAPagePool, AAPageUsage, AASubscription, AAUpload,
+)
 from app.models.api_usage import ApiUsage
+from app.models.membership import Membership
+from app.models.plans import Plan
 from app.routers import accounting
-from app.services import usage_service
 from app.services.accounting import pipeline
+from app.services.plans import allowance
 from tests.test_sec3_job_boundaries import JobDB, Result, session_factory
 
 
@@ -31,7 +35,14 @@ class FailureDB(JobDB):
         from app.models.user import UserRole
 
         self.owner.role = UserRole.ENTERPRISE
-        self.owner.special_page_rate, self.owner.budget = 1.0, 10.0
+        self.owner.special_page_rate, self.owner.budget = 1.0, 10.0  # legacy peso fields: never read or debited
+        # A Custom firm whose only seat (the owner) reads 10 pages a cycle, with no page pool.
+        self.sub = SimpleNamespace(plan_key="custom", status="custom", trial_ends_at=None, cycle_anchor=None,
+                                   current_period_start=None, current_period_end=None, cancel_at_period_end=False,
+                                   seats={}, interval=None, custom_limits={"seats": 1, "pages": 10},
+                                   pending_change=None, created_at=None)
+        self.plan = SimpleNamespace(key="custom", kind="custom", pages=0, casper_tokens=0, seat_levels=None,
+                                    min_seats=1, max_seats=None)
         now = datetime.now(timezone.utc)
         self.upload.preselected_company_id = None
         self.upload.created_at = self.upload.updated_at = now
@@ -69,8 +80,19 @@ class FailureDB(JobDB):
         if isinstance(stmt, TextClause):
             return await super().execute(stmt, params)
         entity = None if getattr(stmt, "is_update", False) else stmt.column_descriptions[0]["entity"]
-        if entity is AAExtractFile:  # unread Extract pages, through the real reservation SQL
-            return Result(self.sql.execute(stmt).scalars().all())
+        name = None if getattr(stmt, "is_update", False) else stmt.column_descriptions[0]["name"]
+        if (entity, name) in ((AAUpload, "uploaded_by"), (AAExtractRun, "created_by")):
+            # Unread pages per person, through the real admission SQL (its joins and status predicates).
+            self.begin()
+            assert self.firm() == self.owner.id
+            self.sync_sql()
+            return Result(self.sql.execute(stmt).all())
+        if entity is AASubscription:
+            return Rows([self.sub])
+        if entity is Plan:
+            return Rows([self.plan])
+        if entity in (Membership, AAPageUsage, AAPagePool):
+            return Rows([])  # no members, nothing read yet this cycle, no pool
         if entity is AACompany and self.fail_company_read:
             self.fail_company_read = False
             raise ValueError("transient DB failure before processing")
@@ -137,7 +159,7 @@ async def test_failed_job_atomically_releases_files_and_allows_retry(monkeypatch
             assert db.committed == [("failed", ["error", "extracted", "duplicate", "skipped",
                                                 "superseded", "error", state, state])]
             assert db.file.error_message
-            await usage_service.assert_pending_page_budget(db, db.owner)
+            await allowance.assert_admission(db, db.owner)
 
             # Retry must reach the real admission check and response; stop its newly scheduled task
             # before it starts reading, keeping this regression entirely at the persistence boundary.
@@ -158,7 +180,7 @@ async def test_failed_job_atomically_releases_files_and_allows_retry(monkeypatch
 
 
 @pytest.mark.parametrize("state", ["uploaded", "detected", "extracting"])
-async def test_old_failed_upload_does_not_reserve_budget_for_a_new_drop(state, tmp_path):
+async def test_old_failed_upload_does_not_hold_pages_for_a_new_drop(state, tmp_path):
     db = FailureDB(str(tmp_path / "receipt.jpg"))
     db.upload.status = "failed"
     db.file.status = state  # legacy failed job, before atomic cleanup was introduced
@@ -167,10 +189,10 @@ async def test_old_failed_upload_does_not_reserve_budget_for_a_new_drop(state, t
     db.files.append(SimpleNamespace(**(vars(db.file) | {"id": uuid.uuid4(), "upload_id": fresh.id})))
     db.bound = db.owner.id  # a request session is RLS-bound by get_current_user before admission runs
     try:
-        await usage_service.assert_pending_page_budget(db, db.owner)
+        await allowance.assert_admission(db, db.owner)
         assert db.owner.budget == 10.0
         db.upload.status = "detecting"
-        with pytest.raises(ValueError, match="budget"):
-            await usage_service.assert_pending_page_budget(db, db.owner)
+        with pytest.raises(ValueError, match="used this month's pages"):
+            await allowance.assert_admission(db, db.owner)
     finally:
         db.close()

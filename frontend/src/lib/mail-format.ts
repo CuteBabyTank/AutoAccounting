@@ -4,6 +4,8 @@ import type { MailMessage } from "@/types/mail";
 export const HOLD_TEXT: Record<string, string> = {
   sender: "Sent from an address we don't know.",
   budget: "Your page budget ran out.",
+  plan_inactive: "Your plan isn't active.",
+  pages_used: "This month's pages are used up.",
   archived: "This client is archived.",
   unmatched: "We couldn't tell which client this is.",
   rate: "Too many files at once.",
@@ -12,7 +14,7 @@ export const HOLD_TEXT: Record<string, string> = {
 };
 
 /** Hold reasons a manager can clear by sending the files to the reader (archived / unmatched need other fixes). */
-const ADDABLE = new Set(["sender", "budget", "rate", "off", "error"]);
+const ADDABLE = new Set(["sender", "budget", "plan_inactive", "pages_used", "rate", "off", "error"]);
 
 export function holdText(reason: string | null | undefined): string {
   return (reason && HOLD_TEXT[reason]) || "These files are on hold.";

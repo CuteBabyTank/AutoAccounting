@@ -19,7 +19,7 @@ from app.models.user import User
 from app.services.accounting import audit
 from app.services.accounting.assignment import lock_firm
 from app.services.accounting.storage import filed_hashes, stream_upload, upload_dir
-from app.services.usage_service import assert_pending_page_budget
+from app.services.plans import allowance
 
 ARCHIVED_MESSAGE = "Restore the company before uploading files"
 
@@ -29,7 +29,12 @@ class CompanyArchived(ValueError):
 
 
 class BudgetExceeded(ValueError):
-    """The firm's budget can't take these pages on top of what is already waiting to be read."""
+    """The firm's plan can't take these pages on top of what is already waiting to be read. ``reason`` is
+    ``plan_inactive`` (the plan has lapsed) or ``pages_used`` (no seat / pool room)."""
+
+    def __init__(self, message: str, reason: str = "pages_used") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 upload_limiter = RateLimiter(max_attempts=20, window_seconds=600)
 
@@ -52,7 +57,7 @@ async def ingest_files(db: AsyncSession, *, ent: uuid.UUID, company: AACompany |
                        actor: User | None = None) -> tuple[uuid.UUID, int]:
     """Store ``files`` as one upload of firm ``ent``; returns ``(upload_id, fresh)``. Never commits.
 
-    ``enterprise`` is the firm owner whose budget reserves the pages (None: no reservation, as for the platform
+    ``enterprise`` is the firm owner whose plan admits the pages (None: no reservation, as for the platform
     admin); ``actor`` is who the audit event names (None: a system event). Raises ``UploadRejected`` (a file was
     refused), ``CompanyArchived`` or ``BudgetExceeded``; on any error the files written so far are removed.
     """
@@ -119,9 +124,9 @@ async def ingest_files(db: AsyncSession, *, ent: uuid.UUID, company: AACompany |
         await db.flush()
         if enterprise is not None:
             try:
-                await assert_pending_page_budget(db, enterprise)
+                await allowance.assert_admission(db, enterprise)
             except ValueError as exc:
-                raise BudgetExceeded(str(exc)) from None
+                raise BudgetExceeded(str(exc), getattr(exc, "reason", "pages_used")) from None
         audit.record(db, ent=ent, company_id=company.id if company else None, user=actor, entity="upload",
                      entity_id=upload_id, action="create", label="Upload",
                      after={"status": upload.status, "files": [s.filename for s in stored], "new_files": fresh})

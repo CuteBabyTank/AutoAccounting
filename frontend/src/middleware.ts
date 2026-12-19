@@ -66,8 +66,8 @@ export function middleware(request: NextRequest) {
   const response = NextResponse.next({ request: { headers: requestHeaders } });
   response.headers.set("Content-Security-Policy", csp);
   response.headers.set("X-Frame-Options", framable ? "SAMEORIGIN" : "DENY");
-  if (request.nextUrl.pathname.startsWith("/pay/")) {
-    // The Pay Now link is a bearer credential: keep it out of search engines and Referer headers.
+  if (request.nextUrl.pathname.startsWith("/pay/") || request.nextUrl.pathname === "/invite") {
+    // The Pay Now and invite links are bearer credentials: keep it out of search engines and Referer headers.
     response.headers.set("X-Robots-Tag", "noindex");
     response.headers.set("Referrer-Policy", "no-referrer");
   }

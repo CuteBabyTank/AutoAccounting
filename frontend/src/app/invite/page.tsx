@@ -49,12 +49,19 @@ export default function InvitePage() {
   const [invalid, setInvalid] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [wrongAccount, setWrongAccount] = useState(false);
 
   // The link's token (or the one kept while signing in), then what it is for.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const fromLink = params.get("token");
     const found = fromLink || sessionStorage.getItem(PENDING_INVITE_KEY);
+    // The token is a bearer credential: keep it out of the address bar and history. A reload reads it back from
+    // sessionStorage, so it stays there while the page is open (cleared on accept and sign-out).
+    if (fromLink) {
+      sessionStorage.setItem(PENDING_INVITE_KEY, fromLink);
+      window.history.replaceState(null, "", "/invite");
+    }
     setToken(found);
     if (!found) {
       setInvalid("This invite link isn't valid.");
@@ -79,6 +86,8 @@ export default function InvitePage() {
       const res = await spacesApi.acceptInvite(token);
       enterSpace(res.token);
     } catch (e) {
+      const detail = (e as { response?: { data?: { detail?: { code?: string } } } }).response?.data?.detail;
+      setWrongAccount(detail?.code === "wrong_account");
       setError(apiErrorMessage(e, "Couldn't join. Try again."));
       setBusy(false);
     }
@@ -94,7 +103,6 @@ export default function InvitePage() {
   }
 
   const problem = info?.problem ?? null;
-  const wrongAccount = error !== "" && /sign in with that email/i.test(error);
 
   return (
     <div className="lp min-h-screen w-full relative">
@@ -155,7 +163,7 @@ export default function InvitePage() {
                   {error}
                 </div>
               )}
-              {user && (wrongAccount || problem === "wrong_account") && (
+              {user && wrongAccount && (
                 <button type="button" onClick={useAnotherAccount} className="mt-4 text-sm text-[var(--accent)] hover:underline">
                   Sign in with another account
                 </button>

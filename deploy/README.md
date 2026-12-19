@@ -79,6 +79,14 @@ Then in the **Google Cloud console → APIs & Services → Credentials → the O
 (printed by deploy.sh, `https://aa-frontend-<number>.asia-southeast1.run.app`) to *Authorized JavaScript origins*.
 Sign in with `BOOTSTRAP_ADMIN_EMAIL`; that account becomes the platform admin.
 
+**Spaces and invites (first deploy of this branch).** On first start the backend backfills `memberships` from the existing
+`users.role` / `enterprise_id` (one-time, idempotent): afterwards check that every firm owner, manager and employee has one
+live row (`select role, count(*) from memberships where removed_at is null group by 1`) and that the counts match `users`.
+Before the first deploy, run the isolation check once against a NOBYPASSRLS role on a development database, since it proves
+the new `app.current_firm_id` policies: create a throwaway role (`CREATE ROLE aa_iso NOLOGIN NOBYPASSRLS`, `GRANT USAGE ON
+SCHEMA public`, `GRANT SELECT ON ALL TABLES IN SCHEMA public`), then `docker compose exec -e ISOLATION_DB_ROLE=aa_iso backend
+python -m scripts.spaces_isolation_check` and expect every line `OK` (it refuses non-development environments); drop the role after.
+
 ## 5. Check it
 
 ```bash

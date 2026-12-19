@@ -77,6 +77,15 @@ def rls_statements() -> list[str]:
         "CREATE POLICY aa_subscriptions_admin_read ON aa_subscriptions FOR SELECT USING ("
         "EXISTS (SELECT 1 FROM users u WHERE u.role = 'admin' AND u.id = "
         "NULLIF(current_setting('app.current_user_id', true), '')::uuid))",
+        # The platform admin's Plans page reads every firm's page usage and pool balance (reads only).
+        "DROP POLICY IF EXISTS aa_page_usage_admin_read ON aa_page_usage",
+        "CREATE POLICY aa_page_usage_admin_read ON aa_page_usage FOR SELECT USING ("
+        "EXISTS (SELECT 1 FROM users u WHERE u.role = 'admin' AND u.id = "
+        "NULLIF(current_setting('app.current_user_id', true), '')::uuid))",
+        "DROP POLICY IF EXISTS aa_page_pool_admin_read ON aa_page_pool",
+        "CREATE POLICY aa_page_pool_admin_read ON aa_page_pool FOR SELECT USING ("
+        "EXISTS (SELECT 1 FROM users u WHERE u.role = 'admin' AND u.id = "
+        "NULLIF(current_setting('app.current_user_id', true), '')::uuid))",
         # Superseded by the aa_mail_handles directory table.
         "DROP FUNCTION IF EXISTS aa_firm_by_mail_handle(text)",
     ]

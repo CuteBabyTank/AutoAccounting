@@ -38,6 +38,7 @@ export const ENTITY_LABELS: Record<string, string> = {
   team_invite: "Team invite",
   platform_account: "Platform account",
   platform_settings: "Platform settings",
+  subscription: "Plan",
 };
 
 const ACTION_LABELS: Record<string, string> = {
@@ -106,6 +107,11 @@ const ACTION_LABELS: Record<string, string> = {
   paid: "Marked paid",
   void: "Voided",
   proof: "Proof of payment uploaded",
+  custom: "Set to Custom",
+  move_plan: "Plan changed",
+  extend_trial: "Trial extended",
+  grant_trial: "Trial granted",
+  pool_grant: "Page pack pages granted",
 };
 
 const FIELD_LABELS: Record<string, string> = {

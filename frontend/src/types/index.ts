@@ -133,3 +133,70 @@ export interface InviteInfo {
   expires_at: string;
   problem: string | null;
 }
+
+/** One plan row as the platform admin edits it. Prices are USD cents. */
+export interface SeatLevel {
+  pages: number;
+  casper_tokens: number;
+  price_month_cents: number;
+  price_year_cents: number;
+}
+
+export interface AdminPlan {
+  key: string;
+  name: string;
+  kind: "personal" | "seats" | "pack" | "custom";
+  price_month_cents: number;
+  price_year_cents: number;
+  pages: number;
+  casper_tokens: number;
+  seat_levels: Record<string, SeatLevel> | null;
+  min_seats: number;
+  max_seats: number | null;
+  public: boolean;
+  sort: number;
+  archived_at: string | null;
+  polar_ready: boolean;
+}
+
+export interface AdminPlanEdit {
+  name?: string;
+  price_month_cents?: number;
+  price_year_cents?: number;
+  pages?: number;
+  casper_tokens?: number;
+  seat_levels?: Record<string, SeatLevel>;
+  public?: boolean;
+  archived?: boolean;
+}
+
+export interface CustomLimits {
+  seats: number;
+  pages: number;
+  casper_tokens: number;
+  ends_at?: string | null;
+}
+
+/** One firm's plan, state and this cycle's pages as the platform admin sees it. */
+export interface AdminFirmPlan {
+  firm_id: string;
+  name: string;
+  email: string;
+  members: number;
+  pool_pages: number;
+  plan_key: string | null;
+  state: "active" | "trial" | "custom" | "lapsed";
+  seats: Record<string, number> | null;
+  pages_used: number;
+  pages_limit: number;
+  trial_ends_at: string | null;
+  pending_change: { plan_key: string; at: string } | null;
+  custom_limits: CustomLimits | null;
+  resets_at: string | null;
+}
+
+export type AdminFirmPlanAction =
+  | { custom: { seats: number; pages: number; casper_tokens: number; ends_at?: string | null } }
+  | { extend_trial_days: number }
+  | { grant_trial: true }
+  | { move_to: string };

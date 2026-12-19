@@ -7,6 +7,7 @@ import AuditLogPanel from "@/components/accounting/AuditLogPanel";
 import FirmPicker from "@/components/admin/FirmPicker";
 import FeatureSwitches from "@/components/admin/FeatureSwitches";
 import ExtractFormats from "@/components/admin/ExtractFormats";
+import Plans from "@/components/admin/Plans";
 import Hint from "@/components/guide/Hint";
 import GuideTour, { GuideButton } from "@/components/guide/GuideTour";
 import { ADMIN_TOUR } from "@/components/guide/tours";
@@ -19,14 +20,12 @@ import type { Account, AdminFeatures, BudgetOperation, UserRole } from "@/types"
 import { confirmDialog, promptDialog } from "@/components/ui/Dialogs";
 
 type AssignableRole = Exclude<UserRole, "admin">;
-type Tab = "accounts" | "features" | "extract" | "billing" | "audit";
+type Tab = "accounts" | "features" | "extract" | "plans" | "audit";
 const TAB_KEY = "aa-admin-tab";
 
 export default function AdminPage() {
   const { user } = useAuth();
   const [accounts, setAccounts] = useState<Account[]>([]);
-  const [pageRate, setPageRate] = useState<string>("");
-  const [savedRate, setSavedRate] = useState<number | null>(null);
   const [search, setSearch] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -40,7 +39,7 @@ export default function AdminPage() {
   useEffect(() => {
     try {
       const saved = localStorage.getItem(TAB_KEY);
-      if (saved === "features" || saved === "extract" || saved === "billing" || saved === "audit") setTabState(saved);
+      if (saved === "features" || saved === "extract" || saved === "plans" || saved === "audit") setTabState(saved);
     } catch {
       // no storage: start on Accounts
     }
@@ -56,11 +55,9 @@ export default function AdminPage() {
 
   const load = useCallback(async () => {
     try {
-      const [a, r, f] = await Promise.all([adminApi.accounts(), adminApi.pageRate(), adminApi.features()]);
+      const [a, f] = await Promise.all([adminApi.accounts(), adminApi.features()]);
       setAccounts(a);
       setFeatures(f);
-      setSavedRate(r.page_rate);
-      setPageRate(r.page_rate == null ? "" : String(r.page_rate));
     } catch (e) {
       setError(apiErrorMessage(e, "Couldn't load accounts"));
     }
@@ -138,17 +135,6 @@ export default function AdminPage() {
     run(() => adminApi.adjustBudget(a.id, operation, amount), "Couldn't update the budget");
   }
 
-  function saveRate(e: React.FormEvent) {
-    e.preventDefault();
-    const trimmed = pageRate.trim();
-    const value = trimmed === "" ? null : Number(trimmed);
-    if (value !== null && (!Number.isFinite(value) || value <= 0)) {
-      setError("The page rate must be a positive number, or empty to turn billing off.");
-      return;
-    }
-    run(() => adminApi.setPageRate(value), "Couldn't save the page rate");
-  }
-
   async function flip(key: string, action: () => Promise<AdminFeatures>) {
     setError("");
     setSwitching(key);
@@ -170,16 +156,9 @@ export default function AdminPage() {
     { id: "accounts", label: "Accounts", badge: String(accounts.length) },
     { id: "features", label: "Features", badge: offCount ? `${offCount} off` : undefined, alert: offCount > 0 },
     { id: "extract", label: "Extract formats" },
-    { id: "billing", label: "Billing", badge: savedRate == null ? "off" : `₱${formatPeso(savedRate)}/page` },
+    { id: "plans", label: "Plans" },
     { id: "audit", label: "Audit log" },
   ];
-
-  const sectionLabel = (text: string) => (
-    <>
-      <p className="px-1 text-[11px] font-medium text-[var(--lp-muted)]">{text}</p>
-      <div className="h-px mt-1.5 mb-3 bg-[var(--lp-border)]" />
-    </>
-  );
 
   return (
     <div className="lp min-h-screen">
@@ -236,39 +215,7 @@ export default function AdminPage() {
 
         {tab === "extract" && <ExtractFormats firms={firms} />}
 
-        {tab === "billing" && <section>
-          {sectionLabel("Billing")}
-          <form onSubmit={saveRate} className="aa-card rounded-2xl p-1.5 pl-4 flex flex-wrap items-center gap-3">
-            <div className="mr-auto min-w-0 py-1.5">
-              <label htmlFor="page-rate" className="block text-sm font-medium text-[var(--lp-text)]">Price per page</label>
-              <p className="text-xs text-[var(--lp-muted)]">
-                {savedRate == null
-                  ? "Billing is off: uploads are never blocked on budget."
-                  : `Each extracted page costs ₱${formatPeso(savedRate)}. Uploads stop when a firm's budget reaches zero.`}
-              </p>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <div className="relative">
-                <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm text-[var(--lp-faint)]">₱</span>
-                <input
-                  id="page-rate"
-                  inputMode="decimal"
-                  value={pageRate}
-                  onChange={(e) => setPageRate(e.target.value)}
-                  placeholder="Free"
-                  className="aa-field w-28 pl-7 pr-3 tabular-nums"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={busy || pageRate.trim() === (savedRate == null ? "" : String(savedRate))}
-                className="aa-btn"
-              >
-                Save
-              </button>
-            </div>
-          </form>
-        </section>}
+        {tab === "plans" && <Plans />}
 
         {tab === "accounts" && <section>
           <div className="flex flex-wrap items-end justify-between gap-3">
@@ -299,7 +246,7 @@ export default function AdminPage() {
                   <th className="px-3 pt-2 pb-2.5 font-medium">Firm</th>
                   <th className="px-3 pt-2 pb-2.5 font-medium text-right">Pages this month</th>
                   <th className="px-3 pt-2 pb-2.5 font-medium text-right">
-                    Budget <Hint align="left">Prepaid pesos per firm. Only used while a price per page is set; Top up adds, Deduct removes, Set overwrites.</Hint>
+                    Budget <Hint align="left">Old prepaid pesos per firm. Plans now limit pages, so this no longer blocks uploads. Top up adds, Deduct removes, Set overwrites.</Hint>
                   </th>
                   <th className="px-3 pt-2 pb-2.5"><span className="sr-only">Actions</span></th>
                 </tr>

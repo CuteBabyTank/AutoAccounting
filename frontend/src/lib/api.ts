@@ -1,5 +1,5 @@
 import axios from "axios";
-import type { AccessArea, Account, AdminExtractFormat, AdminFeatures, BudgetOperation, FirmUsage, Invite, Member, MemberAccess, UserRole } from "@/types";
+import type { AccessArea, Account, AdminExtractFormat, AdminFeatures, AdminFirmPlan, AdminFirmPlanAction, AdminPlan, AdminPlanEdit, BudgetOperation, FirmUsage, Invite, Member, MemberAccess, UserRole } from "@/types";
 
 export const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -101,9 +101,6 @@ export const adminApi = {
   setRole: (id: string, role: Exclude<UserRole, "admin">, enterprise_id?: string) =>
     api.put(`/admin/users/${seg(id)}/role`, { role, enterprise_id }).then((r) => r.data),
   toggleActive: (id: string) => api.put(`/admin/users/${seg(id)}/toggle-active`).then((r) => r.data),
-  pageRate: () => api.get<{ page_rate: number | null }>("/admin/page-rate").then((r) => r.data),
-  setPageRate: (page_rate: number | null) =>
-    api.put<{ page_rate: number | null }>("/admin/page-rate", { page_rate }).then((r) => r.data),
   adjustBudget: (firmId: string, operation: BudgetOperation, amount: number) =>
     api.post<{ budget: number }>(`/admin/firms/${seg(firmId)}/budget`, { operation, amount }).then((r) => r.data),
   features: () => api.get<AdminFeatures>("/admin/features").then((r) => r.data),
@@ -112,6 +109,14 @@ export const adminApi = {
   setFirmFeature: (firmId: string, key: string, enabled: boolean | null) =>
     api.put<AdminFeatures>(`/admin/firms/${seg(firmId)}/features/${seg(key)}`, { enabled }).then((r) => r.data),
   allFeaturesOn: () => api.post<AdminFeatures>("/admin/features/all-on").then((r) => r.data),
+  plans: () => api.get<AdminPlan[]>("/admin/plans").then((r) => r.data),
+  editPlan: (key: string, body: AdminPlanEdit) =>
+    api.put<AdminPlan>(`/admin/plans/${seg(key)}`, body).then((r) => r.data),
+  firmPlans: () => api.get<AdminFirmPlan[]>("/admin/firms/plans").then((r) => r.data),
+  setFirmPlan: (firmId: string, body: AdminFirmPlanAction) =>
+    api.put(`/admin/firms/${seg(firmId)}/plan`, body).then((r) => r.data),
+  grantPool: (firmId: string, pages: number, reason: string) =>
+    api.post<{ pool_pages: number }>(`/admin/firms/${seg(firmId)}/pool`, { pages, reason }).then((r) => r.data),
   extractFormats: (firmId?: string) =>
     api.get<AdminExtractFormat[]>("/admin/extract-formats", { params: firmId ? { firm_id: firmId } : {} }).then((r) => r.data),
 };

@@ -10,8 +10,9 @@ with no `POLAR_ACCESS_TOKEN` (or no product ids yet) they answer 503 "Billing is
 holds the counts, and the subscription row changes only when Polar's webhook says so.
 
 The webhook stores the event id first (its own transaction; a repeat id answers 200 without applying, unless it
-never finished: see `claim_event`), then applies it (`services.polar.apply`). An apply failure is kept on the event row and still answers 200; only a failure to store
-the event is a 500 (Polar retries).
+never finished: see `claim_event`), then applies it (`services.polar.apply`). Only a finished event answers 200: an apply failure is kept on the event row
+and answers 503, as does a repeat that another delivery is still applying, and a failure to store the event is a 500
+(Polar retries all of these).
 """
 
 import logging
@@ -108,8 +109,10 @@ def _owner_firm(user: User) -> uuid.UUID:
     return user.id
 
 
-def _client() -> polar_client.PolarClient:
-    if not polar_client.configured():
+def _client(firm: uuid.UUID) -> polar_client.PolarClient:
+    """503 "Billing isn't set up yet" without a token, and for firms outside `POLAR_SANDBOX_FIRMS` while the sandbox
+    runs in production."""
+    if not polar_client.configured_for(firm):
         raise HTTPException(503, NOT_SET_UP)
     return polar_client.get_client()
 
@@ -199,7 +202,7 @@ async def checkout(body: CheckoutIn, user: User = Depends(get_current_user), db:
     """A Polar checkout for a new plan. Company buys one seat level per checkout (one Polar subscription per level):
     Pro seats first when both are asked for; `then` names the level still to buy (POST /seats after this one)."""
     firm = _owner_firm(user)
-    c = _client()
+    c = _client(firm)
     plans = await _plans(db)
     row = await _subscription(db, firm)
     if _paid(row, datetime.now(timezone.utc)):
@@ -250,7 +253,7 @@ async def change_seats(body: SeatsIn, user: User = Depends(get_current_user), db
     firm = _owner_firm(user)
     if (body.add is None) == (body.remove is None):
         raise _invalid("add_or_remove", "Add or remove seats, one at a time.")
-    c = _client()
+    c = _client(firm)
     # The firm owner's row first (as every plan write): two seat changes at once run one after the other.
     await db.execute(select(User.id).where(User.id == firm).with_for_update())
     plans = await _plans(db)
@@ -306,10 +309,10 @@ def _record_seats(row: AASubscription, level: str, seats: int) -> None:
     re-fetches Polar's state and overwrites this with Polar's truth). A cancel to 0 changes nothing here: the seats
     run to the period end."""
     row.seats = {**(row.seats or {}), level: seats}
-    state = {k: dict(v) for k, v in (row.polar_state or {}).items() if isinstance(v, dict)}
+    state = polar_apply.followed(row.polar_state)
     if level in state:
         state[level]["seats"] = seats
-        row.polar_state = state
+        row.polar_state = polar_apply.with_orphans(state, polar_apply.orphan_ids(row.polar_state))
 
 
 def _seat_count(fresh: dict) -> int:
@@ -323,7 +326,7 @@ async def change_plan(body: ChangeIn, user: User = Depends(get_current_user), db
     and Company goes through the Polar portal (`{portal}`); Company -> personal is refused while others are in the
     space."""
     firm = _owner_firm(user)
-    c = _client()
+    c = _client(firm)
     plans = await _plans(db)
     row = await _subscription(db, firm)
     ids = (row.polar_subscription_ids if row else None) or {}
@@ -361,7 +364,7 @@ async def change_plan(body: ChangeIn, user: User = Depends(get_current_user), db
 @router.get("/portal")
 async def portal(user: User = Depends(get_current_user)):
     firm = _owner_firm(user)
-    c = _client()
+    c = _client(firm)
     try:
         return {"url": await c.customer_portal(str(firm), _return_url())}
     except PolarUnavailable as e:
@@ -372,7 +375,7 @@ async def portal(user: User = Depends(get_current_user)):
 async def buy_pack(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     """A checkout for one page pack (500 pages into the firm's pool once Polar says the order is paid)."""
     firm = _owner_firm(user)
-    c = _client()
+    c = _client(firm)
     plans = await _plans(db)
     try:
         url = await c.create_checkout([product_id(plans.get("pack"), None)], str(firm),
@@ -407,10 +410,12 @@ async def status(user: User = Depends(get_current_user), db: AsyncSession = Depe
         "trial_ends_at": _iso(sub.trial_ends_at) if sub else None,
         "cancel_at_period_end": bool(sub.cancel_at_period_end) if sub else False,
         "pending_change": sub.pending_change if sub else None,
-        "billing_configured": polar_client.configured(),
+        "billing_configured": polar_client.configured_for(firm),
         "is_owner": owner,
     }
     if owner:
+        row = await _subscription(db, firm)
+        out["orphans"] = len(polar_apply.orphan_ids(row.polar_state)) if row is not None else 0
         out["prices"] = [
             {"key": p.key, "name": p.name, "kind": p.kind, "price_month_cents": p.price_month_cents,
              "price_year_cents": p.price_year_cents, "pages": p.pages, "casper_tokens": p.casper_tokens,
@@ -480,26 +485,37 @@ async def usage(user: User = Depends(get_current_user), db: AsyncSession = Depen
 # --- Polar: webhook ----------------------------------------------------------------------------------------------
 
 RECLAIM_AFTER = timedelta(minutes=10)
+CLAIMED, DUPLICATE, IN_PROGRESS = "claimed", "duplicate", "in_progress"
 
 
-async def claim_event(db: AsyncSession, event_id: str, event_type: str) -> bool:
-    """Insert the event id (no commit); False when it was already stored (a repeat delivery). A repeat of an event
-    that never finished is claimed again so the redelivery applies it: one whose apply failed (unprocessed with an
-    error, e.g. Polar was down for the re-fetch), or one left unprocessed for `RECLAIM_AFTER` (the instance died
-    mid-apply, or recording the outcome failed). The claim is one UPDATE that also restarts `received_at`, so one
-    claimant wins and the next stale check starts over."""
-    found = await db.execute(pg_insert(PolarEvent).values(id=event_id, type=event_type[:100])
-                             .on_conflict_do_nothing(index_elements=["id"]).returning(PolarEvent.id))
-    if found.scalar_one_or_none() is not None:
-        return True
+async def claim_event(db: AsyncSession, event_id: str, event_type: str) -> tuple[str, datetime | None]:
+    """Claim the event id (no commit): (CLAIMED, token) when this delivery should apply it, else (DUPLICATE, None)
+    for an event already processed, or (IN_PROGRESS, None) for one another delivery is applying right now.
+
+    A repeat of an event that never finished is claimed again so the redelivery applies it: one whose apply failed
+    (unprocessed with an error, e.g. Polar was down for the re-fetch), or one left unprocessed for `RECLAIM_AFTER`
+    (the instance died mid-apply, or recording the outcome failed). The claim is one statement that sets
+    `received_at` to the statement's clock: that value is the claim's token (`mark_finished` writes only while the
+    row still carries it, so a slow instance can't overwrite whoever re-claimed after it) and restarts the stale
+    check, so one claimant wins."""
+    found = await db.execute(pg_insert(PolarEvent).values(id=event_id, type=event_type[:100],
+                                                          received_at=func.clock_timestamp())
+                             .on_conflict_do_nothing(index_elements=["id"]).returning(PolarEvent.received_at))
+    token = found.scalar_one_or_none()
+    if token is not None:
+        return CLAIMED, token
     again = await db.execute(update(PolarEvent).where(
         PolarEvent.id == event_id, PolarEvent.processed_at.is_(None),
         or_(PolarEvent.error.is_not(None), PolarEvent.received_at < func.now() - RECLAIM_AFTER),
-    ).values(error=None, received_at=func.now()).returning(PolarEvent.id))
-    return again.scalar_one_or_none() is not None
+    ).values(error=None, received_at=func.clock_timestamp()).returning(PolarEvent.received_at))
+    token = again.scalar_one_or_none()
+    if token is not None:
+        return CLAIMED, token
+    processed = (await db.execute(select(PolarEvent.processed_at).where(PolarEvent.id == event_id))).scalar()
+    return (DUPLICATE if processed is not None else IN_PROGRESS), None
 
 
-async def store_event(event_id: str, event_type: str) -> bool:
+async def store_event(event_id: str, event_type: str) -> tuple[str, datetime | None]:
     """`claim_event` in its own transaction."""
     async with async_session() as db:
         stored = await claim_event(db, event_id, event_type)
@@ -509,30 +525,53 @@ async def store_event(event_id: str, event_type: str) -> bool:
 
 async def apply_event(event_id: str, event: dict, now: datetime) -> tuple[str | None, bool]:
     """(error, processed): apply under its own session. `Unapplied` events are processed with their code as the
-    error; any other failure keeps the exception's class name and stays unprocessed."""
+    error; any other failure keeps the exception's class name and stays unprocessed (the route answers 503 so Polar
+    retries). After the commit, Polar subscriptions the apply left behind are cancelled (`polar_apply.cancel_orphans`,
+    outside any lock)."""
+    orphans: list = []
+    client = polar_client.get_client()
     async with async_session() as db:
         try:
-            await polar_apply.handle(db, event, polar_client.get_client(), now)
+            await polar_apply.handle(db, event, client, now, orphans=orphans)
             await db.commit()
-            return None, True
         except polar_apply.Unapplied as e:
             await db.rollback()
             return e.code, True
-        except Exception as e:  # noqa: BLE001 - kept on the event row; Polar's retry would be a duplicate id anyway
+        except Exception as e:  # noqa: BLE001 - kept on the event row; Polar's retry claims it again
             billing_log.exception("polar.apply_failed event=%s type=%s", event_id, event.get("type"))
             await db.rollback()
             return type(e).__name__[:100], False
+    if orphans:
+        try:
+            await polar_apply.cancel_orphans(client, orphans, async_session)
+        except Exception:  # noqa: BLE001 - the apply is committed; a later event retries the cancel
+            billing_log.exception("polar.orphan_cancel_failed event=%s", event_id)
+    return None, True
 
 
-async def finish_event(event_id: str, error: str | None, processed: bool, now: datetime) -> None:
+async def mark_finished(db: AsyncSession, event_id: str, token: datetime | None, error: str | None,
+                        processed: bool, now: datetime) -> bool:
+    """Record the outcome only while this attempt still owns the claim (`received_at` = its token)."""
+    done = await db.execute(update(PolarEvent).where(PolarEvent.id == event_id, PolarEvent.received_at == token)
+                            .values(processed_at=now if processed else None, error=error)
+                            .returning(PolarEvent.id))
+    return done.scalar_one_or_none() is not None
+
+
+async def finish_event(event_id: str, token: datetime | None, error: str | None, processed: bool,
+                       now: datetime) -> bool:
     async with async_session() as db:
-        await db.execute(update(PolarEvent).where(PolarEvent.id == event_id).values(
-            processed_at=now if processed else None, error=error))
+        owned = await mark_finished(db, event_id, token, error, processed, now)
         await db.commit()
+    if not owned:
+        billing_log.warning("polar.finish_lost event=%s", event_id)  # someone re-claimed it: their outcome stands
+    return owned
 
 
 @webhook_router.post("/webhook")
 async def polar_webhook_route(request: Request):
+    """200 only when the event is done (applied, or recorded as unappliable, or a processed duplicate); 503 when the
+    apply didn't finish or another delivery is still applying it, so Polar sends it again later."""
     secret = settings.polar_webhook_secret
     if not secret:
         raise HTTPException(503, NOT_SET_UP)
@@ -546,18 +585,24 @@ async def polar_webhook_route(request: Request):
     if len(event_id) > 100:
         raise HTTPException(400, "Bad webhook id")
     try:
-        stored = await store_event(event_id, str(event.get("type")))
+        claim, token = await store_event(event_id, str(event.get("type")))
     except Exception:
         billing_log.exception("polar.store_failed event=%s", event_id)
         raise HTTPException(500, "Could not store the event") from None
-    if not stored:
+    if claim == DUPLICATE:
         billing_log.info("polar.duplicate event=%s", event_id)
         return {"ok": True, "duplicate": True}
+    if claim == IN_PROGRESS:
+        billing_log.info("polar.in_progress event=%s", event_id)
+        raise HTTPException(503, "Still applying this event")
     error, processed = await apply_event(event_id, event, now)
     if error and processed:
         billing_log.warning("polar.unapplied event=%s type=%s reason=%s", event_id, event.get("type"), error)
     try:
-        await finish_event(event_id, error, processed, now)
+        await finish_event(event_id, token, error, processed, now)
     except Exception:
         billing_log.exception("polar.finish_failed event=%s", event_id)
+        raise HTTPException(503, "Could not record the event") from None
+    if not processed:
+        raise HTTPException(503, "Could not apply the event")
     return {"ok": True}

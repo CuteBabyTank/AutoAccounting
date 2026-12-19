@@ -22,7 +22,9 @@ SEED_PLANS: list[dict] = [
     {"key": "pack", "name": "Page pack", "kind": "pack", "price_month_cents": 500, "price_year_cents": 0,
      "pages": 500, "casper_tokens": 0, "seat_levels": None, "min_seats": 1, "max_seats": None,
      "public": False, "sort": 40},
-    # Admin-set limits; shown as "contact us".
+    # Admin-set limits; shown as "contact us". NEVER delete this row (archive plans instead): its first insert arms
+    # the one-shot backfill that puts every existing firm on Custom (services/accounting/schema.py), so deleting it
+    # would run that backfill again on the next start.
     {"key": "custom", "name": "Custom", "kind": "custom", "price_month_cents": 0, "price_year_cents": 0,
      "pages": 0, "casper_tokens": 0, "seat_levels": None, "min_seats": 1, "max_seats": None,
      "public": True, "sort": 50},

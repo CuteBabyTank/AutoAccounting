@@ -9,8 +9,9 @@ Subscription events are never trusted alone: the subscription is fetched again f
 but only when its `modified_at` (else the event's `timestamp`) is newer than what was last applied for the same
 Polar subscription. The row follows one subscription per key (`polar_state`: personal | pro | max, since a Company
 firm has one Polar subscription per seat level) and derives its status, period and seats from them; a subscription
-it doesn't follow changes nothing unless it is active and newer than all of them (`apply_state`). A move off Custom writes the new plan but keeps `custom_limits` for
-`compute.PENDING_DAYS` via `pending_change`. `order.paid` for the page pack adds its pages to the pool once per order.
+it doesn't follow changes nothing unless it is active and newer than all of them (`apply_state`). A paid Polar
+subscription ends Custom at once (`derive` clears `pending_change`). A subscription the row drops or never follows
+while Polar still bills it is cancelled at its period end after the commit (`cancel_orphans`). `order.paid` for the page pack adds its pages to the pool once per order.
 Changes are audited as system events (`SYSTEM`).
 """
 
@@ -32,8 +33,8 @@ from app.models.plans import Plan
 from app.models.user import User, UserRole
 from app.services import memberships
 from app.services.accounting import audit
-from app.services.plans import compute
-from app.services.polar.client import PolarClient
+from app.services.polar import client as polar_client
+from app.services.polar.client import PolarClient, PolarUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,9 @@ SUBSCRIPTION_EVENTS = frozenset({
     "subscription.uncanceled", "subscription.revoked",
 })
 LEVELS = ("pro", "max")
+FOLLOWED_KEYS = ("personal", *LEVELS)
+ORPHANS = "orphans"  # polar_state key: ids of dropped Polar subscriptions whose cancel failed
+BILLING_STATUSES = ("active", "trialing", "past_due")
 AUDIT_FIELDS = ("plan_key", "status", "interval", "seats", "current_period_start", "current_period_end",
                 "cancel_at_period_end", "pending_change", "polar_subscription_ids")
 
@@ -103,8 +107,10 @@ def map_status(event_type: str, fresh: dict) -> str | None:
     if status in ("trialing", "active"):
         # A scheduled cancel: our `canceled` keeps the plan until the period ends, even if a later event is lost.
         return "canceled" if fresh.get("cancel_at_period_end") else "active"
-    if status in ("past_due", "unpaid"):
+    if status == "past_due":
         return "past_due"
+    if status == "unpaid":
+        return "lapsed"  # Polar gave up collecting: no more service
     if status == "canceled":
         return "canceled" if fresh.get("cancel_at_period_end") else "lapsed"
     if status in ("incomplete_expired", "trial_ended", "paused"):
@@ -133,7 +139,7 @@ def _conflicts(state: dict, key: str) -> list[str]:
 
 
 def apply_state(row: AASubscription, sub_id: str, fresh: dict, product: Product, status: str,
-                modified: datetime, now: datetime) -> str:
+                modified: datetime, now: datetime, dropped: list[str] | None = None) -> str:
     """Write one Polar subscription's state into the row (no I/O). Returns applied | stale | superseded.
 
     The row follows one subscription per key (`polar_state`). A followed subscription is updated when Polar's
@@ -141,7 +147,7 @@ def apply_state(row: AASubscription, sub_id: str, fresh: dict, product: Product,
     take over its key (or the other kind's keys) when Polar says it is active and it was created after every followed
     one; else it changes nothing (an old plan still billing, its scheduled cancel, its end, a losing parallel
     checkout). The row's own fields are then derived from what is followed (`derive`)."""
-    state = {k: dict(v) for k, v in (row.polar_state or {}).items() if isinstance(v, dict)}
+    state = followed(row.polar_state)
     first = not state  # nothing followed before this event: this subscription sets the page cycle
     key = next((k for k, v in state.items() if v.get("id") == sub_id), None)
     if key is None:
@@ -158,8 +164,8 @@ def apply_state(row: AASubscription, sub_id: str, fresh: dict, product: Product,
             if others:
                 logger.warning("polar.replaced firm=%s dropped=%s by=%s", row.enterprise_id,
                                ",".join(state[k]["id"] for k in others), sub_id)
-            for k in [key, *others]:
-                state.pop(k)
+            _drop(state, others, dropped)
+            state.pop(key)
     else:
         if status == "lapsed":
             return "superseded"
@@ -171,22 +177,33 @@ def apply_state(row: AASubscription, sub_id: str, fresh: dict, product: Product,
                 return "superseded"
             logger.warning("polar.replaced firm=%s dropped=%s by=%s", row.enterprise_id,
                            ",".join(state[k]["id"] for k in conflicts), sub_id)
-            for k in conflicts:
-                state.pop(k)
+            _drop(state, conflicts, dropped)
     if status == "lapsed":
         state.pop(product.key, None)
     else:
-        was_custom = row.status == "custom" or row.plan_key == "custom"
-        if was_custom and row.custom_limits and not row.pending_change:
-            row.pending_change = compute.pending_change(product.plan_key, now)
         state[product.key] = _entry(sub_id, fresh, product, status, modified, state.get(product.key) or {})
         if isinstance(fresh.get("customer_id"), str):
             row.polar_customer_id = fresh["customer_id"][:100]
-    row.polar_state = state
-    derive(row, first)
+    row.polar_state = with_orphans(state, orphan_ids(row.polar_state))
+    derive(row, first, now)
     if row.updated_from_event_at is None or modified > row.updated_from_event_at:
         row.updated_from_event_at = modified
     return "applied"
+
+
+def _drop(state: dict, keys: list[str], dropped: list[str] | None) -> None:
+    """Stop following `keys`; the ones Polar may still bill (live, no scheduled cancel) go into `dropped`."""
+    for k in keys:
+        entry = state.pop(k)
+        if dropped is not None and entry.get("status") in ("active", "past_due") \
+                and not entry.get("cancel_at_period_end"):
+            dropped.append(entry["id"])
+
+
+def still_billing(fresh: dict) -> bool:
+    """Polar's subscription is running and nothing will stop it (no scheduled cancel, not ended)."""
+    return fresh.get("status") in BILLING_STATUSES and not fresh.get("cancel_at_period_end") \
+        and not fresh.get("ended_at")
 
 
 def _entry(sub_id: str, fresh: dict, product: Product, status: str, modified: datetime, previous: dict) -> dict:
@@ -202,16 +219,47 @@ def _entry(sub_id: str, fresh: dict, product: Product, status: str, modified: da
     }
 
 
-def derive(row: AASubscription, first: bool = False) -> None:
+def followed(polar_state: dict | None) -> dict[str, dict]:
+    """The followed subscriptions in `polar_state` (personal | pro | max), without the `orphans` list."""
+    return {k: dict(v) for k, v in (polar_state or {}).items() if k in FOLLOWED_KEYS and isinstance(v, dict)}
+
+
+def orphan_ids(polar_state: dict | None) -> list[str]:
+    """Polar subscriptions we dropped but couldn't cancel (`polar_state["orphans"]`)."""
+    raw = (polar_state or {}).get(ORPHANS)
+    return [str(v) for v in raw if isinstance(v, str)] if isinstance(raw, list) else []
+
+
+def with_orphans(state: dict, orphans: list[str]) -> dict:
+    out = dict(state)
+    if orphans:
+        out[ORPHANS] = list(dict.fromkeys(orphans))
+    return out
+
+
+def _live(entry: dict, now: datetime | None) -> bool:
+    if entry.get("status") in ("active", "past_due"):
+        return True
+    if entry.get("status") != "canceled":
+        return False
+    end = parse_time(entry.get("period_end"))
+    return end is None or now is None or end > now
+
+
+def derive(row: AASubscription, first: bool = False, now: datetime | None = None) -> None:
     """The row's plan, status, period and seats from the followed subscriptions: the best status (active > past_due
     > canceled) and seats per level. The page cycle belongs to the subscription that was followed first (`anchor`):
     its Polar period is the row's while it lives, and `cycle_anchor` is set from it only then. When it ends while
     another level lives, nothing takes its place: the period start is cleared and `compute.cycle_window` keeps
     stepping monthly from the unchanged `cycle_anchor` (no free refill), so buying or cancelling another seat level
     never moves the cycle. When everything followed is cancelled, the latest period end decides when the plan stops
-    (`compute.lapse_reason`). Nothing followed = lapsed."""
-    state = row.polar_state or {}
+    (`compute.lapse_reason`). Nothing followed = lapsed. A live Polar subscription (active, past due, or cancelled
+    but not yet ended) ends any notice after a move off Custom (`pending_change`): the paid plan applies at once,
+    and `custom_limits` go inert because the status is no longer custom."""
+    state = followed(row.polar_state)
     row.polar_subscription_ids = {k: v["id"] for k, v in state.items()}
+    if any(_live(v, now) for v in state.values()):
+        row.pending_change = None
     if not state:
         row.status = "lapsed"
         row.cancel_at_period_end = False
@@ -261,6 +309,9 @@ async def _firm_owner(db: AsyncSession, external_id) -> User:
         raise Unapplied("unknown_customer")
     if await memberships.membership_or_none(db, firm_id, firm_id) is None:
         raise Unapplied("unknown_customer")
+    if not polar_client.firm_allowed(firm_id):  # sandbox in production: only the listed test firms
+        logger.info("polar.sandbox_not_allowed firm=%s", firm_id)
+        raise Unapplied("sandbox_not_allowed")
     return owner
 
 
@@ -274,7 +325,8 @@ async def _subscription_row(db: AsyncSession, firm_id: uuid.UUID) -> AASubscript
                              .with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
 
 
-async def _subscription_event(db: AsyncSession, event: dict, client: PolarClient, now: datetime) -> str:
+async def _subscription_event(db: AsyncSession, event: dict, client: PolarClient, now: datetime,
+                              orphans: list) -> str:
     sub_id = (event.get("data") or {}).get("id")
     if not isinstance(sub_id, str) or not sub_id:
         raise Unapplied("bad_event")
@@ -299,7 +351,15 @@ async def _subscription_event(db: AsyncSession, event: dict, client: PolarClient
                              created_at=now, updated_at=now)
         db.add(row)
     before = None if created else audit.snapshot(row, AUDIT_FIELDS)
-    outcome = apply_state(row, sub_id, fresh, product, status, modified, now)
+    known = orphan_ids(row.polar_state)
+    if sub_id in known and not still_billing(fresh):  # cancelled at last (by us later, or in the portal)
+        row.polar_state = with_orphans(followed(row.polar_state), [i for i in known if i != sub_id])
+        logger.info("polar.orphan_cleared firm=%s subscription=%s", owner.id, sub_id)
+    dropped: list[str] = []
+    outcome = apply_state(row, sub_id, fresh, product, status, modified, now, dropped)
+    if outcome == "superseded" and still_billing(fresh):
+        dropped.append(sub_id)
+    orphans.extend((owner.id, d) for d in dropped)
     if outcome == "applied":
         audit.record(db, ent=owner.id, company_id=None, user=SYSTEM, entity="subscription", entity_id=row.id,
                      action="create" if created else "polar_sync", before=before,
@@ -350,11 +410,43 @@ async def _order_paid(db: AsyncSession, event: dict, now: datetime) -> str:
     return "applied"
 
 
-async def handle(db: AsyncSession, event: dict, client: PolarClient, now: datetime) -> str:
-    """Apply one verified event; the caller commits. Raises `Unapplied` for events naming nothing of ours."""
+async def handle(db: AsyncSession, event: dict, client: PolarClient, now: datetime,
+                 orphans: list | None = None) -> str:
+    """Apply one verified event; the caller commits. Raises `Unapplied` for events naming nothing of ours.
+    `orphans` collects (firm id, Polar subscription id) pairs to cancel after the commit (`cancel_orphans`)."""
     etype = event.get("type")
     if etype in SUBSCRIPTION_EVENTS:
-        return await _subscription_event(db, event, client, now)
+        return await _subscription_event(db, event, client, now, orphans if orphans is not None else [])
     if etype == "order.paid":
         return await _order_paid(db, event, now)
     return "ignored"
+
+
+async def cancel_orphans(client: PolarClient, orphans: list, session_factory) -> None:
+    """Cancel, at their period end, Polar subscriptions an apply dropped or superseded while Polar still bills them
+    (`orphans`: (firm id, subscription id) pairs). Runs after the apply's commit, holding no lock during the Polar
+    calls. Polar's state is read first, so one already cancelling or ended is left alone. A failed cancel is kept in
+    the row's `polar_state["orphans"]` (deduped; the Plans page tells the owner to cancel it in the portal) until an
+    event shows it cancelled (`_subscription_event`)."""
+    failed: dict[uuid.UUID, list[str]] = {}
+    for firm_id, sub_id in dict.fromkeys(orphans):
+        ok = True
+        try:
+            if still_billing(await client.get_subscription(sub_id)):
+                await client.cancel_at_period_end(sub_id, True)
+        except PolarUnavailable:
+            ok = False
+        logger.info("polar.orphan_cancel sub=%s ok=%s", sub_id, ok)
+        if not ok:
+            failed.setdefault(firm_id, []).append(sub_id)
+    for firm_id, ids in failed.items():
+        async with session_factory() as db:
+            owner = (await db.execute(select(User).where(User.id == firm_id))).scalar_one_or_none()
+            if owner is None:
+                continue
+            await _bind_and_lock(db, owner)
+            row = await _subscription_row(db, firm_id)
+            if row is not None:
+                row.polar_state = with_orphans(followed(row.polar_state), orphan_ids(row.polar_state) + ids)
+                await db.flush()
+            await db.commit()

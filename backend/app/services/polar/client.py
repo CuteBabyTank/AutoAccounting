@@ -113,6 +113,23 @@ def configured() -> bool:
     return bool(settings.polar_access_token)
 
 
+def sandbox_in_production() -> bool:
+    return settings.environment == "production" and settings.polar_server == "sandbox"
+
+
+def firm_allowed(firm_id) -> bool:
+    """Whether this firm may use Polar billing: always, except while the sandbox runs in production, when only the
+    firms in `POLAR_SANDBOX_FIRMS` may (a sandbox payment is fake money, so it must never hand out real limits)."""
+    if not sandbox_in_production():
+        return True
+    allowed = {part.strip().lower() for part in settings.polar_sandbox_firms.split(",") if part.strip()}
+    return str(firm_id).lower() in allowed
+
+
+def configured_for(firm_id) -> bool:
+    return configured() and firm_allowed(firm_id)
+
+
 def get_client() -> PolarClient:
     """The configured client (callers check ``configured()`` first)."""
     return PolarClient(settings.polar_access_token, settings.polar_server)

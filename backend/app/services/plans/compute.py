@@ -150,7 +150,7 @@ def _pending_at(sub: SubView) -> datetime | None:
     try:
         return _utc(datetime.fromisoformat(str(raw).replace("Z", "+00:00")))
     except ValueError:
-        return None  # malformed: the notice is over
+        return datetime.min.replace(tzinfo=timezone.utc)  # malformed: the notice is over (fail closed)
 
 
 def pending_due(sub: SubView, now: datetime) -> bool:

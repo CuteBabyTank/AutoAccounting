@@ -5,7 +5,7 @@ Application configuration via environment variables.
 import sys
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 
 _INSECURE_DEFAULTS = {
@@ -37,9 +37,13 @@ class Settings(BaseSettings):
     self_serve_spaces: bool = False
     # Polar (the firm's own plan): API token ("" = "Billing isn't set up yet"; trials still work), the webhook's
     # Standard Webhooks secret ("" = the webhook answers 503) and which Polar to use (sandbox | production).
+    # Secret Manager can't hold an empty value: the literal "unset" (or "") means not set, so billing stays inert.
     polar_access_token: str = ""
     polar_webhook_secret: str = ""
     polar_server: str = "sandbox"
+    # While the sandbox runs in production: the only firm ids (comma-separated) that may use billing; every other
+    # firm sees "Billing isn't set up yet" and the webhook ignores its events. Clear it when switching to production.
+    polar_sandbox_firms: str = ""
     # Shared with the Cloudflare Worker, which adds it as the X-AA-Origin header. With it, the Worker's
     # X-AA-Client-IP is trusted; with origin_lock too, requests without it (direct run.app calls) are refused.
     origin_secret: str = ""
@@ -168,6 +172,13 @@ class Settings(BaseSettings):
     gemini_prompt_cache_ttl_seconds: int = 3600
 
     model_config = {"env_file": ".env", "extra": "ignore"}
+
+    @field_validator("polar_access_token", "polar_webhook_secret", mode="before")
+    @classmethod
+    def _unset_is_empty(cls, value):
+        if isinstance(value, str) and value.strip().lower() in ("", "unset"):
+            return ""
+        return value
 
 
 settings = Settings()

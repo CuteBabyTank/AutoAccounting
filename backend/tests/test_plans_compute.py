@@ -148,3 +148,12 @@ def test_moved_off_custom_lapses_when_the_notice_ends():
     paid = SubView("pro", "active", custom_limits=CL, pending_change={"plan_key": "pro", "at": (NOW - D).isoformat()})
     assert plan_state(paid, NOW) == "active"  # a Polar payment before or after `at` is unaffected
     assert plan_state(SubView("custom", "custom", custom_limits=CL, pending_change={"at": (NOW - D).isoformat()}), NOW) == "custom"
+
+
+def test_malformed_pending_at_fails_closed():
+    """An unreadable notice date counts as due: the old Custom limits stop and a moved-off firm lapses."""
+    moved = SubView("pro", "custom", custom_limits=CL, pending_change={"plan_key": "pro", "at": "not a date"})
+    assert pending_due(moved, NOW) is True
+    assert plan_state(moved, NOW) == "lapsed"
+    paid = SubView("pro", "active", custom_limits=CL, pending_change={"plan_key": "pro", "at": "garbage"})
+    assert seat_limits(paid, PRO, "pro", NOW) == (2000, 600000)

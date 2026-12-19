@@ -5,7 +5,8 @@ Development + local database only. Two throwaway firms: A on a trial, B on Custo
 no server needs to be up. Polar is replaced by an in-memory transport that answers only
 `GET /subscriptions/<id>` (any other call fails the check), and the webhook secret is a throwaway one set for the
 run. Checks that A's plan / usage / pool are invisible to B, forged webhooks are refused and store nothing, a signed
-`subscription.active` for A changes only A, and `order.paid` twice adds the page pack once. Set ISOLATION_DB_ROLE to
+`subscription.active` for A changes only A, `order.paid` twice adds the page pack once, and a delivery still being
+applied elsewhere answers 503. Set ISOLATION_DB_ROLE to
 a NOBYPASSRLS role to also check the aa_subscriptions / pool policies (the dev DB role is a superuser).
 """
 
@@ -245,6 +246,17 @@ async def main():
             ok("A's usage shows the pool, B's does not", ua2["pool"] == 500 and ub2["pool"] == 0, (ua2["pool"], ub2["pool"]))
             ok("an order for another firm's id never lands on B", (await subscription(b)) == before_b)
             ok("no call went anywhere but A's subscription", set(polar_calls) == {f"GET /v1/subscriptions/{sub_id}"}, polar_calls)
+
+            # 5. A delivery another instance is still applying (stored, unprocessed, recent) answers 503: Polar retries.
+            busy = f"msg_chk_{marker}_busy"
+            async with async_session() as db:
+                db.add(PolarEvent(id=busy, type="subscription.active"))
+                await db.commit()
+            calls = len(polar_calls)
+            body, h = signed(ev, busy)
+            r = await c.post("/api/polar/webhook", content=body, headers=h)
+            ok("a delivery still being applied elsewhere gets 503", r.status_code == 503, (r.status_code, r.text))
+            ok("an in-progress duplicate did not call Polar", len(polar_calls) == calls, polar_calls)
 
         role = os.environ.get("ISOLATION_DB_ROLE", "").strip()
         if role:

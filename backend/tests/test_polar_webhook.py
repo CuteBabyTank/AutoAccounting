@@ -110,17 +110,24 @@ class Events:
 
     def install(self, monkeypatch, outcome=(None, True)):
         async def store(event_id, etype):
-            if event_id in self.rows:
-                return False
+            row = self.rows.get(event_id)
+            if row is not None:
+                if row["processed"]:
+                    return billing.DUPLICATE, None
+                if row["error"] is None:
+                    return billing.IN_PROGRESS, None
+                row["error"] = None  # a failed apply is claimed again
+                return billing.CLAIMED, NOW
             self.rows[event_id] = {"type": etype, "error": None, "processed": False}
-            return True
+            return billing.CLAIMED, NOW
 
         async def apply(event_id, event, now):
             self.applied.append(event_id)
             return outcome
 
-        async def finish(event_id, error, processed, now):
+        async def finish(event_id, token, error, processed, now):
             self.rows[event_id].update(error=error, processed=processed)
+            return True
         monkeypatch.setattr(billing, "store_event", store)
         monkeypatch.setattr(billing, "apply_event", apply)
         monkeypatch.setattr(billing, "finish_event", finish)
@@ -194,8 +201,36 @@ async def test_apply_crash_is_200_kept_unprocessed(client, monkeypatch):
     monkeypatch.setattr(billing, "apply_event", _real_apply_event)
     monkeypatch.setattr(billing, "async_session", Session)
     monkeypatch.setattr(polar_apply, "handle", AsyncMock(side_effect=KeyError("boom")))
-    assert (await post(client, event_body("subscription.updated"), "msg_crash")).status_code == 200
+    assert (await post(client, event_body("subscription.updated"), "msg_crash")).status_code == 503
     assert events.rows["msg_crash"]["error"] == "KeyError" and events.rows["msg_crash"]["processed"] is False
+    # Polar's retry claims it again and applies it.
+    monkeypatch.setattr(polar_apply, "handle", AsyncMock(return_value="applied"))
+    assert (await post(client, event_body("subscription.updated"), "msg_crash")).status_code == 200
+    assert events.rows["msg_crash"] == {"type": "subscription.updated", "error": None, "processed": True}
+
+
+async def test_a_duplicate_still_being_applied_is_503_so_polar_retries(client, monkeypatch):
+    events = Events()
+    events.install(monkeypatch)
+    events.rows["msg_busy"] = {"type": "order.paid", "error": None, "processed": False}
+    r = await post(client, event_body(), "msg_busy")
+    assert r.status_code == 503 and events.applied == []
+
+
+async def test_a_processed_duplicate_is_200(client, monkeypatch):
+    events = Events()
+    events.install(monkeypatch)
+    events.rows["msg_done"] = {"type": "order.paid", "error": "unknown_customer", "processed": True}
+    r = await post(client, event_body(), "msg_done")
+    assert r.status_code == 200 and r.json().get("duplicate") is True and events.applied == []
+
+
+async def test_a_lost_finish_is_503(client, monkeypatch):
+    """The apply committed but recording it failed: Polar retries (the apply is idempotent)."""
+    events = Events()
+    events.install(monkeypatch)
+    monkeypatch.setattr(billing, "finish_event", AsyncMock(side_effect=RuntimeError("db down")))
+    assert (await post(client, event_body(), "msg_lost")).status_code == 503
 
 
 # --- applying events --------------------------------------------------------------------------------------------
@@ -344,7 +379,7 @@ async def test_two_seat_levels_are_tracked_apart(bound):
     ("active", False, "subscription.active", "active"),
     ("active", True, "subscription.canceled", "canceled"),
     ("past_due", False, "subscription.updated", "past_due"),
-    ("unpaid", False, "subscription.updated", "past_due"),
+    ("unpaid", False, "subscription.updated", "lapsed"),
     ("canceled", True, "subscription.canceled", "canceled"),
     ("canceled", False, "subscription.revoked", "lapsed"),
     ("incomplete_expired", False, "subscription.updated", "lapsed"),
@@ -362,20 +397,37 @@ async def test_revoked_lapses_the_plan(bound):
     assert db.row.status == "lapsed" and db.row.polar_subscription_ids == {}
 
 
-async def test_custom_firm_subscribing_to_pro_keeps_custom_limits_for_30_days(bound):
+async def test_custom_firm_paying_for_pro_gets_pro_at_once(bound):
+    """A Polar payment ends Custom at once: no 30-day notice, the plan's own limits apply."""
     custom = {"seats": 4, "pages": 7000, "casper_tokens": 900000}
     db = FakeDb(owner(), sub_row(plan_key="custom", status="custom", custom_limits=custom, seats={}))
     await polar_apply.handle(db, sub_event(), mock_client({"sub_1": polar_sub()}), NOW)
     r = db.row
-    assert (r.plan_key, r.status) == ("pro", "active") and r.custom_limits == custom
-    assert r.pending_change == {"plan_key": "pro", "at": (NOW + timedelta(days=30)).isoformat()}
+    assert (r.plan_key, r.status) == ("pro", "active") and r.pending_change is None
     sub, plan = sub_view(r), plan_view(plans()[0])
-    assert compute.seat_limits(sub, plan, "pro", NOW + timedelta(days=29)) == (7000, 900000)
-    assert compute.seat_limits(sub, plan, "pro", NOW + timedelta(days=30, seconds=1)) == (2000, 600000)
-    # A later event doesn't restart the 30 days.
-    later = {"sub_1": polar_sub(modified=NOW + timedelta(days=2))}
-    await polar_apply.handle(db, sub_event(), mock_client(later), NOW + timedelta(days=2))
-    assert r.pending_change["at"] == (NOW + timedelta(days=30)).isoformat()
+    assert compute.seat_limits(sub, plan, "pro", NOW) == (2000, 600000)
+    assert compute.seat_capacity(sub, plan, NOW) == {"pro": 1}
+
+
+async def test_admin_move_off_custom_then_payment_clears_the_notice(bound):
+    """Moved off Custom by the admin (30-day notice), then the owner pays: the notice and its banner go."""
+    custom = {"seats": 4, "pages": 7000, "casper_tokens": 900000}
+    db = FakeDb(owner(), sub_row(plan_key="company", status="custom", custom_limits=custom, seats={"pro": 4},
+                                 pending_change=compute.pending_change("company", NOW)))
+    pro = {"sub_p": polar_sub("sub_p", "prod_cp_m", seats=4)}
+    await polar_apply.handle(db, sub_event(sid="sub_p"), mock_client(pro), NOW)
+    r = db.row
+    assert (r.plan_key, r.status, r.pending_change, r.seats) == ("company", "active", None, {"pro": 4})
+    assert compute.seat_limits(sub_view(r), plan_view(plans()[2]), "pro", NOW) == (2000, 600000)
+
+
+async def test_a_scheduled_cancel_still_clears_the_notice(bound):
+    custom = {"seats": 1, "pages": 7000, "casper_tokens": 900000}
+    db = FakeDb(owner(), sub_row(plan_key="pro", status="custom", custom_limits=custom,
+                                 pending_change=compute.pending_change("pro", NOW)))
+    canceled = {"sub_1": polar_sub(cancel_at_period_end=True)}
+    await polar_apply.handle(db, sub_event("subscription.canceled"), mock_client(canceled), NOW)
+    assert db.row.status == "canceled" and db.row.pending_change is None
 
 
 async def test_unknown_customer_or_product_is_unapplied(bound):

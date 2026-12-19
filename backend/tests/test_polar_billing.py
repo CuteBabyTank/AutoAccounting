@@ -280,6 +280,7 @@ async def test_status_shows_prices_only_to_the_owner(monkeypatch, catalogue):
     u = owner()
     monkeypatch.setattr(allowance, "load", AsyncMock(return_value=(None, None)))
     monkeypatch.setattr(polar_client, "configured", lambda: False)
+    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=None))
     mine = await billing.status(user=u, db=db())
     theirs = await billing.status(user=manager(u.id), db=db())
     assert mine["is_owner"] and "prices" in mine and mine["billing_configured"] is False

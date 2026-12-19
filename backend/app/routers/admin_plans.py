@@ -28,6 +28,7 @@ from app.routers.admin import _firm_or_404
 from app.services import memberships
 from app.services.accounting import audit
 from app.services.plans import allowance, compute, trials
+from app.services.polar import apply as polar_apply
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -35,6 +36,8 @@ router = APIRouter()
 PLAN_FIELDS = ("name", "price_month_cents", "price_year_cents", "pages", "casper_tokens", "seat_levels", "public",
                "sort", "archived_at")
 SUB_FIELDS = trials.SUB_FIELDS + ("custom_limits", "pending_change")
+# No route deletes a plan, and none may: the `custom` row in particular must never be deleted (its first insert arms
+# the Custom backfill in schema.py, so a delete would run it again). Trial and Custom can't even be archived.
 _UNARCHIVABLE = ("trial", "custom")
 _MAX_CENTS = 10_000_000
 _USAGE_LOOKBACK = timedelta(days=70)  # page cycles are monthly (the trial's 30 days at most)
@@ -214,7 +217,7 @@ async def _locked_subscription(db: AsyncSession, firm_id: uuid.UUID) -> AASubscr
 
 def _polar_live(sub: AASubscription, now: datetime) -> bool:
     """Any followed Polar subscription still running: active / past_due, or canceled but not yet ended."""
-    for entry in (sub.polar_state or {}).values():
+    for entry in polar_apply.followed(sub.polar_state).values():
         status = entry.get("status")
         if status in ("active", "past_due"):
             return True

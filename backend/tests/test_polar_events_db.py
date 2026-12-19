@@ -1,6 +1,6 @@
 """polar_events claims against the dev Postgres, inside a transaction that is rolled back (skipped without a DB)."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import text
@@ -37,23 +37,46 @@ async def _insert(db, event_id, *, age_minutes, error=None, processed=False):
         {"id": event_id, "age": age_minutes, "p": processed, "err": error})
 
 
+C, D, P = billing.CLAIMED, billing.DUPLICATE, billing.IN_PROGRESS
+
+
+async def _claim(db, event_id, etype="t"):
+    return (await billing.claim_event(db, event_id, etype))[0]
+
+
 async def test_claims(db):
     assert billing.RECLAIM_AFTER == timedelta(minutes=10)
-    assert await billing.claim_event(db, "msg_test_new", "order.paid") is True
-    assert await billing.claim_event(db, "msg_test_new", "order.paid") is False  # in progress: duplicate
+    status, token = await billing.claim_event(db, "msg_test_new", "order.paid")
+    assert status == C and token is not None
+    assert await _claim(db, "msg_test_new") == P  # unprocessed, recent: still being applied
 
     await _insert(db, "msg_test_stale", age_minutes=11)        # an apply that never finished
-    assert await billing.claim_event(db, "msg_test_stale", "t") is True
-    assert await billing.claim_event(db, "msg_test_stale", "t") is False  # claimed exactly once
+    assert await _claim(db, "msg_test_stale") == C
+    assert await _claim(db, "msg_test_stale") == P  # claimed exactly once
 
     await _insert(db, "msg_test_recent", age_minutes=2)        # someone is applying it right now
-    assert await billing.claim_event(db, "msg_test_recent", "t") is False
+    assert await _claim(db, "msg_test_recent") == P
 
     await _insert(db, "msg_test_failed", age_minutes=1, error="PolarUnavailable")
-    assert await billing.claim_event(db, "msg_test_failed", "t") is True
-    assert await billing.claim_event(db, "msg_test_failed", "t") is False
+    assert await _claim(db, "msg_test_failed") == C
+    assert await _claim(db, "msg_test_failed") == P
 
     await _insert(db, "msg_test_done", age_minutes=60, processed=True)
-    assert await billing.claim_event(db, "msg_test_done", "t") is False
+    assert await _claim(db, "msg_test_done") == D
     await _insert(db, "msg_test_done_err", age_minutes=60, processed=True, error="unknown_customer")
-    assert await billing.claim_event(db, "msg_test_done_err", "t") is False
+    assert await _claim(db, "msg_test_done_err") == D
+
+
+async def test_a_slow_finish_never_overwrites_a_reclaim(db):
+    """Instance A claims, stalls past RECLAIM_AFTER, B reclaims: A's late finish writes nothing, B's lands."""
+    _, token_a = await billing.claim_event(db, "msg_test_slow", "t")
+    await db.execute(text("UPDATE polar_events SET received_at = now() - interval '11 minutes' WHERE id = :id"),
+                     {"id": "msg_test_slow"})
+    await db.execute(text("SELECT 1"))
+    status, token_b = await billing.claim_event(db, "msg_test_slow", "t")
+    assert status == C and token_b != token_a
+    now = datetime.now(timezone.utc)
+    assert await billing.mark_finished(db, "msg_test_slow", token_a, "KeyError", False, now) is False
+    assert await billing.mark_finished(db, "msg_test_slow", token_b, None, True, now) is True
+    row = (await db.execute(text("SELECT processed_at, error FROM polar_events WHERE id = 'msg_test_slow'"))).one()
+    assert row.processed_at is not None and row.error is None

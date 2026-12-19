@@ -14,7 +14,7 @@ const held = { name: "a.pdf", size: 1, type: "application/pdf", state: "held" as
 describe("mail format", () => {
   it("words each hold reason", () => {
     expect(holdText("budget")).toBe("Your page budget ran out.");
-    expect(holdText("plan_inactive")).toBe("Your plan isn't active.");
+    expect(holdText("plan_lapsed")).toBe("Your plan isn't active.");
     expect(holdText("pages_used")).toBe("This month's pages are used up.");
     expect(holdText("sender")).toBe("Sent from an address we don't know.");
     expect(holdText("???")).toBe("These files are on hold.");
@@ -26,7 +26,7 @@ describe("mail format", () => {
     expect(canAddHeldFiles(m, true, false)).toBe(false);
     expect(canAddHeldFiles(m, true, true, false)).toBe(false);
     expect(canAddHeldFiles({ ...m, hold_reason: "pages_used" }, true, true)).toBe(true);
-    expect(canAddHeldFiles({ ...m, hold_reason: "plan_inactive" }, true, true)).toBe(true);
+    expect(canAddHeldFiles({ ...m, hold_reason: "plan_lapsed" }, true, true)).toBe(true);
     expect(canAddHeldFiles({ ...m, hold_reason: "archived" }, true, true)).toBe(false);
     expect(canAddHeldFiles({ ...m, hold_reason: "unmatched" }, true, true)).toBe(false);
     expect(canAddHeldFiles({ ...m, ingest_state: "read" }, true, true)).toBe(false);

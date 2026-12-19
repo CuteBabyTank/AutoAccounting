@@ -108,7 +108,6 @@ async def test_missing_or_invalid_upload_owner_is_an_error(monkeypatch, invalid)
     pipeline.increment_usage.assert_not_awaited()
 
 
-
 async def test_email_upload_pages_charge_the_owner_seat(monkeypatch):
     db, upload, file, owner, users, added = _extraction(monkeypatch, False)
     upload.source = "email"

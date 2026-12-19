@@ -30,7 +30,7 @@ class CompanyArchived(ValueError):
 
 class BudgetExceeded(ValueError):
     """The firm's plan can't take these pages on top of what is already waiting to be read. ``reason`` is
-    ``plan_inactive`` (the plan has lapsed) or ``pages_used`` (no seat / pool room)."""
+    ``plan_lapsed`` (the plan has lapsed) or ``pages_used`` (no seat / pool room)."""
 
     def __init__(self, message: str, reason: str = "pages_used") -> None:
         super().__init__(message)

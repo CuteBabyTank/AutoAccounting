@@ -42,7 +42,7 @@ from app.services.accounting.storage import (
 
 logger = logging.getLogger(__name__)
 
-HOLD_REASONS = ("off", "sender", "budget", "plan_inactive", "pages_used", "archived", "unmatched", "rate", "error")
+HOLD_REASONS = ("off", "sender", "budget", "plan_lapsed", "pages_used", "archived", "unmatched", "rate", "error")
 READING = "reading"  # files are being filed; a retried delivery finishes the job
 TOO_MANY = "Too many files in one email. Ask the client to send the rest separately."
 _MAX_REFS = 50  # Message-IDs looked up per email (In-Reply-To + the newest References)

@@ -184,7 +184,7 @@ async def test_dmarc_fail_holds_even_for_company_address(world):
     world.ingest.assert_not_awaited()
 
 
-@pytest.mark.parametrize("reason", ["plan_inactive", "pages_used"])
+@pytest.mark.parametrize("reason", ["plan_lapsed", "pages_used"])
 async def test_page_refusal_holds_files(world, reason):
     world.refusal = allowance.PageRefused("No pages.", reason)
     out = await inbound.inbound_email(request(raw_mail(attach=ATTACHED)))
@@ -194,7 +194,7 @@ async def test_page_refusal_holds_files(world, reason):
     world.ingest.assert_not_awaited()
 
 
-@pytest.mark.parametrize("reason", ["plan_inactive", "pages_used"])
+@pytest.mark.parametrize("reason", ["plan_lapsed", "pages_used"])
 async def test_admission_refusal_at_filing_holds_files(world, reason):
     world.ingest.side_effect = upload_ingest.BudgetExceeded("No pages.", reason)
     await inbound.inbound_email(request(raw_mail(attach=ATTACHED)))
@@ -448,3 +448,9 @@ async def test_body_limit_inbound_needs_the_secret(monkeypatch):
 def test_public_flag_defaults_off():
     mw = BodySizeLimitMiddleware(None, max_bytes=1, multipart_max_bytes=1, route_limits=(("POST", "/a", False, 5),))
     assert mw.route_limits[0][4] is False
+
+
+def test_every_hold_reason_fits_the_column():
+    width = AAMailMessage.__table__.c.hold_reason.type.length
+    assert all(len(r) <= width for r in mail_ingest.HOLD_REASONS)
+    assert {"plan_lapsed", "pages_used"} <= set(mail_ingest.HOLD_REASONS)

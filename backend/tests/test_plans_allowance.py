@@ -31,6 +31,11 @@ def sub_row(**kw):
 PLANS = {
     "custom": SimpleNamespace(key="custom", kind="custom", pages=0, casper_tokens=0, seat_levels=None,
                               min_seats=1, max_seats=None),
+    "company": SimpleNamespace(key="company", kind="seats", pages=0, casper_tokens=0, min_seats=2, max_seats=None,
+                               seat_levels={"pro": {"pages": 2000, "casper_tokens": 600000},
+                                            "max": {"pages": 10000, "casper_tokens": 3000000}}),
+    "pro": SimpleNamespace(key="pro", kind="personal", pages=2000, casper_tokens=600000, seat_levels=None,
+                           min_seats=1, max_seats=1),
     "trial": SimpleNamespace(key="trial", kind="personal", pages=1000, casper_tokens=600000, seat_levels=None,
                              min_seats=1, max_seats=1),
 }
@@ -180,7 +185,7 @@ async def test_trial_over_is_refused_with_the_trial_copy():
     assert await allowance.upload_refusal(db, owner, owner.id) == allowance.TRIAL_OVER_COPY
     with pytest.raises(ValueError) as error:
         await allowance.assert_admission(db, owner)
-    assert str(error.value) == allowance.TRIAL_OVER_COPY and error.value.reason == "plan_inactive"
+    assert str(error.value) == allowance.TRIAL_OVER_COPY and error.value.reason == "plan_lapsed"
 
 
 async def test_no_subscription_is_lapsed_and_logged(caplog):
@@ -270,3 +275,124 @@ async def test_page_allowance_reports_the_persons_seat():
 def test_limit_copy_date_is_manila():
     assert allowance.limit_copy(datetime(2027, 1, 3, 17, 0, tzinfo=timezone.utc)) == (
         "You've used this month's pages. They refill on Jan 4, or buy a page pack.")
+
+
+# --- Sequences: the real functions in order, sharing one fake session -------------------------------------------
+
+
+async def test_pool_overflow_already_paid_is_not_charged_again():
+    owner, a, b = firm(), uuid.uuid4(), uuid.uuid4()
+    db = FakeDB(owner, sub_row(custom_limits={"seats": 3, "pages": 2000}), members=[a, b],
+                used={(a, CYCLE): 1990}, pool=8)
+    await allowance.charge_pages(db, owner, a, 15)  # 10 on A's seat, 5 from the pool
+    assert db.pool.pages == 3
+    db.uploads = [(b, "drop", 1)]
+    await allowance.assert_admission(db, owner)  # B has 2,000 free pages
+
+
+async def test_seat_within_the_remaining_pool_is_admitted_beyond_it_refused():
+    owner, a, b = firm(), uuid.uuid4(), uuid.uuid4()
+    db = FakeDB(owner, sub_row(custom_limits={"seats": 3, "pages": 2000}), members=[a, b],
+                used={(a, CYCLE): 1990}, pool=8)
+    await allowance.charge_pages(db, owner, a, 15)  # pool 8 -> 3
+    db.uploads = [(a, "drop", 3)]
+    await allowance.assert_admission(db, owner)
+    db.uploads = [(a, "drop", 4)]
+    with pytest.raises(ValueError, match="used this month's pages"):
+        await allowance.assert_admission(db, owner)
+
+
+async def test_downgrade_below_used_still_admits_other_seats():
+    owner, a, b = firm(), uuid.uuid4(), uuid.uuid4()
+    db = FakeDB(owner, sub_row(custom_limits={"seats": 3, "pages": 2000}), members=[a, b], used={(a, CYCLE): 1990})
+    db.sub = sub_row(custom_limits={"seats": 3, "pages": 1000})  # limit now below A's used pages
+    db.uploads = [(b, "drop", 1)]
+    await allowance.assert_admission(db, owner)
+    db.uploads = [(a, "drop", 1)]
+    with pytest.raises(ValueError, match="used this month's pages"):
+        await allowance.assert_admission(db, owner)
+
+
+async def test_extract_sample_overflow_does_not_poison_the_pool(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.routers import accounting_extract
+
+    owner, a, b = firm(), uuid.uuid4(), uuid.uuid4()
+    db = FakeDB(owner, sub_row(custom_limits={"seats": 3, "pages": 2000}), members=[a, b],
+                used={(a, CYCLE): 1998}, pool=4)
+
+    async def get(model, ident):
+        assert model is User and ident == owner.id
+        return owner
+
+    db.get = get
+    monkeypatch.setattr(accounting_extract, "is_firm_owner", AsyncMock(return_value=True))
+    monkeypatch.setattr(accounting_extract, "increment_usage", AsyncMock())  # ApiUsage stats, not limits
+    await accounting_extract._charge(db, owner.id, a, 5)  # a 5-page sample: 2 on A's seat, 3 from the pool
+    assert db.pool.pages == 1 and db.usage_rows[(a, CYCLE)].pages == 2003
+    db.uploads = [(b, "drop", 2000)]
+    await allowance.assert_admission(db, owner)
+    db.extracts = [(a, 1)]
+    await allowance.assert_admission(db, owner)  # the pool's last page
+    db.extracts = [(a, 2)]
+    with pytest.raises(ValueError):
+        await allowance.assert_admission(db, owner)
+
+
+# --- Seat capacity -------------------------------------------------------------------------------------------------
+
+
+async def test_company_seats_go_to_the_owner_then_the_oldest_members():
+    owner, a, b = firm(), uuid.uuid4(), uuid.uuid4()  # members in created_at order: a, then b
+    db = FakeDB(owner, sub_row(plan_key="company", status="active", custom_limits=None, seats={"pro": 2},
+                               current_period_start=CYCLE, current_period_end=datetime(2027, 2, 4, tzinfo=timezone.utc),
+                               interval="month"), members=[a, b])
+    assert (await allowance.page_allowance(db, owner.id, owner.id)).limit == 2000
+    assert (await allowance.page_allowance(db, owner.id, a)).limit == 2000
+    assert (await allowance.page_allowance(db, owner.id, b)).limit == 0
+    db.uploads = [(b, "drop", 1)]
+    with pytest.raises(ValueError):  # b's pages can only come from the pool
+        await allowance.assert_admission(db, owner)
+    db.pool = SimpleNamespace(pages=1)
+    await allowance.assert_admission(db, owner)
+
+
+async def test_company_seat_levels_are_counted_separately():
+    owner, a, b = firm(), uuid.uuid4(), uuid.uuid4()
+    db = FakeDB(owner, sub_row(plan_key="company", status="active", custom_limits=None, seats={"pro": 1, "max": 1},
+                               current_period_start=CYCLE, current_period_end=datetime(2027, 2, 4, tzinfo=timezone.utc),
+                               interval="month"), members=[a, b])
+    db.members[a] = "max"
+    limits = [(await allowance.page_allowance(db, owner.id, p)).limit for p in (owner.id, a, b)]
+    assert limits == [2000, 10000, 0]
+
+
+async def test_custom_seats_equal_to_members_all_get_the_limit():
+    owner, a, b = firm(), uuid.uuid4(), uuid.uuid4()
+    db = FakeDB(owner, sub_row(custom_limits={"seats": 3, "pages": 2000}), members=[a, b])
+    db.members[b] = "max"  # levels don't matter on Custom
+    assert [(await allowance.page_allowance(db, owner.id, p)).limit for p in (owner.id, a, b)] == [2000] * 3
+
+
+async def test_personal_plan_stray_member_has_no_seat():
+    owner, a = firm(), uuid.uuid4()
+    db = FakeDB(owner, sub_row(plan_key="pro", status="active", custom_limits=None, interval="month",
+                               current_period_start=CYCLE, current_period_end=datetime(2027, 2, 4, tzinfo=timezone.utc)),
+                members=[a])
+    assert (await allowance.page_allowance(db, owner.id, owner.id)).limit == 2000
+    assert (await allowance.page_allowance(db, owner.id, a)).limit == 0
+    await allowance.charge_pages(db, owner, a, 3)  # no seat: nothing on a's seat, the pool (none) is short
+    assert db.usage_rows[(a, CYCLE)].pages == 3
+
+
+async def test_trial_at_its_page_limit_has_the_trial_copy():
+    owner = firm()
+    db = FakeDB(owner, sub_row(plan_key="trial", status="trial", custom_limits=None,
+                               trial_ends_at=NOW + timedelta(days=5)), uploads=[(owner.id, "drop", 1001)])
+    with pytest.raises(ValueError) as error:
+        await allowance.assert_admission(db, owner)
+    assert str(error.value) == allowance.TRIAL_PAGES_COPY == (
+        "You've used your trial's pages. Choose a plan to keep reading documents.")
+    db.uploads = [(owner.id, "drop", 1000)]
+    assert await allowance.upload_refusal(db, owner, owner.id) == allowance.TRIAL_PAGES_COPY

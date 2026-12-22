@@ -185,11 +185,21 @@ def seat_limits(sub: SubView, plan: PlanView, seat_level: str, now: datetime) ->
     return plan.pages, plan.casper_tokens
 
 
+def below_min_seats(sub: SubView, plan: PlanView, now: datetime) -> bool:
+    """A seats plan with fewer seats than its minimum (only one level paid, or seats lowered outside our checks,
+    e.g. in Polar's checkout or portal): it gets no seat limits until it reaches the minimum."""
+    if plan.kind != "seats" or old_custom_applies(sub, plan, now):
+        return False
+    return sum(max(0, int(v)) for v in (sub.seats or {}).values()) < max(1, plan.min_seats)
+
+
 def seat_capacity(sub: SubView, plan: PlanView, now: datetime) -> dict[str, int]:
-    """Seats per level."""
+    """Seats per level (none below the plan's minimum: `below_min_seats`)."""
     if old_custom_applies(sub, plan, now):
         return {"pro": int((sub.custom_limits or {}).get("seats", 1))}
     if plan.kind == "seats":
+        if below_min_seats(sub, plan, now):
+            return {}
         return {k: int(v) for k, v in (sub.seats or {}).items()}
     return {"pro": 1}
 

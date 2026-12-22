@@ -42,7 +42,7 @@ from app.services import memberships
 from app.services.accounting import audit
 from app.services.accounting.assistant import usage as casper_usage
 from app.services.plans import allowance, trials
-from app.services.plans.compute import plan_state, used_pct
+from app.services.plans.compute import below_min_seats, plan_state, used_pct
 from app.services.polar import apply as polar_apply
 from app.services.polar import client as polar_client
 from app.services.polar import webhook as polar_webhook
@@ -416,6 +416,8 @@ async def status(user: User = Depends(get_current_user), db: AsyncSession = Depe
         "pending_change": sub.pending_change if sub else None,
         "billing_configured": polar_client.configured_for(firm),
         "is_owner": owner,
+        "below_min_seats": bool(sub and plan and below_min_seats(sub, plan, now)),
+        "min_seats": plan.min_seats if plan else None,
     }
     if owner:
         row = await _subscription(db, firm)

@@ -185,6 +185,13 @@ export default function PlansPage() {
             Your payment is still being confirmed. Refresh this page in a minute.
           </div>
         )}
+        {status?.below_min_seats && (
+          <div role="status" className="mb-4 rounded-lg border border-[var(--alert-warning-text)] bg-[var(--alert-warning-bg)] px-3 py-2 text-sm text-[var(--alert-warning-text)]">
+            {owner
+              ? `Company needs at least ${status.min_seats ?? 2} seats. Add a seat to start reading pages again.`
+              : "Your firm's plan needs more seats. Ask your firm owner."}
+          </div>
+        )}
         {owner && oldPlan && (
           <div role="status" className="mb-4 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--alert-warning-text)] bg-[var(--alert-warning-bg)] px-3 py-2 text-sm text-[var(--alert-warning-text)]">
             <span className="mr-auto">{OLD_PLAN_NOTICE}</span>

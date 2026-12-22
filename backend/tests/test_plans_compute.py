@@ -172,3 +172,10 @@ def test_extending_a_trial_keeps_its_cycle_start():
     extended = SubView("trial", "trial", trial_ends_at=began + 31 * D, cycle_anchor=began)
     assert cycle_window(trial, NOW)[0] == cycle_window(extended, NOW)[0] == began
     assert cycle_window(extended, NOW)[1] == began + 31 * D
+
+
+def test_company_below_its_minimum_gets_no_seats():
+    company = PlanView("company", "seats", seat_levels={"pro": {"pages": 2000, "casper_tokens": 600000}}, min_seats=2)
+    one = SubView("company", "active", seats={"pro": 1})
+    assert seat_capacity(one, company, NOW) == {}
+    assert seat_capacity(SubView("company", "active", seats={"pro": 1, "max": 1}), company, NOW) == {"pro": 1, "max": 1}

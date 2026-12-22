@@ -32,6 +32,9 @@ export interface BillingStatus {
   is_owner: boolean;
   /** Owner only: old Polar subscriptions still billing that we couldn't cancel. */
   orphans?: number;
+  /** A seats plan below its minimum: no seat limits until a seat is added. */
+  below_min_seats?: boolean;
+  min_seats?: number | null;
   /** Owner only. */
   prices?: PlanPrice[];
 }

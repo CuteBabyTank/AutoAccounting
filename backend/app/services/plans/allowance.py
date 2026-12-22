@@ -308,12 +308,13 @@ async def assert_admission(db: AsyncSession, owner: User) -> None:
         raise PageRefused(_limit_copy(sub, end), "pages_used")
 
 
-async def charge_pages(db: AsyncSession, owner: User, seat_id: uuid.UUID | None, pages: int) -> None:
+async def charge_pages(db: AsyncSession, owner: User, seat_id: uuid.UUID | None, pages: int) -> int:
     """Record a read file's pages on its seat for the cycle at read time; pages beyond the seat's limit, or beyond
     the firm's paid capacity left this cycle, come out of the pool (never below 0; `pool_pages` records what the pool
-    paid). Never refuses: the pages were admitted before they were read, even if the plan has lapsed since."""
+    paid). Never refuses: the pages were admitted before they were read, even if the plan has lapsed since.
+    Returns the pages the pool paid."""
     if pages <= 0 or not billed(owner):
-        return
+        return 0
     await db.refresh(owner, with_for_update=True)  # the firm owner row first, then usage and pool rows
     now = datetime.now(timezone.utc)
     sub, plan = await load(db, owner.id)
@@ -333,6 +334,7 @@ async def charge_pages(db: AsyncSession, owner: User, seat_id: uuid.UUID | None,
     seat_part = min(seat_part, _room(sub, plan, used, now) if billable else 0)
     from_pool = pages - seat_part
     row.pages = (row.pages or 0) + pages
+    debit = 0
     if from_pool > 0:
         pool = (await db.execute(select(AAPagePool).where(AAPagePool.enterprise_id == owner.id)
                                  .with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
@@ -343,4 +345,55 @@ async def charge_pages(db: AsyncSession, owner: User, seat_id: uuid.UUID | None,
             db.add(AAPagePoolEntry(enterprise_id=owner.id, pages=-debit, reason="debit"))
         if debit < from_pool:
             logger.info("plans.pool_short firm=%s seat=%s pages=%d", owner.id, seat, from_pool - debit)
+    await db.flush()
+    return debit
+
+
+async def admit_and_charge(db: AsyncSession, owner: User, seat_id: uuid.UUID | None, pages: int) -> int:
+    """For a read charged before it runs (an Extract sample): under the firm owner's row lock, refuse
+    (`PageRefused`) unless `pages` more on this seat fit, by the same test as `assert_admission`, then charge them.
+    The caller commits before the read, so overlapping samples each see the others' pages. Returns the pages the
+    pool paid (for `refund_pages`)."""
+    if pages <= 0 or not billed(owner):
+        return 0
+    await db.refresh(owner, with_for_update=True)
+    now = datetime.now(timezone.utc)
+    sub, plan = await load(db, owner.id)
+    reason = lapse(sub, owner.id, now)
+    if reason is not None or sub is None or plan is None:
+        raise PageRefused(lapsed_copy(reason or "no_plan"), "plan_lapsed")
+    seats, end, room = await _seat_uses(db, owner.id, sub, plan, now)
+    key = seat_of(seat_id, owner.id, seats)
+    s = seats[key]
+    seats[key] = SeatUse(s.limit, s.used, s.pending + pages)
+    if not admission_ok(seats, await _pool(db, owner.id), room):
+        raise PageRefused(_limit_copy(sub, end), "pages_used")
+    return await charge_pages(db, owner, seat_id, pages)
+
+
+async def refund_pages(db: AsyncSession, owner: User, seat_id: uuid.UUID | None, pages: int, from_pool: int) -> None:
+    """Undo `admit_and_charge` when the read failed: the pages come off the seat's row for this cycle and the
+    pool's share goes back to the pool. Same lock order as `charge_pages`."""
+    if pages <= 0 or not billed(owner):
+        return
+    await db.refresh(owner, with_for_update=True)
+    now = datetime.now(timezone.utc)
+    sub, _ = await load(db, owner.id)
+    start, _ = cycle_window(sub or _NO_SUB, now)
+    seat = seat_of(seat_id, owner.id, await seat_levels(db, owner.id))
+    row = (await db.execute(select(AAPageUsage).where(
+        AAPageUsage.enterprise_id == owner.id, AAPageUsage.user_id == seat, AAPageUsage.cycle_start == start,
+    ).with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
+    if row is None:
+        return  # the cycle turned meanwhile: nothing of this cycle to give back
+    back = min(pages, row.pages or 0)
+    pool_back = min(from_pool, back, row.pool_pages or 0)
+    row.pages = (row.pages or 0) - back
+    row.pool_pages = (row.pool_pages or 0) - pool_back
+    if pool_back > 0:
+        pool = (await db.execute(select(AAPagePool).where(AAPagePool.enterprise_id == owner.id)
+                                 .with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
+        if pool is not None:
+            pool.pages = (pool.pages or 0) + pool_back
+            db.add(AAPagePoolEntry(enterprise_id=owner.id, pages=pool_back, reason="refund"))
     await db.flush()

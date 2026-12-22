@@ -253,7 +253,7 @@ Multipart bodies are capped at the smaller of the configured batch capacity and 
   owner / manager only (`MANAGER_ROLES`), any firm role with the `extract` area may use them. Editing an unedited
   built-in needs a sample drop (the firm copy is made from a draft carrying `base_key`). Builder env:
   `EXTRACT_BUILDER_*`. Billing: `plans.allowance.assert_admission` counts unread Extract pages too (against the run's `created_by` seat) (uploads and
-  Extract share one pending set); a sample is charged `min(pages, 5)` once, a missing-fields ask is free.
+  Extract share one pending set); a sample's `min(pages, 5)` is admitted and charged before its paid read (`allowance.admit_and_charge`, committed, so overlapping samples see each other) and refunded if the read fails (`refund_pages`); a missing-fields ask is free.
   **Runs** (`extract/runner.py`): files live under `<accounting root>/extract/runs/<run id>/` (drafts under
   `extract/drafts/<draft id>/`); a run snapshots its formats and reading, re-flagging after hand edits and export
   always use the snapshot. `GET /runs` pages "Past extracts" (`offset`, `limit` <= 50 → `{"total", "offset",

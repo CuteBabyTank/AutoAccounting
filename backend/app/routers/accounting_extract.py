@@ -81,13 +81,39 @@ async def _precheck_budget(db: AsyncSession, user: User) -> None:
         raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, refusal)
 
 
-async def _charge(db: AsyncSession, ent: uuid.UUID, seat: uuid.UUID, pages: int) -> None:
-    """Count the sample's pages on the person's seat like upload pages (a platform-admin scope is never charged)."""
+async def _billed_owner(db: AsyncSession, ent: uuid.UUID) -> User | None:
+    """The firm owner to charge, or None for a platform-admin scope (never charged)."""
     owner = await db.get(User, ent)  # users is outside accounting RLS
     if owner is None or owner.role == UserRole.ADMIN or not await is_firm_owner(db, owner):
-        return
-    await allowance.charge_pages(db, owner, seat, pages)  # locks the owner row first, then the seat's usage row
-    await increment_usage(db, ent, pages)
+        return None
+    return owner
+
+
+async def _admit_sample(db: AsyncSession, ent: uuid.UUID, seat: uuid.UUID, pages: int) -> int:
+    """Admit and charge a sample's pages before the paid read, under the firm owner lock, and commit: overlapping
+    samples then each see the others' pages (402 when they don't fit). Returns the pool's share for a refund."""
+    owner = await _billed_owner(db, ent)
+    if owner is None:
+        return 0
+    try:
+        from_pool = await allowance.admit_and_charge(db, owner, seat, pages)
+    except allowance.PageRefused as exc:
+        await db.rollback()
+        raise HTTPException(status.HTTP_402_PAYMENT_REQUIRED, str(exc)) from None
+    await db.commit()
+    return from_pool
+
+
+async def _refund_sample(db: AsyncSession, ent: uuid.UUID, seat: uuid.UUID, pages: int, from_pool: int) -> None:
+    """Give a failed sample's pages back (its own short transaction; a failure here is logged, never raised)."""
+    try:
+        owner = await _billed_owner(db, ent)
+        if owner is not None:
+            await allowance.refund_pages(db, owner, seat, pages, from_pool)
+            await db.commit()
+    except Exception as exc:  # noqa: BLE001 - the caller is already raising the read's own error
+        await db.rollback()
+        logger.error("extract_sample_refund_failed firm=%s pages=%d error=%s", ent, pages, type(exc).__name__)
 
 
 async def _lock_firm_first(db: AsyncSession, user: User, ent: uuid.UUID) -> None:
@@ -271,11 +297,14 @@ async def create_draft(file: UploadFile = File(...), format_key: str | None = Fo
     await db.commit()  # nothing stays open while the sample is stored and read
 
     draft_id = uuid.uuid4()
+    charged = None  # (pages, pool share) once the sample's pages are admitted and charged
     try:
         try:
             stored = await stream_upload(file, extract_draft_dir(draft_id))
         except UploadRejected as exc:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+        pages = min(stored.page_count, builder.SAMPLE_PAGES)
+        charged = (pages, await _admit_sample(db, ent, user.id, pages))
         try:
             proposal = await builder.propose(stored.stored_path, stored.file_type, str(user.id))
         except (gemini.ReaderUnavailable, ValueError) as exc:
@@ -291,10 +320,14 @@ async def create_draft(file: UploadFile = File(...), format_key: str | None = Fo
             proposal=proposal, asks=0, added=0,
         ))
         await db.flush()
-        await _charge(db, ent, user.id, min(stored.page_count, builder.SAMPLE_PAGES))  # re-takes the owner lock it holds
+        if await _billed_owner(db, ent) is not None:
+            await increment_usage(db, ent, pages)  # the platform's page count, once the sample was read
         await db.commit()
+        charged = None
     except BaseException:
         await db.rollback()
+        if charged is not None:
+            await _refund_sample(db, ent, user.id, *charged)
         await builder.remove_sample(draft_id)
         raise
     logger.info("extract_draft_created draft_id=%s pages=%d fields=%d checks=%d",

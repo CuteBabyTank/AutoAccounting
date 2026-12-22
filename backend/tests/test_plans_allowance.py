@@ -343,8 +343,8 @@ async def test_extract_sample_overflow_does_not_poison_the_pool(monkeypatch):
 
     db.get = get
     monkeypatch.setattr(accounting_extract, "is_firm_owner", AsyncMock(return_value=True))
-    monkeypatch.setattr(accounting_extract, "increment_usage", AsyncMock())  # ApiUsage stats, not limits
-    await accounting_extract._charge(db, owner.id, a, 5)  # a 5-page sample: 2 on A's seat, 3 from the pool
+    db.commit = db.rollback = AsyncMock()
+    await accounting_extract._admit_sample(db, owner.id, a, 5)  # a 5-page sample: 2 on A's seat, 3 from the pool
     assert db.pool.pages == 1 and db.usage_rows[(a, CYCLE)].pages == 2003
     db.uploads = [(b, "drop", 2000)]
     await allowance.assert_admission(db, owner)
@@ -477,3 +477,28 @@ async def test_charge_beyond_the_firm_budget_comes_from_the_pool():
     await allowance.charge_pages(db, owner, bob, 800)  # 500 left of the 4,000 paid, 300 from the pool
     row = db.usage_rows[(bob, CYCLE)]
     assert (row.pages, row.pool_pages, db.pool.pages) == (800, 300, 700)
+
+
+async def test_overlapping_samples_are_admitted_one_at_a_time_and_refunded_on_failure():
+    """Each sample is admitted and charged before its paid read, so a second one sees the first one's pages."""
+    owner = firm()
+    db = FakeDB(owner, sub_row(custom_limits={"seats": 1, "pages": 6}), pool=2)
+    assert await allowance.admit_and_charge(db, owner, owner.id, 5) == 0
+    with pytest.raises(allowance.PageRefused) as error:
+        await allowance.admit_and_charge(db, owner, owner.id, 5)  # 1 seat page + 2 pool pages left
+    assert error.value.reason == "pages_used"
+    assert await allowance.admit_and_charge(db, owner, owner.id, 3) == 2  # 1 on the seat, 2 from the pool
+    row = db.usage_rows[(owner.id, CYCLE)]
+    assert (row.pages, row.pool_pages, db.pool.pages) == (8, 2, 0)
+    await allowance.refund_pages(db, owner, owner.id, 3, 2)  # that read failed: all of it comes back
+    assert (row.pages, row.pool_pages, db.pool.pages) == (5, 0, 2)
+    assert db.added[-1].reason == "refund" and db.added[-1].pages == 2
+
+
+async def test_sample_refused_while_lapsed():
+    owner = firm()
+    db = FakeDB(owner, sub_row(plan_key="trial", status="trial", custom_limits=None,
+                               trial_ends_at=NOW - timedelta(days=1)))
+    with pytest.raises(allowance.PageRefused) as error:
+        await allowance.admit_and_charge(db, owner, owner.id, 1)
+    assert error.value.reason == "plan_lapsed" and not db.added

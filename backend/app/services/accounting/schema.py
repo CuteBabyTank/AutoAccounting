@@ -59,6 +59,23 @@ def unmembered_query() -> str:
     return f"SELECT count(*) OVER () AS n, u.id {_UNMEMBERED} ORDER BY u.created_at LIMIT 20"
 
 
+def mirror_mismatch_query() -> str:
+    """Count and first 20 ids of people whose `users` mirror says they were removed from, or hold another role in,
+    a firm where they still have a live membership, with no live membership matching the mirror. During the spaces
+    rollout the old revision wrote removals, demotions and access changes to `users` only; those must be fixed by
+    hand (deploy/README.md "Spaces rollout"). Logged, never changed automatically."""
+    return (
+        "SELECT count(*) OVER () AS n, u.id FROM users u "
+        "JOIN memberships m ON m.user_id = u.id AND m.removed_at IS NULL AND m.firm_id <> u.id "
+        "WHERE u.role <> 'admin' AND (u.role = 'unverified' OR u.enterprise_id IS DISTINCT FROM m.firm_id "
+        "OR m.role::text <> u.role::text OR m.access IS DISTINCT FROM u.access) "
+        "AND NOT EXISTS (SELECT 1 FROM memberships m2 WHERE m2.user_id = u.id AND m2.removed_at IS NULL "
+        "AND m2.firm_id = u.enterprise_id AND m2.role::text = u.role::text "
+        "AND m2.access IS NOT DISTINCT FROM u.access) "
+        "GROUP BY u.id, u.created_at ORDER BY u.created_at LIMIT 20"
+    )
+
+
 def repair_unmembered_statement() -> str:
     """Give a membership to people with NO membership row at all (a removed membership is history and is never
     brought back): owners / admins their own space, staff their enterprise. Idempotent."""

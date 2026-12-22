@@ -659,3 +659,19 @@ async def test_a_late_revoke_of_an_ended_plan_leaves_custom_alone(bound):
             await polar_apply.handle(db, sub_event(kind), mock_client(old), NOW)
         assert (db.row.plan_key, db.row.status, db.row.custom_limits) == ("custom", "custom", custom)
         assert compute.lapse_reason(sub_view(db.row), NOW) is None
+
+
+
+def test_whsec_secret_also_matches_polar_sdk_raw_bytes_key():
+    """Polar's SDK keys with the secret's own bytes even when it starts with whsec_."""
+    import base64 as b64
+    import hashlib
+    import hmac as hm
+    secret = "whsec_" + b64.b64encode(b"k" * 24).decode()
+    body, mid, ts = b'{"type": "x", "data": {}}', "msg_1", str(int(NOW.timestamp()))
+    raw = b64.b64encode(hm.new(secret.encode(), f"{mid}.{ts}.".encode() + body, hashlib.sha256).digest()).decode()
+    headers = {"webhook-id": mid, "webhook-timestamp": ts}
+    for sig in (f"v1,{raw}", webhook.sign(body, mid, ts, secret)):
+        assert webhook.verify(body, headers | {"webhook-signature": sig}, secret, NOW)["type"] == "x"
+    with pytest.raises(ValueError):
+        webhook.verify(body, headers | {"webhook-signature": f"v1,{raw}"}, secret + "x", NOW)

@@ -237,4 +237,7 @@ def test_startup_logs_by_id_and_repairs(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="auth.audit"):
         run(startup_migrations.repair_unmembered(engine))
     assert any("spaces.unmembered count=2" in r.message and str(ids[0]) in r.message for r in caplog.records)
-    assert len(ran) == 2 and "INSERT INTO memberships" in ran[1]
+    assert len(ran) == 3 and "INSERT INTO memberships" in ran[1]
+    # the mirror check only logs: a removal the old revision wrote to users alone, still a live membership
+    assert "m.firm_id <> u.id" in ran[2] and not ran[2].lstrip().upper().startswith(("UPDATE", "DELETE", "INSERT"))
+    assert any(r.levelname == "ERROR" and "spaces.mirror_mismatch count=2" in r.message for r in caplog.records)

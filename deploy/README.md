@@ -89,6 +89,13 @@ without a membership. On start the new backend logs `spaces.unmembered count=<n>
 but no live membership and repairs those with no membership row at all (never someone whose memberships were removed).
 After deploy, run the count check below; if it differs from `users`, look for that log line, and for any remaining
 person add the membership by hand (or re-save their role on Platform admin).
+The other way round matters more: a removal, demotion or access change the old revision made during the swap lands on
+`users` only, and the live membership keeps the old access. Don't change teams while the deploy runs. On every start
+the backend logs `spaces.mirror_mismatch count=<n> ids=<first 20>` (error level, ids only) for people whose `users` row
+contradicts a live membership with nothing matching it; for each id, remove or downgrade the membership on the Team
+page (or by hand), since memberships are what grant access. The log never changes anything itself. If the new
+revision fails readiness or is rolled back after its first start, the old one keeps serving with memberships already
+filled: check the log again after the next good start.
 
 **Spaces and invites (first deploy of this branch).** On first start the backend backfills `memberships` from the existing
 `users.role` / `enterprise_id` (one-time, idempotent): afterwards check that every firm owner, manager and employee has one
@@ -221,7 +228,8 @@ Do sandbox first, in order:
 
 1. **Sandbox.** `POLAR_SERVER="sandbox"` in `deploy/config.sh` (the default; `sandbox-api.polar.sh`). In the Polar
    sandbox dashboard create an **Organization Access Token** and a **webhook endpoint** at
-   `https://<domain>/api/polar/webhook` (format: Standard Webhooks) with the events `subscription.created`,
+   `https://api.autoaccounting.ph/api/polar/webhook` (the api host: the Worker routes `/api` only there; format:
+   Standard Webhooks) with the events `subscription.created`,
    `subscription.active`, `subscription.updated`, `subscription.canceled`, `subscription.uncanceled`,
    `subscription.revoked` and `order.paid`. Polar shows the endpoint's secret once.
 2. **Secrets.** Store them in Secret Manager (use `versions add` if the secret already exists):

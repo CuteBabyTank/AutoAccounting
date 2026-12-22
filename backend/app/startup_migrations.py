@@ -31,13 +31,17 @@ async def run_all(engine) -> None:
 
 async def repair_unmembered(engine) -> None:
     """Log (ids and counts only) anyone with a role but no live membership, then give a membership to those with
-    no membership row at all. Never re-adds a person whose memberships were all removed."""
+    no membership row at all. Never re-adds a person whose memberships were all removed. Also log (never change)
+    live memberships the `users` mirror contradicts: a removal or demotion the old revision made during the rollout."""
     import logging
 
-    from app.services.accounting.schema import repair_unmembered_statement, unmembered_query
+    from app.services.accounting.schema import mirror_mismatch_query, repair_unmembered_statement, unmembered_query
+    log = logging.getLogger("auth.audit")
     async with engine.begin() as conn:
         rows = (await conn.execute(text(unmembered_query()))).all()
         if rows:
-            logging.getLogger("auth.audit").warning(
-                "spaces.unmembered count=%s ids=%s", rows[0][0], [str(r[1]) for r in rows])
+            log.warning("spaces.unmembered count=%s ids=%s", rows[0][0], [str(r[1]) for r in rows])
             await conn.execute(text(repair_unmembered_statement()))
+        rows = (await conn.execute(text(mirror_mismatch_query()))).all()
+        if rows:
+            log.error("spaces.mirror_mismatch count=%s ids=%s", rows[0][0], [str(r[1]) for r in rows])

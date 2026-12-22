@@ -675,3 +675,11 @@ def test_whsec_secret_also_matches_polar_sdk_raw_bytes_key():
         assert webhook.verify(body, headers | {"webhook-signature": sig}, secret, NOW)["type"] == "x"
     with pytest.raises(ValueError):
         webhook.verify(body, headers | {"webhook-signature": f"v1,{raw}"}, secret + "x", NOW)
+
+
+
+async def test_order_for_an_unknown_product_is_kept_as_an_error(bound):
+    db = FakeDb(owner(), sub_row())
+    with pytest.raises(polar_apply.Unapplied) as e:
+        await polar_apply.handle(db, order(product="prod_nobody_knows"), None, NOW)
+    assert e.value.code == "unknown_product"

@@ -24,7 +24,7 @@ import { companyQuestion, shortName, usePageCompany, type PageCompany } from "@/
 import type { AssistantAction, AssistantEvent, AssistantInfo, AssistantMessage, AssistantStep } from "@/types/assistant";
 
 // Per person: a chat never loads for anyone but who had it (sign-out also clears it, lib/personal-storage).
-const storeKey = (userId: string) => `aa:assistant:messages:${userId}`;
+const storeKey = (chatKey: string) => `aa:assistant:messages:${chatKey}`;
 const OPEN_KEY = "aa:assistant:open";
 const KEPT = 40;
 
@@ -101,7 +101,8 @@ function titleOf(messages: AssistantMessage[]): string {
  */
 export default function AssistantDock() {
   const { user } = useAuth();
-  const userId = user?.id ?? null;
+  // One chat per person per space: switching to another firm never shows the last firm's answers.
+  const chatKey = user ? `${user.id}:${user.space_id ?? user.id}` : null;
   // Whose chat is in `messages` (state, so it changes in the same render as the messages it describes): one
   // person's chat is never saved under another's key.
   const [loadedFor, setLoadedFor] = useState<string | null>(null);
@@ -140,7 +141,7 @@ export default function AssistantDock() {
     return () => abort.current?.abort();
   }, []);
   useEffect(() => {
-    // Load this person's chat (and only theirs) whenever who is signed in changes.
+    // Load this person's chat in this space (and only that) whenever who is signed in, or the space, changes.
     abort.current?.abort();
     setFiles([]);
     setFileError(null);
@@ -152,10 +153,10 @@ export default function AssistantDock() {
     } catch {
       // storage blocked
     }
-    const saved = userId ? read<AssistantMessage[]>(storeKey(userId), []) : [];
+    const saved = chatKey ? read<AssistantMessage[]>(storeKey(chatKey), []) : [];
     setMessages(Array.isArray(saved) ? saved.filter((m) => !m.pending) : []);
-    setLoadedFor(userId);
-  }, [userId]);
+    setLoadedFor(chatKey);
+  }, [chatKey]);
   useEffect(() => {
     if (open && !info) assistantInfo().then(setInfo).catch(() => undefined);
   }, [open, info]);
@@ -166,10 +167,10 @@ export default function AssistantDock() {
     else setWriteMode(false);
   }, [open, mounted]);
   useEffect(() => {
-    if (!temporaryChatRef.current && !busy && mounted && userId && loadedFor === userId) {
-      write(storeKey(userId), messages.filter((m) => !m.pending).slice(-KEPT), true);
+    if (!temporaryChatRef.current && !busy && mounted && chatKey && loadedFor === chatKey) {
+      write(storeKey(chatKey), messages.filter((m) => !m.pending).slice(-KEPT), true);
     }
-  }, [messages, busy, mounted, userId, loadedFor]);
+  }, [messages, busy, mounted, chatKey, loadedFor]);
   useEffect(() => {
     const el = scroller.current;
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
@@ -240,10 +241,10 @@ export default function AssistantDock() {
         temporaryChatRef.current = true;
         setTemporaryChat(true);
         setWriteMode(false);
-        if (userId) {
+        if (chatKey) {
           try {
-            localStorage.removeItem(storeKey(userId));
-            sessionStorage.removeItem(storeKey(userId));
+            localStorage.removeItem(storeKey(chatKey));
+            sessionStorage.removeItem(storeKey(chatKey));
           } catch { /* blocked storage */ }
         }
       }
@@ -324,7 +325,7 @@ export default function AssistantDock() {
         abort.current = null;
       }
     },
-    [busy, info?.model, messages, update, startMascot, finishMascot, resetMascot, writeMode, pageCompany, companyAnswers, files, userId],
+    [busy, info?.model, messages, update, startMascot, finishMascot, resetMascot, writeMode, pageCompany, companyAnswers, files, chatKey],
   );
 
   /** One click on "Is this about …?": remember it for this chat and run the question. */

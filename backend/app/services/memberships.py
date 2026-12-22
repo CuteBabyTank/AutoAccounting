@@ -12,7 +12,7 @@ from typing import Literal
 from sqlalchemy import or_, select, update
 from sqlalchemy.orm.attributes import set_committed_value
 
-from app.models.membership import MemberRole, Membership
+from app.models.membership import Invite, MemberRole, Membership
 from app.models.user import User, UserRole
 
 
@@ -106,7 +106,12 @@ async def add_member(db, firm_id: uuid.UUID, user: User, role: MemberRole) -> Me
 
 
 async def remove_member(db, membership: Membership, now: datetime) -> None:
+    """End the membership, and cancel the invites this person sent for the firm that nobody has accepted yet (a
+    removed manager's links stop working too)."""
     membership.removed_at = now
+    await db.execute(update(Invite).where(
+        Invite.firm_id == membership.firm_id, Invite.invited_by == membership.user_id,
+        Invite.accepted_at.is_(None), Invite.revoked_at.is_(None)).values(revoked_at=now))
     await db.flush()
 
 

@@ -391,7 +391,11 @@ async def _order_paid(db: AsyncSession, event: dict, now: datetime) -> str:
     order = event.get("data") or {}
     plans = await _plans(db)
     product = product_map(plans).get(str(order.get("product_id")))
-    if product is None or product.key != "pack":
+    if product is None:
+        # Not one of our products: possibly a page pack paid under a product id `plans` no longer lists. Kept as an
+        # error (Platform admin → Plans "Billing events with errors") so paid pages aren't lost unseen.
+        raise Unapplied("unknown_product")
+    if product.key != "pack":
         return "ignored"  # subscription renewals are orders too
     order_id = order.get("id")
     if not isinstance(order_id, str) or not order_id or len(order_id) > 100:

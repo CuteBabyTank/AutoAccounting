@@ -123,10 +123,14 @@ def test_add_member_creates_a_new_row_without_access():
     assert row.access is None and row.is_active is True and row.removed_at is None
 
 
-def test_remove_member_sets_removed_at():
-    row, now = m(uuid4(), uuid4()), T0
-    asyncio.run(ms.remove_member(StubDb(), row, now))
+def test_remove_member_sets_removed_at_and_revokes_their_open_invites():
+    row, now, db = m(uuid4(), uuid4()), T0, StubDb()
+    asyncio.run(ms.remove_member(db, row, now))
     assert row.removed_at == now
+    [stmt] = [s for s in db.stmts if "UPDATE invites" in sql(s)]
+    text = sql(stmt)
+    assert "invites.firm_id" in text and "invites.invited_by" in text and "accepted_at IS NULL" in text
+    assert "revoked_at IS NULL" in text
 
 
 def test_sync_user_row_applies_mirror_but_not_to_admins():

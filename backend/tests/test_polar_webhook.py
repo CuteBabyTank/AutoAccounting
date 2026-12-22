@@ -14,7 +14,7 @@ import pytest
 from fastapi import FastAPI
 
 from app.config import settings
-from app.models.accounting import AAPagePool, AAPagePoolEntry, AASubscription
+from app.models.accounting import AAPagePool, AAPagePoolEntry, AAPageUsage, AASubscription
 from app.models.plans import Plan
 from app.models.user import User, UserRole
 from app.routers import billing
@@ -291,6 +291,7 @@ class FakeDb:
     def __init__(self, owner, row=None):
         self.owner, self.row, self.pool, self.entries, self.audits, self.added = owner, row, None, [], [], []
         self.refresh, self.flush = AsyncMock(), AsyncMock()
+        self.usage = []  # (person, seat-funded pages) this cycle
 
     def add(self, obj):
         self.added.append(obj)
@@ -317,9 +318,11 @@ class FakeDb:
             rows = [self.pool] if self.pool else []
         elif entity is AAPagePoolEntry and name == "id":
             rows = [e.id for e in self.entries if e.order_id in params]
+        elif entity is AAPageUsage:
+            rows = self.usage
         else:
             raise AssertionError(f"unexpected query {entity}")
-        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: rows),
+        return SimpleNamespace(all=lambda: rows, scalars=lambda: SimpleNamespace(all=lambda: rows),
                                scalar_one_or_none=lambda: rows[0] if rows else None)
 
 

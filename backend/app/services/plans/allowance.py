@@ -21,6 +21,7 @@ harmless (the job's file-level retry handles it).
 from __future__ import annotations
 
 import logging
+import math
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -211,6 +212,24 @@ async def _used(db: AsyncSession, firm_id: uuid.UUID, cycle_start: datetime) -> 
                                     AAPageUsage.pages - func.coalesce(AAPageUsage.pool_pages, 0)).where(
         AAPageUsage.enterprise_id == firm_id, AAPageUsage.cycle_start == cycle_start))).all()
     return {r[0]: max(0, int(r[1] or 0)) for r in rows}
+
+
+async def carry_used(db: AsyncSession, firm_id: uuid.UUID, old: tuple[datetime, datetime], start: datetime) -> int:
+    """An upgrade restarted the page cycle at `start`, inside `old`: the share of the seat-funded pages that matches
+    the unused time it was credited for counts in the new cycle (all of them on the first day, none on the last).
+    Otherwise a downgrade and upgrade loop would refill the seat for next to nothing. The caller holds the owner's
+    row lock."""
+    if not old[0] < start < old[1]:
+        return 0
+    left = (old[1] - start) / (old[1] - old[0])
+    carried = 0
+    for user_id, pages in (await _used(db, firm_id, old[0])).items():
+        n = math.ceil(pages * left)
+        if n > 0:
+            db.add(AAPageUsage(enterprise_id=firm_id, user_id=user_id, cycle_start=start, pages=n, pool_pages=0))
+            carried += n
+    await db.flush()
+    return carried
 
 
 def _room(sub: SubView, plan: PlanView, used: dict[uuid.UUID, int], now: datetime) -> int:

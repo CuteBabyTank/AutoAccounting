@@ -36,6 +36,7 @@ from app.models.plans import Plan
 from app.models.user import User, UserRole
 from app.services import memberships
 from app.services.accounting import audit
+from app.services.plans import allowance, compute
 from app.services.polar import client as polar_client
 from app.services.polar.client import PolarClient, PolarRejected, PolarUnavailable, has_credit
 
@@ -139,6 +140,11 @@ def _when(entry: dict, field: str) -> datetime:
     return parse_time(entry.get(field)) or _EPOCH
 
 
+def _restarts(previous: dict, start: datetime) -> bool:
+    """Whether a period starting at `start` cuts the previous one short (a renewal starts at its end)."""
+    return _when(previous, "period_start") < start < _when(previous, "period_end")
+
+
 def _conflicts(state: dict, key: str) -> list[str]:
     """The followed keys a subscription for `key` would replace: the same key, and the other kind (a personal plan
     and Company seats never run together)."""
@@ -193,8 +199,7 @@ def apply_state(row: AASubscription, sub_id: str, fresh: dict, product: Product,
         previous = state.get(product.key) or {}
         entry = state[product.key] = _entry(sub_id, fresh, product, status, modified, previous)
         # An upgrade restarts the billing date in the middle of a period: the page cycle restarts with it.
-        restarted = bool(previous.get("anchor")) and _when(previous, "period_start") < _when(
-            entry, "period_start") < _when(previous, "period_end")
+        restarted = bool(previous.get("anchor")) and _restarts(previous, _when(entry, "period_start"))
         if isinstance(fresh.get("customer_id"), str):
             row.polar_customer_id = fresh["customer_id"][:100]
     follow_ids = {v["id"] for v in state.values()}
@@ -377,6 +382,8 @@ async def _subscription_event(db: AsyncSession, event: dict, client: PolarClient
     if sub_id in known and not still_billing(fresh):  # cancelled at last (by us later, or in the portal)
         row.polar_state = with_orphans(followed(row.polar_state), [i for i in known if i != sub_id])
         logger.info("polar.orphan_cleared firm=%s subscription=%s", owner.id, sub_id)
+    window = None if created else compute.cycle_window(allowance.sub_view(row), now)
+    held = next((v for v in followed(row.polar_state).values() if v.get("id") == sub_id and v.get("anchor")), None)
     dropped: list[str] = []
     outcome = apply_state(row, sub_id, fresh, product, status, modified, now, dropped)
     if outcome == "superseded" and still_billing(fresh):
@@ -393,6 +400,10 @@ async def _subscription_event(db: AsyncSession, event: dict, client: PolarClient
             await client.set_discount(sub_id, None)
         except PolarRejected as e:
             logger.error("polar.credit_not_cleared firm=%s subscription=%s status=%s", owner.id, sub_id, e.status)
+    start = row.current_period_start
+    if outcome == "applied" and window and held and start and _restarts(held, start):
+        carried = await allowance.carry_used(db, owner.id, window, start)
+        logger.info("polar.cycle_restarted firm=%s carried_pages=%d", owner.id, carried)
     if outcome == "applied":
         audit.record(db, ent=owner.id, company_id=None, user=SYSTEM, entity="subscription", entity_id=row.id,
                      action="create" if created else "polar_sync", before=before,

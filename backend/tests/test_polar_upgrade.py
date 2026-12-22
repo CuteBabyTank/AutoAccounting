@@ -9,14 +9,15 @@ import pytest
 from fastapi import HTTPException
 
 from app.routers import billing
-from app.services.plans import compute
+from app.models.accounting import AAPageUsage
+from app.services.plans import allowance, compute
 from app.services.polar import apply as polar_apply
 from app.services.polar import client as polar_client
 from app.services.polar import upgrade
 from app.services.polar.client import PolarClient
 from tests.test_polar_billing import company_row, db, owner, people
 from tests.test_polar_webhook import (  # noqa: F401 - bound: fixture
-    NOW, FakeDb, bound, mock_client, plans, polar_sub, sub_event, sub_row, view)
+    FIRM, NOW, FakeDb, bound, mock_client, plans, polar_sub, sub_event, sub_row, view)
 
 START = datetime(2026, 11, 1, tzinfo=timezone.utc)
 
@@ -48,7 +49,7 @@ def test_only_paid_value_is_credited():
     (("pro", "month"), ("max", "month"), True), (("pro", "month"), ("pro", "year"), True),
     (("max", "month"), ("company", "month"), True), (("pro", "year"), ("max", "month"), True),
     (("max", "month"), ("pro", "month"), False), (("pro", "year"), ("pro", "month"), False),
-    (("max", "month"), ("pro", "year"), False), (("company", "month"), ("company", "year"), False)])
+    (("max", "month"), ("pro", "year"), True), (("max", "year"), ("pro", "year"), False), (("company", "month"), ("company", "year"), False)])
 def test_what_counts_as_an_upgrade(a, b, up):
     assert upgrade.is_upgrade(*a, *b) is up
 
@@ -195,6 +196,29 @@ async def test_company_to_personal_says_to_cancel_first(monkeypatch, firm):
     with pytest.raises(HTTPException) as e:
         await billing.change_plan(billing.ChangeIn(plan="pro", interval="month"), user=u, db=db())
     assert e.value.detail["code"] == "company_running" and not polar.requests
+
+
+async def test_a_mid_month_upgrade_keeps_the_share_of_pages_it_was_credited_for(bound):  # noqa: F811
+    fdb = FakeDb(owner_of_firm(), sub_row())
+    await polar_apply.handle(fdb, sub_event(), mock_client({"sub_1": polar_sub()}), NOW)
+    fdb.usage = [(FIRM, 1000)]
+    later = NOW + timedelta(minutes=5)
+    sub = polar_sub("sub_1", "prod_max_m", created=NOW, start=later, modified=later)
+    await polar_apply.handle(fdb, sub_event(), mock_client({"sub_1": sub}), later)
+    carried = [r for r in fdb.added if isinstance(r, AAPageUsage)]
+    assert [(r.user_id, r.pages, r.pool_pages, r.cycle_start) for r in carried] == [(FIRM, 1000, 0, later)]
+    end = fdb.row.current_period_end  # a renewal is a fresh month: nothing carried
+    sub = polar_sub("sub_1", "prod_max_m", created=NOW, start=end, modified=end)
+    await polar_apply.handle(fdb, sub_event(), mock_client({"sub_1": sub}), end)
+    assert len([r for r in fdb.added if isinstance(r, AAPageUsage)]) == 1
+
+
+async def test_half_the_month_left_carries_half_the_pages():
+    fdb = FakeDb(None)
+    fdb.usage = [(FIRM, 1001)]
+    old = (START, START + timedelta(days=30))
+    assert await allowance.carry_used(fdb, FIRM, old, START + timedelta(days=15)) == 501
+    assert await allowance.carry_used(fdb, FIRM, old, old[1]) == 0
 
 
 @pytest.mark.parametrize("product, interval", [("prod_max_m", "month"), ("prod_pro_y", "year")])

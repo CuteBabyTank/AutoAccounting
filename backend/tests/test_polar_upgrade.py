@@ -175,6 +175,31 @@ async def test_company_seats_that_fail_to_charge_are_reported(monkeypatch, firm)
     assert polar.patches[-1] == {"discount_id": None}
 
 
+async def test_a_timed_out_charge_never_promises_credit(monkeypatch, firm):
+    """Polar may have charged before the connection failed: ask it, and promise nothing while it is unclear."""
+    kw = {"plan": "company", "interval": "month", "seats": {"pro": 3, "max": 0}}
+    Polar(monkeypatch, running(10000, left=9), fail={3: 500})
+    _, out = await confirmed(firm("max"), **kw)
+    assert out["seats_unpaid"] and out["unused_credit_cents"] is None
+    Polar(monkeypatch, running(10000, left=9) | {"seats": 3}, fail={3: 500})  # it did go through
+    _, out = await confirmed(firm("max"), **kw)
+    assert out == {"ok": True}
+
+
+async def test_a_timed_out_upgrade_that_polar_applied_counts_and_keeps_renewing():
+    calls = []
+
+    def answer(request):
+        calls.append((request.method, json.loads(request.content or b"null")))
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": "s1", "product_id": "prod_max_m"})
+        return httpx.Response(500 if "product_id" in calls[-1][1] else 200, json={"id": "s1"})
+    c = PolarClient("tok", "sandbox", transport=httpx.MockTransport(answer))
+    await upgrade.run(c, {"id": "s1", "cancel_at_period_end": True}, "prod_max_m", 10000, 1, 0, NOW)
+    assert ("PATCH", {"cancel_at_period_end": True}) not in calls
+    assert calls[-1] == ("PATCH", {"discount_id": None})
+
+
 async def test_a_credit_worth_more_than_the_new_plan_is_refused(monkeypatch, firm):
     polar = Polar(monkeypatch, running(25000, left=300, days=365))
     with pytest.raises(HTTPException) as e:

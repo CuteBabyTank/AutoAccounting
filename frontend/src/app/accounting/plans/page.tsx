@@ -171,10 +171,12 @@ export default function PlansPage() {
         setThen(answer.then);
       }
       if (answer.seats_unpaid) {
-        const left = answer.unused_credit_cents ?? 0;
+        const left = answer.unused_credit_cents;
         setError(
-          "Company started with 1 seat, but the charge for the other seats failed. In Manage billing, add a new card and delete the old one." +
-            (left > 0 ? ` You still have ${usd(left)} of credit: contact AutoAccounting before adding seats.` : " Then add the seats here."),
+          left === null
+            ? "Company started, but we couldn't confirm the charge for your other seats. Contact AutoAccounting before adding seats or paying again."
+            : "Company started with 1 seat, but the charge for the other seats failed. In Manage billing, add a new card and delete the old one." +
+                (left ? ` You still have ${usd(left)} of credit: contact AutoAccounting before adding seats.` : " Then add the seats here."),
         );
       }
       pollUntilChanged(before);

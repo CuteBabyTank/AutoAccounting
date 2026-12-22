@@ -17,7 +17,7 @@ import logging
 from datetime import datetime, timedelta
 
 from app.services.polar.apply import parse_time
-from app.services.polar.client import CREDIT_KEY, PolarClient, PolarUnavailable, has_credit
+from app.services.polar.client import CREDIT_KEY, PolarClient, PolarRejected, PolarUnavailable, has_credit
 
 logger = logging.getLogger(__name__)
 
@@ -27,9 +27,10 @@ MIN_CHARGE_CENTS = 100  # card networks refuse near-zero charges
 
 class SeatsUnpaid(Exception):
     """Company started with one seat, but the charge for the other seats failed. `credit` cents of the unused time
-    weren't used: Polar has nowhere to keep them, so the owner is told and the audit log holds the amount."""
+    weren't used: Polar has nowhere to keep them, so the owner is told and the audit log holds the amount. None when
+    Polar never said whether the charge went through: no credit is promised until someone checks in Polar."""
 
-    def __init__(self, credit: int) -> None:
+    def __init__(self, credit: int | None) -> None:
         super().__init__(credit)
         self.credit = credit
 
@@ -88,21 +89,43 @@ async def run(c: PolarClient, fresh: dict, product_id: str, unit_cents: int, sea
         await c.cancel_at_period_end(sub_id, False)
     try:
         await c.upgrade_product(sub_id, product_id, first_id)
-    except PolarUnavailable:
-        if cancelling:
-            await _quietly(c.cancel_at_period_end(sub_id, True), "recancel", sub_id)
-        raise
+    except PolarUnavailable as e:
+        if not await _went_through(c, sub_id, e, "product_id", product_id):
+            if cancelling:
+                await _quietly(c.cancel_at_period_end(sub_id, True), "recancel", sub_id)
+            raise
     try:
         if seats > 1:
             try:
                 await c.set_discount(sub_id, rest_id)
+            except PolarUnavailable as e:  # no charge was tried yet
+                raise _unpaid(sub_id, seats, credit - first) from e
+            try:
                 await c.reset_seats(sub_id, seats)
             except PolarUnavailable as e:
-                logger.error("polar.upgrade_seats_unpaid sub=%s seats=%d unused_credit=%d", sub_id, seats,
-                             credit - first)
-                raise SeatsUnpaid(credit - first) from e
+                if not await _went_through(c, sub_id, e, "seats", seats):
+                    refused = isinstance(e, PolarRejected)
+                    raise _unpaid(sub_id, seats, credit - first if refused else None) from e
     finally:
         await _quietly(c.set_discount(sub_id, None), "clear_credit", sub_id)
+
+
+def _unpaid(sub_id: str, seats: int, credit: int | None) -> SeatsUnpaid:
+    logger.error("polar.upgrade_seats_unpaid sub=%s seats=%d unused_credit=%s", sub_id, seats,
+                 "unconfirmed" if credit is None else credit)
+    return SeatsUnpaid(credit)
+
+
+async def _went_through(c: PolarClient, sub_id: str, error: PolarUnavailable, field: str, wanted) -> bool:
+    """After a charge that failed without a refusal (a timeout, a 5xx): whether Polar made the change anyway."""
+    if isinstance(error, PolarRejected):
+        return False
+    try:
+        done = (await c.get_subscription(sub_id)).get(field) == wanted
+    except PolarUnavailable:
+        done = False
+    logger.warning("polar.upgrade_unclear sub=%s field=%s applied=%s", sub_id, field, done)
+    return done
 
 
 async def _quietly(call, what: str, sub_id: str) -> None:

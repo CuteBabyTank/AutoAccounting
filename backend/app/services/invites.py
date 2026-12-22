@@ -479,6 +479,18 @@ async def accept_mine(db, invite_id: uuid.UUID, user: User, now: datetime) -> Me
     return await accept_row(db, row, user, now)
 
 
+async def inviter_can_still_invite(db, row: Invite) -> bool:
+    """The person who sent the invite may still send it: the firm owner, or a live, active manager inviting an
+    employee. A sender removed, deactivated or demoted since (or deleted: `invited_by` NULL) cancels their links."""
+    if row.invited_by is None:
+        return False
+    if row.invited_by == row.firm_id:
+        return True
+    sender = await memberships.membership_or_none(db, row.firm_id, row.invited_by)
+    return (sender is not None and sender.is_active and sender.role == MemberRole.MANAGER
+            and row.role == MemberRole.EMPLOYEE)
+
+
 async def accept_row(db, row: Invite, user: User, now: datetime) -> Membership:
     """Join the invite's firm (``row`` is locked). Writes the membership, then the audit rows while bound to
     the invited firm, then restores the caller's binding. The caller commits."""
@@ -488,6 +500,8 @@ async def accept_row(db, row: Invite, user: User, now: datetime) -> Membership:
     firm_id = row.firm_id
     if not firm_open((await _users(db, [firm_id])).get(firm_id)):
         raise _conflict("firm_unavailable", row)
+    if not await inviter_can_still_invite(db, row):
+        raise _conflict("revoked", row)
     existing = await memberships.membership_or_none(db, firm_id, user.id, lock=True)
     if existing is not None and not existing.is_active:
         # A deactivated member stays deactivated: an invite is not a way around the owner's switch.

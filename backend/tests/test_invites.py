@@ -98,3 +98,31 @@ def test_clean_name_normalizes_before_checking_domains():
     assert clean_name("Ana evil.\u200bcom", "A team member") == "Ana"  # zero-width space split
     assert clean_name("Ana\u200d Cruz", "A team member") == "Ana Cruz"
     assert clean_name("Ｂｏｓｓ ＆ Ｃｏ", "a team") == "Boss & Co"
+
+
+def test_an_invite_stops_working_when_its_sender_can_no_longer_send_it(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app.services import invites, memberships
+    firm, manager = uuid.uuid4(), uuid.uuid4()
+    sender = {}
+
+    async def found(db, firm_id, user_id, *, lock=False):
+        return sender.get((firm_id, user_id))
+
+    monkeypatch.setattr(memberships, "membership_or_none", found)
+
+    def ok(invited_by, role=MemberRole.EMPLOYEE):
+        row = Invite(firm_id=firm, invited_by=invited_by, role=role)
+        return asyncio.run(invites.inviter_can_still_invite(None, row))
+
+    assert ok(firm, MemberRole.MANAGER) is True  # the owner
+    assert ok(None) is False  # sender deleted
+    assert ok(manager) is False  # removed (no live membership)
+    sender[(firm, manager)] = SimpleNamespace(is_active=True, role=MemberRole.MANAGER)
+    assert ok(manager) is True
+    assert ok(manager, MemberRole.MANAGER) is False  # a manager never invites managers
+    sender[(firm, manager)] = SimpleNamespace(is_active=False, role=MemberRole.MANAGER)
+    assert ok(manager) is False  # deactivated
+    sender[(firm, manager)] = SimpleNamespace(is_active=True, role=MemberRole.EMPLOYEE)
+    assert ok(manager) is False  # demoted

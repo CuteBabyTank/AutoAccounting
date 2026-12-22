@@ -170,7 +170,13 @@ export default function PlansPage() {
         writeSession(THEN_KEY, JSON.stringify(answer.then));
         setThen(answer.then);
       }
-      if (answer.seats_unpaid) setError("Company started with 1 seat, but the charge for the other seats failed. In Manage billing, add a new card and delete the old one, then add the seats here.");
+      if (answer.seats_unpaid) {
+        const left = answer.unused_credit_cents ?? 0;
+        setError(
+          "Company started with 1 seat, but the charge for the other seats failed. In Manage billing, add a new card and delete the old one." +
+            (left > 0 ? ` You still have ${usd(left)} of credit: contact AutoAccounting before adding seats.` : " Then add the seats here."),
+        );
+      }
       pollUntilChanged(before);
     }, "Couldn't change the plan");
 
@@ -203,6 +209,11 @@ export default function PlansPage() {
     }, "Couldn't open billing");
 
   const price = (key: string) => status?.prices?.find((p) => p.key === key);
+  /** What one more seat costs on the current plan's billing period. */
+  const seatPrice = (level: SeatLevel) => {
+    const row = price("company")?.seat_levels?.[level];
+    return status?.interval === "year" ? usd(row?.price_year_cents, "year") : usd(row?.price_month_cents, "month");
+  };
   const live = status ? livePolarPlan(status) : false;
   const configured = !!status?.billing_configured;
   const oldPlan = (status?.orphans ?? 0) > 0;
@@ -276,10 +287,10 @@ export default function PlansPage() {
                 {live && status.plan_key === "company" && (
                   <>
                     <button type="button" className={BTN} disabled={busy} onClick={() => addSeat("pro")}>
-                      Add a Pro seat (<span className="aa-amount">{usd(price("company")?.seat_levels?.pro?.price_month_cents, "month")}</span>)
+                      Add a Pro seat (<span className="aa-amount">{seatPrice("pro")}</span>)
                     </button>
                     <button type="button" className={BTN} disabled={busy} onClick={() => addSeat("max")}>
-                      Add a Max seat (<span className="aa-amount">{usd(price("company")?.seat_levels?.max?.price_month_cents, "month")}</span>)
+                      Add a Max seat (<span className="aa-amount">{seatPrice("max")}</span>)
                     </button>
                   </>
                 )}

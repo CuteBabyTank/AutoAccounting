@@ -26,7 +26,12 @@ MIN_CHARGE_CENTS = 100  # card networks refuse near-zero charges
 
 
 class SeatsUnpaid(Exception):
-    """Company started with one seat, but the charge for the other seats failed."""
+    """Company started with one seat, but the charge for the other seats failed. `credit` cents of the unused time
+    weren't used: Polar has nowhere to keep them, so the owner is told and the audit log holds the amount."""
+
+    def __init__(self, credit: int) -> None:
+        super().__init__(credit)
+        self.credit = credit
 
 
 def is_upgrade(plan: str, interval: str | None, new_plan: str, new_interval: str) -> bool:
@@ -95,7 +100,7 @@ async def run(c: PolarClient, fresh: dict, product_id: str, unit_cents: int, sea
             except PolarUnavailable as e:
                 logger.error("polar.upgrade_seats_unpaid sub=%s seats=%d unused_credit=%d", sub_id, seats,
                              credit - first)
-                raise SeatsUnpaid from e
+                raise SeatsUnpaid(credit - first) from e
     finally:
         await _quietly(c.set_discount(sub_id, None), "clear_credit", sub_id)
 

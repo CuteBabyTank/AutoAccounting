@@ -407,11 +407,11 @@ async def _upgrade(c: polar_client.PolarClient, db: AsyncSession, user: User, fi
     charge = unit * seats - credit
     if body.charge_cents is None or charge - body.charge_cents > CONFIRM_DRIFT_CENTS:
         return {"confirm": {"charge_cents": charge, "credit_cents": credit}}
-    seats_unpaid = False
+    unpaid: dict = {}
     try:
         await polar_upgrade.run(c, fresh, pid, unit, seats, credit, now)
-    except polar_upgrade.SeatsUnpaid:
-        seats_unpaid = True
+    except polar_upgrade.SeatsUnpaid as e:
+        unpaid = {"seats_unpaid": True, "unused_credit_cents": e.credit}
     except PolarRejected as e:
         if e.status != 402:
             raise
@@ -419,11 +419,11 @@ async def _upgrade(c: polar_client.PolarClient, db: AsyncSession, user: User, fi
         raise _conflict("payment_failed", "Your card was declined, so your plan hasn't changed. In Manage billing, "
                         "add a new card and delete the old one, then try again.") from None
     _audit(db, user, row, "change_request", {"plan_key": body.plan, "interval": body.interval,
-                                             "charge_cents": charge, "credit_cents": credit})
+                                             "charge_cents": charge, "credit_cents": credit, **unpaid})
     await db.commit()
     billing_log.info("polar.upgrade firm=%s plan=%s interval=%s seats=%d credit=%d seats_unpaid=%s", firm, body.plan,
-                     body.interval, seats, credit, seats_unpaid)
-    return {"ok": True, **({"seats_unpaid": True} if seats_unpaid else {}), **({"then": then} if then else {})}
+                     body.interval, seats, credit, bool(unpaid))
+    return {"ok": True, **unpaid, **({"then": then} if then else {})}
 
 
 @router.get("/portal")

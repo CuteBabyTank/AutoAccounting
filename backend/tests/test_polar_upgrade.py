@@ -168,9 +168,10 @@ async def test_max_to_company_pays_all_seats_less_the_whole_credit(monkeypatch, 
 
 
 async def test_company_seats_that_fail_to_charge_are_reported(monkeypatch, firm):
-    polar = Polar(monkeypatch, running(2500), fail={3: 402})
-    _, out = await confirmed(firm("pro"), plan="company", interval="month", seats={"pro": 2, "max": 0})
-    assert out == {"ok": True, "seats_unpaid": True}
+    polar = Polar(monkeypatch, running(10000, left=9), fail={3: 402})
+    _, out = await confirmed(firm("max"), plan="company", interval="month", seats={"pro": 3, "max": 0})
+    assert out["ok"] and out["seats_unpaid"]
+    assert out["unused_credit_cents"] in (899, 900)  # $30 of credit, $21 used on the first seat
     assert polar.patches[-1] == {"discount_id": None}
 
 

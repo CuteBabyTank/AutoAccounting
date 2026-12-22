@@ -85,5 +85,7 @@ export interface ChangeAnswer {
   confirm?: UpgradeQuote;
   /** Company started, but the charge for the seats after the first failed. */
   seats_unpaid?: boolean;
+  /** Credit left over when that happened: we settle it by hand. */
+  unused_credit_cents?: number;
   then?: CheckoutAnswer["then"];
 }

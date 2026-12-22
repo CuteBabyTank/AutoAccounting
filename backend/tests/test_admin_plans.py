@@ -211,7 +211,7 @@ def test_set_custom_is_refused_while_a_polar_plan_is_live(monkeypatch, world):
     soon, past = (NOW + timedelta(days=3)).isoformat(), (NOW - timedelta(days=3)).isoformat()
     body = {"custom": {"seats": 2, "pages": 10, "casper_tokens": 10}}
     for state in ({"personal": {"status": "active"}}, {"pro": {"status": "past_due"}},
-                  {"pro": {"status": "canceled", "period_end": soon}}):
+                  {"pro": {"status": "canceled", "period_end": soon}}, {"pro": {"status": "canceled"}}):
         row = sub_row(world.firm, plan_key="pro", status="active", polar_state=state)
         monkeypatch.setattr(ap, "_locked_subscription", AsyncMock(return_value=row))
         with pytest.raises(HTTPException) as e:
@@ -219,11 +219,14 @@ def test_set_custom_is_refused_while_a_polar_plan_is_live(monkeypatch, world):
         assert e.value.status_code == 409 and e.value.detail == {"code": "polar_live",
                                                                  "message": "Cancel this firm's Polar plan first."}
         assert row.status == "active"
-    row = sub_row(world.firm, plan_key="pro", status="canceled", polar_state={"pro": {"status": "canceled",
-                                                                                      "period_end": past}})
+    row = sub_row(world.firm, plan_key="pro", status="canceled", polar_subscription_ids={"pro": "sub_old"},
+                  polar_state={"pro": {"id": "sub_old", "status": "canceled", "period_end": past},
+                               "orphans": ["sub_x"]})
     monkeypatch.setattr(ap, "_locked_subscription", AsyncMock(return_value=row))
     put(world, **body)
     assert row.status == "custom"
+    # the ended plan is forgotten (a late event for it changes nothing); a stored orphan stays to be cancelled
+    assert row.polar_state == {"orphans": ["sub_x"]} and row.polar_subscription_ids == {}
 
 
 def test_move_refuses_a_firm_not_on_custom_and_bad_targets(monkeypatch, world):

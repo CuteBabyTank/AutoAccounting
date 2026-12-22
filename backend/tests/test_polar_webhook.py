@@ -641,3 +641,21 @@ async def test_parallel_personal_checkouts_settle_on_the_newest(bound):
     await polar_apply.handle(db, sub_event(sid="sub_b"), mock_client(b), NOW)
     assert await polar_apply.handle(db, sub_event(sid="sub_a"), mock_client(a), NOW) == "superseded"
     assert db.row.polar_subscription_ids == {"personal": "sub_b"} and db.row.plan_key == "max"
+
+
+async def test_a_late_revoke_of_an_ended_plan_leaves_custom_alone(bound):
+    """The admin set Custom while the old Polar plan's last event was still to come: applying it later (Polar's
+    retry or the admin replay) must not lapse the firm."""
+    custom = {"seats": 2, "pages": 3000, "casper_tokens": 600000}
+    ended = NOW - timedelta(days=40)
+    old = {"sub_1": polar_sub(status="canceled", start=ended, modified=NOW + timedelta(hours=1),
+                              ended_at=(ended + timedelta(days=31)).isoformat())}
+    for state in ({}, {"pro": {"id": "sub_1", "status": "canceled", "plan_key": "pro", "interval": "month",
+                               "seats": 1, "period_end": (ended + timedelta(days=31)).isoformat(),
+                               "created_at": ended.isoformat(), "modified_at": ended.isoformat()}}):
+        db = FakeDb(owner(), sub_row(plan_key="custom", status="custom", custom_limits=custom, seats={"pro": 2},
+                                     polar_state=state))
+        for kind in ("subscription.canceled", "subscription.revoked"):
+            await polar_apply.handle(db, sub_event(kind), mock_client(old), NOW)
+        assert (db.row.plan_key, db.row.status, db.row.custom_limits) == ("custom", "custom", custom)
+        assert compute.lapse_reason(sub_view(db.row), NOW) is None

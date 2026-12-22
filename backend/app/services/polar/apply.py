@@ -238,7 +238,8 @@ def with_orphans(state: dict, orphans: list[str]) -> dict:
     return out
 
 
-def _live(entry: dict, now: datetime | None) -> bool:
+def live(entry: dict, now: datetime | None) -> bool:
+    """A followed subscription still running: active / past_due, or canceled with no end or an end ahead."""
     if entry.get("status") in ("active", "past_due"):
         return True
     if entry.get("status") != "canceled":
@@ -256,11 +257,15 @@ def derive(row: AASubscription, first: bool = False, now: datetime | None = None
     never moves the cycle. When everything followed is cancelled, the latest period end decides when the plan stops
     (`compute.lapse_reason`). Nothing followed = lapsed. A live Polar subscription (active, past due, or cancelled
     but not yet ended) ends any notice after a move off Custom (`pending_change`): the paid plan applies at once,
-    and `custom_limits` go inert because the status is no longer custom."""
+    and `custom_limits` go inert because the status is no longer custom. Nothing else ends Custom: with no live
+    entry a custom row keeps its status, plan and period (a late revoke of an old plan can't lapse it)."""
     state = followed(row.polar_state)
     row.polar_subscription_ids = {k: v["id"] for k, v in state.items()}
-    if any(_live(v, now) for v in state.values()):
+    running = any(live(v, now) for v in state.values())
+    if running:
         row.pending_change = None
+    elif row.status == "custom":
+        return  # only a running Polar plan ends Custom; a late event for an ended one changes nothing
     if not state:
         row.status = "lapsed"
         row.cancel_at_period_end = False

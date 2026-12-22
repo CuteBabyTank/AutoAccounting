@@ -217,19 +217,8 @@ async def _locked_subscription(db: AsyncSession, firm_id: uuid.UUID) -> AASubscr
 
 
 def _polar_live(sub: AASubscription, now: datetime) -> bool:
-    """Any followed Polar subscription still running: active / past_due, or canceled but not yet ended."""
-    for entry in polar_apply.followed(sub.polar_state).values():
-        status = entry.get("status")
-        if status in ("active", "past_due"):
-            return True
-        if status == "canceled":
-            end = entry.get("period_end")
-            try:
-                if end and datetime.fromisoformat(str(end).replace("Z", "+00:00")) > now:
-                    return True
-            except ValueError:
-                return True  # unreadable: assume it is still running
-    return False
+    """Any followed Polar subscription still running, by the same test `apply.derive` uses."""
+    return any(polar_apply.live(entry, now) for entry in polar_apply.followed(sub.polar_state).values())
 
 
 def _refuse(status: int, code: str, message: str) -> HTTPException:
@@ -259,6 +248,10 @@ def _set_custom(db, firm: User, admin: User, sub: AASubscription | None, c: Cust
                              created_at=now, updated_at=now)
         db.add(sub)
     sub.plan_key, sub.status = "custom", "custom"
+    # Nothing followed is running (checked above): forget the ended entries, so a late event for one of them is
+    # unfollowed and changes nothing. Stored orphans stay, to be cancelled if Polar still bills them.
+    sub.polar_state = polar_apply.with_orphans({}, polar_apply.orphan_ids(sub.polar_state))
+    sub.polar_subscription_ids = {}
     sub.custom_limits = _custom_limits(c)
     sub.seats = {"pro": c.seats}
     sub.pending_change = None

@@ -164,3 +164,11 @@ def test_a_notice_without_a_date_fails_closed():
         moved = SubView("pro", "custom", custom_limits=CL, pending_change={"plan_key": "pro", "at": at})
         assert pending_due(moved, NOW) is True and plan_state(moved, NOW) == "lapsed"
     assert pending_due(SubView("pro", "custom", custom_limits=CL, pending_change=None), NOW) is False
+
+
+def test_extending_a_trial_keeps_its_cycle_start():
+    began = NOW - 29 * D
+    trial = SubView("trial", "trial", trial_ends_at=began + 30 * D, cycle_anchor=began)
+    extended = SubView("trial", "trial", trial_ends_at=began + 31 * D, cycle_anchor=began)
+    assert cycle_window(trial, NOW)[0] == cycle_window(extended, NOW)[0] == began
+    assert cycle_window(extended, NOW)[1] == began + 31 * D

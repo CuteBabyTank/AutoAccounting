@@ -82,8 +82,11 @@ def cycle_window(sub: SubView, now: datetime) -> tuple[datetime, datetime]:
     """The page cycle containing `now` as (start, end)."""
     now = _utc(now)
     if sub.status == "trial" and sub.trial_ends_at:
+        # A trial is one cycle from when it began (`cycle_anchor`) to its end: an admin extension moves only the
+        # end, so pages already read keep counting (extending adds time, not pages).
         end = _utc(sub.trial_ends_at)
-        return end - timedelta(days=TRIAL_DAYS), end
+        start = _utc(sub.cycle_anchor) if sub.cycle_anchor else end - timedelta(days=TRIAL_DAYS)
+        return min(start, end), end
     custom = sub.plan_key == "custom" or sub.status == "custom"
     start = _utc(sub.current_period_start) if sub.current_period_start else None
     end = _utc(sub.current_period_end) if sub.current_period_end else None

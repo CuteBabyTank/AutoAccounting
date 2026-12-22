@@ -135,7 +135,16 @@ def test_extend_trial_adds_days(monkeypatch, world):
     monkeypatch.setattr(ap, "_locked_subscription", AsyncMock(return_value=row))
     put(world, extend_trial_days=7)
     assert row.trial_ends_at == ends + timedelta(days=7) and row.status == "trial"
+    assert row.cycle_anchor == NOW  # the cycle start stays put: pages already read keep counting
     assert events(world)[0].action == "extend_trial"
+
+
+def test_extend_trial_without_an_anchor_pins_the_old_start(monkeypatch, world):
+    row = sub_row(world.firm, cycle_anchor=None)
+    ends = row.trial_ends_at
+    monkeypatch.setattr(ap, "_locked_subscription", AsyncMock(return_value=row))
+    put(world, extend_trial_days=3)
+    assert row.cycle_anchor == ends - timedelta(days=30)
 
 
 def test_extend_a_lapsed_trial_restarts_from_now(monkeypatch, world):

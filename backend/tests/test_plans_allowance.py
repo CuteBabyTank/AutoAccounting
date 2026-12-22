@@ -215,7 +215,8 @@ async def test_no_subscription_is_lapsed_and_logged(caplog):
 async def test_admitted_then_lapsed_still_records_the_pages():
     owner = firm()
     ended = NOW - timedelta(hours=1)
-    db = FakeDB(owner, sub_row(plan_key="trial", status="trial", custom_limits=None, trial_ends_at=ended))
+    db = FakeDB(owner, sub_row(plan_key="trial", status="trial", custom_limits=None, trial_ends_at=ended,
+                               cycle_anchor=ended - timedelta(days=30)))
     await allowance.charge_pages(db, owner, owner.id, 7)
     [row] = [r for r in db.added if isinstance(r, AAPageUsage)]
     assert row.user_id == owner.id and row.pages == 7 and row.cycle_start == ended - timedelta(days=30)

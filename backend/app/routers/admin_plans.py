@@ -272,6 +272,8 @@ def _extend_trial(db, firm: User, admin: User, sub: AASubscription | None, days:
     if sub is None or not lapsed_trial or sub.trial_ends_at is None:
         raise HTTPException(status_code=409, detail="Only a trial, or one that has ended, can be extended.")
     before = audit.snapshot(sub, SUB_FIELDS)
+    # Pin the trial's cycle start before moving its end, so pages already read keep counting.
+    sub.cycle_anchor = sub.cycle_anchor or sub.trial_ends_at - timedelta(days=compute.TRIAL_DAYS)
     sub.trial_ends_at = max(sub.trial_ends_at, now) + timedelta(days=days)
     sub.status = "trial"
     sub.updated_at = now

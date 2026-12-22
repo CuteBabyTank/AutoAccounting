@@ -227,6 +227,9 @@ async def checkout(body: CheckoutIn, user: User = Depends(get_current_user), db:
                                f"buy at least {sitting} {lvl.capitalize()} seats.")
         level = "pro" if seats.pro > 0 else "max"
         count = seats.pro if level == "pro" else seats.max
+        if count < need:  # this checkout is the only one sure to be paid: it alone must reach the minimum
+            raise _invalid("min_seats", f"Company starts with at least {need} seats of one level. "
+                           "Add the other level after.")
         if level == "pro" and seats.max > 0:
             then = {"level": "max", "seats": seats.max}
         products, seat_count = [product_id(plan, body.interval, level)], count

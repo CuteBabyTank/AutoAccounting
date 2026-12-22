@@ -315,6 +315,9 @@ function PlanCard({
     interval === "year" ? row?.price_year_cents : row?.price_month_cents;
   const min = plan.min_seats ?? 2;
   const total = seats ? seats.pro + seats.max : 0;
+  // Each seat level is its own Polar checkout, Pro first: the first one alone must reach the minimum.
+  const first = seats ? (seats.pro > 0 ? seats.pro : seats.max) : 0;
+  const short = !!seats && (total < min || first < min);
   return (
     <div className={`flex flex-col rounded-xl border bg-[var(--bg-secondary)] p-4 ${current ? "border-[var(--accent)]" : "border-[var(--border)]"}`}>
       <h3 className="text-base font-semibold text-[var(--text-primary)]">{plan.name}</h3>
@@ -324,7 +327,7 @@ function PlanCard({
             Pro seat <span className="aa-amount">{usd(cents(levels.pro), interval)}</span>, Max seat{" "}
             <span className="aa-amount">{usd(cents(levels.max), interval)}</span>
           </p>
-          <p>At least {min} seats</p>
+          <p>At least {min} seats of one level to start</p>
         </div>
       ) : (
         <div className="mt-1 space-y-0.5 text-sm text-[var(--text-secondary)]">
@@ -355,7 +358,7 @@ function PlanCard({
           <p className="text-sm font-medium text-[var(--accent)]">Your plan</p>
         ) : (
           action && (
-            <button type="button" className={BTN_PRIMARY} disabled={disabled || (!!seats && total < min)} onClick={onChoose}>
+            <button type="button" className={BTN_PRIMARY} disabled={disabled || short} onClick={onChoose}>
               {action}
             </button>
           )

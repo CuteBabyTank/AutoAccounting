@@ -104,6 +104,24 @@ async def test_company_checkout_with_one_seat_is_422(monkeypatch, catalogue):
     assert e.value.status_code == 422 and e.value.detail["code"] == "min_seats"
 
 
+async def test_company_first_checkout_alone_must_reach_the_minimum(monkeypatch, catalogue):
+    """{pro: 1, max: 1} adds up to 2, but only the Pro checkout is sure to be paid: one Pro seat would be Pro at
+    the Company price."""
+    polar = Polar()
+    polar.install(monkeypatch)
+    u = owner()
+    people(monkeypatch, u.id)
+    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=None))
+    for seats in ({"pro": 1, "max": 1}, {"pro": 1, "max": 5}, {"max": 1}):
+        with pytest.raises(HTTPException) as e:
+            await billing.checkout(billing.CheckoutIn(plan="company", interval="month", seats=seats), user=u, db=db())
+        assert e.value.status_code == 422 and e.value.detail["code"] == "min_seats"
+    assert polar.requests == []
+    out = await billing.checkout(billing.CheckoutIn(plan="company", interval="month", seats={"pro": 2}), user=u,
+                                 db=db())
+    assert "then" not in out and polar.requests[0][2]["seats"] == 2
+
+
 async def test_company_checkout_needs_a_seat_per_person(monkeypatch, catalogue):
     Polar().install(monkeypatch)
     u = owner()

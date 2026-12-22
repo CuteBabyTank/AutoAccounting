@@ -29,7 +29,9 @@ from app.models.accounting import (
     AABillingStatement, AACompany, AAFirmSettings, AAMailHandle, AAMailMessage, AAMailThread, AAPaymentMethod,
     AAPayToken,
 )
+from app.models.membership import MemberRole
 from app.models.user import User, UserRole
+from app.services import memberships
 
 ALLOWED_HOSTS = {"localhost", "127.0.0.1", "backend"}  # backend = the compose service name
 DB_HOSTS = {"localhost", "127.0.0.1", "db", "host.docker.internal"}
@@ -74,6 +76,8 @@ async def make_firm(label: str, marker: str, made: list[uuid.UUID]) -> dict:
                      organization_name=f"Iso {label.upper()} {marker}")
         made.append(owner.id)  # before the commit, so the cleanup in main's finally always covers it
         db.add(owner)
+        await db.flush()
+        await memberships.add_member(db, owner.id, owner, MemberRole.ENTERPRISE)  # the firm's space: access needs it
         await db.commit()
         firm = owner.id
     async with async_session() as db:

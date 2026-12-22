@@ -19,7 +19,9 @@ from app.config import settings
 from app.database import async_session
 from app.dependencies import bind_session_user
 from app.models.accounting import AAExtractFile, AAExtractFormat, AAExtractRecord, AAExtractRun
+from app.models.membership import MemberRole
 from app.models.user import User, UserRole
+from app.services import memberships
 
 ALLOWED_HOSTS = {"localhost", "127.0.0.1", "backend"}  # backend = the compose service name
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126 Safari/537.36"}
@@ -32,6 +34,10 @@ async def make_user(role: UserRole, email: str, enterprise_id: uuid.UUID | None 
     async with async_session() as db:
         user = User(id=uuid.uuid4(), email=email, role=role, enterprise_id=enterprise_id, organization_name=org)
         db.add(user)
+        await db.flush()
+        # Access comes from memberships: an employee's in their firm, an owner's or admin's in their own space.
+        member_role = MemberRole.EMPLOYEE if role == UserRole.EMPLOYEE else MemberRole.ENTERPRISE
+        await memberships.add_member(db, enterprise_id or user.id, user, member_role)
         await db.commit()
         return user.id, {"Authorization": f"Bearer {create_access_token(str(user.id))}", **UA}
 

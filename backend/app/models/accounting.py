@@ -152,6 +152,9 @@ class AAFile(Base):
     # Times this file's extraction died with its job (restart, out of memory). Capped by jobs.MAX_INTERRUPTS so a
     # file that kills the instance isn't replayed for a whole day.
     interrupts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # Times a person asked to read this failed file again (POST /uploads/{id}/retry), capped by
+    # accounting.MAX_FILE_RETRIES: a file that fails after its paid reads isn't charged, so it can't be replayed forever.
+    retries: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     detection: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     pages_charged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)

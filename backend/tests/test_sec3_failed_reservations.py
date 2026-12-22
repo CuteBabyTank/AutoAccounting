@@ -51,6 +51,7 @@ class FailureDB(JobDB):
         self.file.original_filename, self.file.file_size = "receipt.jpg", 5
         self.file.created_at = now
         self.file.page_count = 10
+        self.file.retries = 0
         self.files = [self.file]
         self.uploads = [self.upload]
         self.usage = SimpleNamespace(pages_used=0)

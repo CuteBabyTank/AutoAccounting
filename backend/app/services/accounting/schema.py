@@ -109,6 +109,7 @@ def column_statements() -> list[str]:
         "ALTER TABLE aa_companies ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ",
         "ALTER TABLE aa_assets ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
         "ALTER TABLE aa_files ADD COLUMN IF NOT EXISTS interrupts INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE aa_files ADD COLUMN IF NOT EXISTS retries INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE aa_employees ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ",
         "ALTER TABLE aa_contacts ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ",
         "ALTER TABLE aa_companies ADD COLUMN IF NOT EXISTS handler_id UUID REFERENCES users(id) ON DELETE SET NULL",

@@ -42,7 +42,8 @@ async def test_retry_admits_flushed_pages_under_firm_lock(monkeypatch, limit, pe
     owner = SimpleNamespace(id=uuid.uuid4(), role=UserRole.ENTERPRISE, budget=0.0)
     upload_id = uuid.uuid4()
     file = SimpleNamespace(id=uuid.uuid4(), company_id=uuid.uuid4(), page_count=8,
-                           status="error", error_message="Reader unavailable", original_filename="dummy.pdf")
+                           status="error", error_message="Reader unavailable", original_filename="dummy.pdf",
+                           retries=0)
     events = []
 
     class DB:
@@ -109,3 +110,22 @@ async def test_retry_admits_flushed_pages_under_firm_lock(monkeypatch, limit, pe
         extraction.assert_called_once_with(upload_id, str(owner.id), owner.id)
         assert file.status == "uploaded" and file.error_message is None
     assert owner.budget == 0.0  # the peso balance is never read or debited
+
+
+async def test_retry_stops_after_the_per_file_cap(monkeypatch):
+    owner = SimpleNamespace(id=uuid.uuid4(), role=UserRole.ENTERPRISE)
+    gate = Mock()
+    monkeypatch.setattr(accounting.upload_ingest, "upload_gate", gate)
+    monkeypatch.setattr(accounting, "lock_firm", AsyncMock())
+    monkeypatch.setattr(accounting, "_scope", lambda u: owner.id)
+    file = SimpleNamespace(id=uuid.uuid4(), company_id=uuid.uuid4(), status="error",
+                           retries=accounting.MAX_FILE_RETRIES)
+
+    class DB:
+        async def execute(self, stmt):
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [file]))
+
+    with pytest.raises(HTTPException) as e:
+        await accounting.retry_upload(uuid.uuid4(), user=owner, db=DB())
+    assert e.value.status_code == 409 and "already retried 5 times" in e.value.detail
+    gate.assert_called_once_with(owner, 1)  # rate-limited like an upload

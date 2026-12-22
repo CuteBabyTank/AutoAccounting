@@ -673,14 +673,19 @@ async def confirm_upload(
     return await _upload_out(db, ent, upload_id)
 
 
+MAX_FILE_RETRIES = 5  # per file; past it the file must be dropped again (a fresh upload, rate-limited and admitted)
+
+
 @router.post("/uploads/{upload_id}/retry", response_model=UploadOut)
 async def retry_upload(
     upload_id: uuid.UUID,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Read again the files of a finished upload that failed (e.g. the AI service was busy or out of quota)."""
+    """Read again the files of a finished upload that failed (e.g. the AI service was busy or out of quota), each at
+    most `MAX_FILE_RETRIES` times; rate-limited like an upload."""
     ent = _scope(user)
+    upload_ingest.upload_gate(user, 1)
     await lock_firm(db, ent)
     failed = (await db.execute(
         select(AAFile).join(AAUpload, AAUpload.id == AAFile.upload_id)
@@ -689,6 +694,10 @@ async def retry_upload(
     )).scalars().all()
     if not failed:
         raise HTTPException(status.HTTP_409_CONFLICT, "There are no failed files to retry in this upload")
+    failed = [f for f in failed if (f.retries or 0) < MAX_FILE_RETRIES]
+    if not failed:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"These files were already retried {MAX_FILE_RETRIES} times. "
+                            "Check the files and drop them again.")
     archived = (await db.execute(select(AACompany.id).where(
         AACompany.enterprise_id == ent, AACompany.id.in_({f.company_id for f in failed}),
         AACompany.archived_at.is_not(None)).limit(1))).first()
@@ -705,6 +714,7 @@ async def retry_upload(
     for f in failed:
         f.status = "uploaded"
         f.error_message = None
+        f.retries = (f.retries or 0) + 1
     await db.flush()
     await _assert_budget(db, user)
     audit.record(db, ent=ent, company_id=None, user=user, entity="upload", entity_id=upload_id,

@@ -97,7 +97,7 @@ class FakeDB:
         if entity is AAPageUsage and name == "user_id":
             start = next(v for k, v in params.items() if k.startswith("cycle_start"))
             rows = {u: p for (u, s), p in self.used.items() if s == start}
-            rows |= {u: r.pages for (u, s), r in self.usage_rows.items() if s == start}
+            rows |= {u: r.pages - (r.pool_pages or 0) for (u, s), r in self.usage_rows.items() if s == start}
             return Result(list(rows.items()))
         if entity is AAPageUsage:
             self.events.append(("lock" if locked else "read", "usage"))
@@ -106,7 +106,8 @@ class FakeDB:
             row = self.usage_rows.get((user, start))
             if row is None and (user, start) in self.used:
                 row = self.usage_rows[(user, start)] = AAPageUsage(
-                    enterprise_id=self.owner.id, user_id=user, cycle_start=start, pages=self.used[(user, start)])
+                    enterprise_id=self.owner.id, user_id=user, cycle_start=start, pages=self.used[(user, start)],
+                    pool_pages=0)
             return Result([row] if row else [])
         if entity is AAPagePool and name == "pages":
             return Result([self.pool.pages] if self.pool else [])
@@ -409,3 +410,69 @@ async def test_trial_at_its_page_limit_has_the_trial_copy():
         "You've used your trial's pages. Choose a plan to keep reading documents.")
     db.uploads = [(owner.id, "drop", 1000)]
     assert await allowance.upload_refusal(db, owner, owner.id) == allowance.TRIAL_PAGES_COPY
+
+
+def company_row(seats):
+    return sub_row(plan_key="company", status="active", custom_limits=None, seats=seats,
+                   current_period_start=CYCLE, current_period_end=datetime(2027, 2, 4, tzinfo=timezone.utc),
+                   interval="month")
+
+
+async def test_swapping_a_used_up_member_for_a_new_one_does_not_refill_the_seat():
+    owner, alice, bob = firm(), uuid.uuid4(), uuid.uuid4()
+    db = FakeDB(owner, company_row({"pro": 2}), members=[alice],
+                used={(owner.id, CYCLE): 2000, (alice, CYCLE): 2000})
+    del db.members[alice]  # alice removed: her usage row stays in the cycle
+    db.members[bob] = "pro"  # bob takes the freed seat
+    assert (await allowance.page_allowance(db, owner.id, bob)).limit == 2000
+    assert await allowance.upload_refusal(db, owner, bob) == LIMIT_COPY
+    db.uploads = [(bob, "drop", 1)]
+    with pytest.raises(ValueError) as error:
+        await allowance.assert_admission(db, owner)
+    assert error.value.reason == "pages_used"
+    db.pool = SimpleNamespace(enterprise_id=owner.id, pages=5)  # a page pack still covers it
+    await allowance.assert_admission(db, owner)
+    await allowance.charge_pages(db, owner, bob, 1)
+    assert db.pool.pages == 4 and db.usage_rows[(bob, CYCLE)].pool_pages == 1
+
+
+async def test_moving_to_a_freed_max_level_does_not_refill_the_departed_pages():
+    owner, maxi = firm(), uuid.uuid4()
+    db = FakeDB(owner, company_row({"pro": 1, "max": 1}), members=[maxi],
+                used={(maxi, CYCLE): 10000, (owner.id, CYCLE): 2000})
+    db.members[maxi] = "max"
+    del db.members[maxi]
+    db.members[owner.id] = "max"  # the owner moves to the freed Max level
+    assert (await allowance.page_allowance(db, owner.id, owner.id)).limit == 10000
+    db.uploads = [(owner.id, "drop", 8000)]
+    with pytest.raises(ValueError, match="used this month's pages"):
+        await allowance.assert_admission(db, owner)
+
+
+async def test_vacant_paid_seat_still_counts_in_the_budget():
+    owner, alice, bob = firm(), uuid.uuid4(), uuid.uuid4()
+    db = FakeDB(owner, company_row({"pro": 3}), members=[alice], used={(alice, CYCLE): 2000})
+    del db.members[alice]
+    db.members[bob] = "pro"
+    db.uploads = [(bob, "drop", 2000), (owner.id, "drop", 2000)]  # 6,000 paid: 2,000 read + 4,000 pending
+    await allowance.assert_admission(db, owner)
+
+
+async def test_pool_paid_pages_do_not_use_up_the_seat_budget():
+    owner, a = firm(), uuid.uuid4()
+    db = FakeDB(owner, company_row({"pro": 2}), members=[a], used={(a, CYCLE): 2000}, pool=500)
+    await allowance.charge_pages(db, owner, a, 300)  # all 300 from the pool
+    assert db.pool.pages == 200 and db.usage_rows[(a, CYCLE)].pool_pages == 300
+    db.uploads = [(owner.id, "drop", 2000)]
+    await allowance.assert_admission(db, owner)  # the owner's own 2,000 are untouched by A's pack pages
+
+
+async def test_charge_beyond_the_firm_budget_comes_from_the_pool():
+    owner, alice, bob = firm(), uuid.uuid4(), uuid.uuid4()
+    db = FakeDB(owner, company_row({"pro": 2}), members=[alice],
+                used={(owner.id, CYCLE): 1500, (alice, CYCLE): 2000}, pool=1000)
+    del db.members[alice]
+    db.members[bob] = "pro"
+    await allowance.charge_pages(db, owner, bob, 800)  # 500 left of the 4,000 paid, 300 from the pool
+    row = db.usage_rows[(bob, CYCLE)]
+    assert (row.pages, row.pool_pages, db.pool.pages) == (800, 300, 700)

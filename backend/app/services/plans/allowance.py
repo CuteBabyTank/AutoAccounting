@@ -6,6 +6,10 @@ live members (removed_at IS NULL) by `memberships.created_at`; anyone past the c
 `uploaded_by`, an Extract run's `created_by`) while that person is a live member of the firm; files that came by
 email, or whose person has left, count against the owner's seat. A platform-admin space is never refused or charged.
 
+On top of the per-seat limits, the firm's seat-funded pages in a cycle (every usage row's `pages - pool_pages`,
+people who have left or changed level included) never pass `compute.paid_capacity`: removing someone and filling the
+seat, or moving a person to a freed level, never refills pages already read this cycle. The rest comes from the pool.
+
 Locks: the firm owner's `users` row first (`assert_admission`, `charge_pages`), then the seat's usage row and the
 pool row. `upload_refusal` / `refusal` take no lock and write nothing: `assert_admission` is the authoritative check.
 A seat's first charge in a cycle inserts its `aa_page_usage` row, whose `user_id` FK takes FOR KEY SHARE on that
@@ -33,8 +37,8 @@ from app.models.membership import Membership
 from app.models.plans import Plan
 from app.models.user import User, UserRole
 from app.services.plans.compute import (
-    PlanView, SeatUse, SubView, old_custom_applies, admission_ok, cycle_window, lapse_reason, plan_state,
-    seat_capacity, seat_limits, split_debit,
+    PlanView, SeatUse, SubView, old_custom_applies, admission_ok, cycle_window, lapse_reason, paid_capacity,
+    plan_state, seat_capacity, seat_limits, split_debit,
 )
 
 logger = logging.getLogger(__name__)
@@ -202,9 +206,16 @@ async def _pending(db: AsyncSession, firm_id: uuid.UUID, seats) -> dict[uuid.UUI
 
 
 async def _used(db: AsyncSession, firm_id: uuid.UUID, cycle_start: datetime) -> dict[uuid.UUID, int]:
-    rows = (await db.execute(select(AAPageUsage.user_id, AAPageUsage.pages).where(
+    """Seat-funded pages (read minus paid from the pool) per person this cycle, people who left included."""
+    rows = (await db.execute(select(AAPageUsage.user_id,
+                                    AAPageUsage.pages - func.coalesce(AAPageUsage.pool_pages, 0)).where(
         AAPageUsage.enterprise_id == firm_id, AAPageUsage.cycle_start == cycle_start))).all()
-    return {r[0]: int(r[1] or 0) for r in rows}
+    return {r[0]: max(0, int(r[1] or 0)) for r in rows}
+
+
+def _room(sub: SubView, plan: PlanView, used: dict[uuid.UUID, int], now: datetime) -> int:
+    """What is left of the firm's paid seat capacity this cycle."""
+    return max(0, paid_capacity(sub, plan, now) - sum(used.values()))
 
 
 async def _pool(db: AsyncSession, firm_id: uuid.UUID) -> int:
@@ -213,14 +224,15 @@ async def _pool(db: AsyncSession, firm_id: uuid.UUID) -> int:
 
 
 async def _seat_uses(db: AsyncSession, firm_id: uuid.UUID, sub: SubView, plan: PlanView,
-                     now: datetime) -> tuple[dict[uuid.UUID, SeatUse], datetime]:
+                     now: datetime) -> tuple[dict[uuid.UUID, SeatUse], datetime, int]:
+    """Every live seat's use, when the cycle ends, and the firm's paid capacity left (`_room`)."""
     start, end = cycle_window(sub, now)
     levels = await seat_levels(db, firm_id)
     used = await _used(db, firm_id, start)
     pending = await _pending(db, firm_id, levels)
     limits = seat_table(sub, plan, levels, now)
     seats = {person: SeatUse(limits[person], used.get(person, 0), pending.get(person, 0)) for person in levels}
-    return seats, end
+    return seats, end, _room(sub, plan, used, now)
 
 
 async def seat_usage(db: AsyncSession, firm_id: uuid.UUID,
@@ -233,7 +245,7 @@ async def seat_usage(db: AsyncSession, firm_id: uuid.UUID,
     if sub is None or plan is None:
         _, end = cycle_window(_NO_SUB, now)
         return {p: SeatUse(0, 0, 0) for p in levels}, {p: 0 for p in levels}, end, pool
-    seats, end = await _seat_uses(db, firm_id, sub, plan, now)
+    seats, end, _ = await _seat_uses(db, firm_id, sub, plan, now)
     casper = ({p: 0 for p in levels} if lapse_reason(sub, now) is not None
               else casper_table(sub, plan, levels, now))
     return seats, casper, end, pool
@@ -248,7 +260,7 @@ async def page_allowance(db: AsyncSession, firm_id: uuid.UUID, user_id: uuid.UUI
     if sub is None or plan is None:
         _, end = cycle_window(_NO_SUB, now)
         return Allowance(0, 0, 0, await _pool(db, firm_id), end, state, reason)
-    seats, end = await _seat_uses(db, firm_id, sub, plan, now)
+    seats, end, _ = await _seat_uses(db, firm_id, sub, plan, now)
     seat = seats[seat_of(user_id, firm_id, seats)]
     return Allowance(seat.limit, seat.used, seat.pending, await _pool(db, firm_id), end, state, reason)
 
@@ -263,9 +275,11 @@ async def refusal(db: AsyncSession, owner: User, seat_id: uuid.UUID | None) -> P
     reason = lapse(sub, owner.id, now)
     if reason is not None or sub is None or plan is None:
         return PageRefused(lapsed_copy(reason or "no_plan"), "plan_lapsed")
-    seats, end = await _seat_uses(db, owner.id, sub, plan, now)
-    seat = seats[seat_of(seat_id, owner.id, seats)]
-    if seat.limit - seat.used - seat.pending <= 0 and await _pool(db, owner.id) <= 0:
+    seats, end, room = await _seat_uses(db, owner.id, sub, plan, now)
+    key = seat_of(seat_id, owner.id, seats)
+    s = seats[key]
+    with_one = {**seats, key: SeatUse(s.limit, s.used, s.pending + 1)}  # room for at least one more page?
+    if not admission_ok(with_one, await _pool(db, owner.id), room):
         return PageRefused(_limit_copy(sub, end), "pages_used")
     return None
 
@@ -287,18 +301,17 @@ async def assert_admission(db: AsyncSession, owner: User) -> None:
     reason = lapse(sub, owner.id, now)
     if reason is not None or sub is None or plan is None:
         raise PageRefused(lapsed_copy(reason or "no_plan"), "plan_lapsed")
-    seats, end = await _seat_uses(db, owner.id, sub, plan, now)
-    # Pages a seat read beyond its limit were already paid from the pool (charge_pages), and a limit can drop below
-    # `used` mid-cycle: only pending pages may still need the pool.
-    clamped = {p: SeatUse(s.limit, min(s.used, s.limit), s.pending) for p, s in seats.items()}
-    if not admission_ok(clamped, await _pool(db, owner.id)):
+    seats, end, room = await _seat_uses(db, owner.id, sub, plan, now)
+    # Only pending pages may still need the pool (pages read beyond a limit were paid when charged, and a limit can
+    # drop below `used` mid-cycle); seat-funded pending pages must also fit what is left of the paid capacity.
+    if not admission_ok(seats, await _pool(db, owner.id), room):
         raise PageRefused(_limit_copy(sub, end), "pages_used")
 
 
 async def charge_pages(db: AsyncSession, owner: User, seat_id: uuid.UUID | None, pages: int) -> None:
-    """Record a read file's pages on its seat for the cycle at read time; pages beyond the seat's limit come out of
-    the pool (never below 0). Never refuses: the pages were admitted before they were read, even if the plan has
-    lapsed since."""
+    """Record a read file's pages on its seat for the cycle at read time; pages beyond the seat's limit, or beyond
+    the firm's paid capacity left this cycle, come out of the pool (never below 0; `pool_pages` records what the pool
+    paid). Never refuses: the pages were admitted before they were read, even if the plan has lapsed since."""
     if pages <= 0 or not billed(owner):
         return
     await db.refresh(owner, with_for_update=True)  # the firm owner row first, then usage and pool rows
@@ -307,14 +320,18 @@ async def charge_pages(db: AsyncSession, owner: User, seat_id: uuid.UUID | None,
     start, _ = cycle_window(sub or _NO_SUB, now)
     levels = await seat_levels(db, owner.id)
     seat = seat_of(seat_id, owner.id, levels)
+    used = await _used(db, owner.id, start)
     row = (await db.execute(select(AAPageUsage).where(
         AAPageUsage.enterprise_id == owner.id, AAPageUsage.user_id == seat, AAPageUsage.cycle_start == start,
     ).with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
     if row is None:
-        row = AAPageUsage(enterprise_id=owner.id, user_id=seat, cycle_start=start, pages=0)
+        row = AAPageUsage(enterprise_id=owner.id, user_id=seat, cycle_start=start, pages=0, pool_pages=0)
         db.add(row)
-    limit = seat_table(sub, plan, levels, now)[seat] if sub is not None and plan is not None else 0
-    _, from_pool = split_debit(limit, row.pages or 0, pages)
+    billable = sub is not None and plan is not None
+    limit = seat_table(sub, plan, levels, now)[seat] if billable else 0
+    seat_part, _ = split_debit(limit, max(0, (row.pages or 0) - (row.pool_pages or 0)), pages)
+    seat_part = min(seat_part, _room(sub, plan, used, now) if billable else 0)
+    from_pool = pages - seat_part
     row.pages = (row.pages or 0) + pages
     if from_pool > 0:
         pool = (await db.execute(select(AAPagePool).where(AAPagePool.enterprise_id == owner.id)
@@ -322,6 +339,7 @@ async def charge_pages(db: AsyncSession, owner: User, seat_id: uuid.UUID | None,
         debit = min(from_pool, max(0, pool.pages or 0)) if pool is not None else 0
         if debit > 0:
             pool.pages -= debit
+            row.pool_pages = (row.pool_pages or 0) + debit
             db.add(AAPagePoolEntry(enterprise_id=owner.id, pages=-debit, reason="debit"))
         if debit < from_pool:
             logger.info("plans.pool_short firm=%s seat=%s pages=%d", owner.id, seat, from_pool - debit)

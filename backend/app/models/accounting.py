@@ -1356,7 +1356,7 @@ class AASubscription(Base):
 
 
 class AAPageUsage(Base):
-    """Pages a person has read in one page cycle of a firm."""
+    """Pages a person has read in one page cycle of a firm; `pool_pages` of them were paid from the page pool."""
 
     __tablename__ = "aa_page_usage"
     __table_args__ = (UniqueConstraint("enterprise_id", "user_id", "cycle_start", name="uq_aa_page_usage"),)
@@ -1367,6 +1367,7 @@ class AAPageUsage(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     cycle_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     pages: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    pool_pages: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class AAPagePool(Base):

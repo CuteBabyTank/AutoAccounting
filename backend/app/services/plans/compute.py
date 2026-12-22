@@ -198,9 +198,30 @@ def used_pct(used: int, limit: int) -> int:
     return min(100, (200 * max(0, used) + limit) // (2 * limit))
 
 
-def admission_ok(seats: dict[UUID, SeatUse], pool: int) -> bool:
-    """True when pages beyond every seat's limit fit in the firm pool."""
-    return sum(max(0, s.used + s.pending - s.limit) for s in seats.values()) <= pool
+def paid_capacity(sub: SubView, plan: PlanView, now: datetime) -> int:
+    """Pages the plan's seats pay for in one cycle: every paid seat, filled or not, at its level's limit."""
+    per_level = plan.kind == "seats" and not old_custom_applies(sub, plan, now)
+    return sum(int(n) * seat_limits(sub, plan, level if per_level else "pro", now)[0]
+               for level, n in seat_capacity(sub, plan, now).items())
+
+
+def pool_needed(seats: dict[UUID, SeatUse], room: int | None = None) -> int:
+    """Pending pages the pool must cover: each seat's pending pages beyond what is left of its limit, plus the
+    seat-funded rest beyond `room`, what is left of the firm's paid capacity this cycle (pages read by people who
+    have since left or changed level still count there, so swapping people never refills a seat)."""
+    from_seats = from_pool = 0
+    for s in seats.values():
+        take = min(s.pending, max(0, s.limit - s.used))
+        from_seats += take
+        from_pool += s.pending - take
+    if room is not None:
+        from_pool += max(0, from_seats - room)
+    return from_pool
+
+
+def admission_ok(seats: dict[UUID, SeatUse], pool: int, room: int | None = None) -> bool:
+    """True when the pending pages that no seat (or, with `room`, no paid capacity) covers fit in the firm pool."""
+    return pool_needed(seats, room) <= pool
 
 
 def split_debit(limit: int, used: int, pages: int) -> tuple[int, int]:

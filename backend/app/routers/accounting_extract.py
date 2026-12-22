@@ -297,6 +297,7 @@ async def create_draft(file: UploadFile = File(...), format_key: str | None = Fo
     await db.commit()  # nothing stays open while the sample is stored and read
 
     draft_id = uuid.uuid4()
+    seat = user.id  # read now: a rollback expires `user`, and the refund below runs after one
     charged = None  # (pages, pool share) once the sample's pages are admitted and charged
     try:
         try:
@@ -304,7 +305,7 @@ async def create_draft(file: UploadFile = File(...), format_key: str | None = Fo
         except UploadRejected as exc:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
         pages = min(stored.page_count, builder.SAMPLE_PAGES)
-        charged = (pages, await _admit_sample(db, ent, user.id, pages))
+        charged = (pages, await _admit_sample(db, ent, seat, pages))
         try:
             proposal = await builder.propose(stored.stored_path, stored.file_type, str(user.id))
         except (gemini.ReaderUnavailable, ValueError) as exc:
@@ -327,7 +328,7 @@ async def create_draft(file: UploadFile = File(...), format_key: str | None = Fo
     except BaseException:
         await db.rollback()
         if charged is not None:
-            await _refund_sample(db, ent, user.id, *charged)
+            await _refund_sample(db, ent, seat, *charged)
         await builder.remove_sample(draft_id)
         raise
     logger.info("extract_draft_created draft_id=%s pages=%d fields=%d checks=%d",

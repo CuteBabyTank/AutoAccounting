@@ -24,6 +24,7 @@ from app.services.accounting import assignment, audit, pipeline, upload_ingest
 from app.services.accounting.mail import compose, ingest, outbox
 from app.services.accounting.mail.parse import ParsedPart
 from app.services.accounting.storage import UploadRejected, is_stored_path_safe, mail_thread_dir, upload_dir
+from app.services.plans import allowance
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -316,7 +317,8 @@ async def file_thread(thread_id: uuid.UUID, body: FileThreadIn, user: User = Dep
 @router.post("/mail/messages/{message_id}/add-files")
 async def add_files(message_id: uuid.UUID, user: User = Depends(get_current_user),
                     db: AsyncSession = Depends(get_db)):
-    """Send a message's held attachments to the document reader, as the caller's upload."""
+    """Send a message's held attachments to the document reader, as the caller's upload: the pages count against
+    the caller's own seat, like a drop (client mail the receiver files itself counts against the owner's)."""
     ent = scope_for(user)
     await features.require_area(db, user, "upload")
     owner = (await db.execute(select(User).where(User.id == ent))).scalar_one_or_none()
@@ -341,6 +343,9 @@ async def add_files(message_id: uuid.UUID, user: User = Depends(get_current_user
     if not idx:
         raise HTTPException(status.HTTP_409_CONFLICT, "The saved files for this message are no longer available.")
     upload_ingest.upload_gate(user, len(idx))
+    refusal = await allowance.upload_refusal(db, owner, user.id)  # cheap; the reservation below is authoritative
+    if refusal:
+        raise HTTPException(status.HTTP_409_CONFLICT, refusal)
     root = Path(settings.accounting_root)
     try:
         datas = await asyncio.to_thread(_read_held, [root / str(entries[i]["path"]) for i in idx])
@@ -352,7 +357,7 @@ async def add_files(message_id: uuid.UUID, user: User = Depends(get_current_user
     try:
         upload_id, fresh, rejected = await ingest.ingest_skipping_bad(
             db, firm_id=ent, company=company, uploaded_by=user.id, owner=owner, actor=user,
-            names=names, datas=datas)
+            names=names, datas=datas, source=ingest.RELEASED_SOURCE)
         for n, i in enumerate(idx):
             if n in rejected:
                 entries[i].update(state="skipped", reason=rejected[n])

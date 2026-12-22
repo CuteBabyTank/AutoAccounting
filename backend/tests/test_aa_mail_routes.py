@@ -1,6 +1,7 @@
 import asyncio
 import uuid
 from pathlib import Path
+from unittest import mock
 from unittest.mock import AsyncMock
 from types import SimpleNamespace
 
@@ -117,6 +118,7 @@ def mail(monkeypatch, tmp_path):
     monkeypatch.setattr(ingest, "load_thread", AsyncMock(side_effect=lambda *a: state.thread))
     monkeypatch.setattr(ingest, "load_company", AsyncMock(side_effect=lambda *a: state.company))
     monkeypatch.setattr(ingest, "ingest_skipping_bad", state.ingest)
+    monkeypatch.setattr(accounting_mail.allowance, "upload_refusal", AsyncMock(return_value=None))
     state.ingest.return_value = (uuid.uuid4(), 1, {})
     return state
 
@@ -163,9 +165,19 @@ def test_add_files_files_held_parts_and_lists_lost(mail):
     out = _add_files(mail)
     kwargs = mail.ingest.await_args.kwargs
     assert kwargs["uploaded_by"] == USER.id and kwargs["actor"] is USER and kwargs["datas"] == [b"%PDF-1.4"]
+    assert kwargs["source"] == "email_held"  # the caller's own seat, not the owner's
+    accounting_mail.allowance.upload_refusal.assert_awaited_with(mock.ANY, mail.owner, USER.id)
     assert out["lost"] == ["lost.pdf"] and out["added"] == 1
     assert mail.msg.ingest_state == "added" and mail.msg.attachments[0]["state"] == "added"
     assert mail.msg.attachments[1]["state"] == "held" and mail.msg.upload_id is not None
+
+
+def test_add_files_refused_when_the_callers_seat_is_out_of_pages(mail, monkeypatch):
+    monkeypatch.setattr(accounting_mail.allowance, "upload_refusal", AsyncMock(return_value="No pages left."))
+    with pytest.raises(HTTPException) as e:
+        _add_files(mail)
+    assert e.value.status_code == 409 and e.value.detail == "No pages left."
+    mail.ingest.assert_not_awaited()
 
 
 def test_add_files_refused_when_mail_switched_off(mail, monkeypatch):

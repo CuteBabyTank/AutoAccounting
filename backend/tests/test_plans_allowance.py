@@ -502,3 +502,12 @@ async def test_sample_refused_while_lapsed():
     with pytest.raises(allowance.PageRefused) as error:
         await allowance.admit_and_charge(db, owner, owner.id, 1)
     assert error.value.reason == "plan_lapsed" and not db.added
+
+
+async def test_released_held_email_files_count_against_the_person_who_added_them():
+    owner, a = firm(), uuid.uuid4()
+    db = FakeDB(owner, sub_row(), members=[a], used={(a, CYCLE): 2000}, uploads=[(a, "email_held", 1)])
+    with pytest.raises(ValueError, match="used this month's pages"):
+        await allowance.assert_admission(db, owner)  # A's seat is full, though the owner's has room
+    db.uploads = [(a, "email", 1)]  # client mail filed by the receiver: the owner's seat
+    await allowance.assert_admission(db, owner)

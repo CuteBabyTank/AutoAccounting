@@ -449,11 +449,15 @@ async def is_firm_member(db: AsyncSession, firm_id: uuid.UUID, user_id: uuid.UUI
     return await memberships.membership_or_none(db, firm_id, user_id) is not None
 
 
+RELEASED_SOURCE = "email_held"  # held email files a person chose to add: their own upload, on their own seat
+
+
 async def ingest_skipping_bad(db: AsyncSession, *, firm_id: uuid.UUID, company: AACompany, uploaded_by: uuid.UUID,
-                              owner: User, actor: User | None, names: list[str],
-                              datas: list[bytes]) -> tuple[uuid.UUID | None, int, dict[int, str]]:
+                              owner: User, actor: User | None, names: list[str], datas: list[bytes],
+                              source: str = "email") -> tuple[uuid.UUID | None, int, dict[int, str]]:
     """File ``datas`` as one upload. A file the reader refuses (encrypted, broken, too many pages) is skipped and
-    the rest are still filed; returns ``(upload_id, fresh, {index: reason for the skipped})``. Never commits."""
+    the rest are still filed; returns ``(upload_id, fresh, {index: reason for the skipped})``. Never commits.
+    ``source`` "email" (client mail) counts against the owner's seat; ``RELEASED_SOURCE`` against ``uploaded_by``'s."""
     pending = list(range(len(datas)))
     rejected: dict[int, str] = {}
     upload_id, fresh = None, 0
@@ -462,7 +466,7 @@ async def ingest_skipping_bad(db: AsyncSession, *, firm_id: uuid.UUID, company: 
         try:
             upload_id, fresh = await upload_ingest.ingest_files(
                 db, ent=firm_id, company=company, uploaded_by=uploaded_by, files=files,
-                shrunk=[False] * len(files), source="email",
+                shrunk=[False] * len(files), source=source,
                 enterprise=None if owner.role == UserRole.ADMIN else owner, actor=actor)
             break
         except UploadRejected as exc:

@@ -3,12 +3,12 @@
 import { useState } from "react";
 import { teamApi } from "@/lib/api";
 import { apiErrorMessage } from "@/lib/accounting-format";
-import { followBillingUrl, plansApi, usd } from "@/lib/plans-api";
+import { plansApi, usd } from "@/lib/plans-api";
 import type { SeatLevel } from "@/types/plans";
 import { buySeatThenInvite, SEAT_PENDING, seatOffer, seatProblem, type SeatProblem } from "@/components/team/invite-seats";
 
 /** Team page, owner on a Company plan: the Pro / Max seat one person holds. A full level answers `no_seat`, and
- * the owner can add a seat there (prorated) and move the person in one go, as on the invite form. */
+ * the owner can add a seat there (charged now, after they confirm the amount) and move the person in one go, as on the invite form. */
 export default function SeatPicker({ userId, level, label, onChanged }: {
   userId: string;
   level: SeatLevel;
@@ -20,6 +20,8 @@ export default function SeatPicker({ userId, level, label, onChanged }: {
   const [wanted, setWanted] = useState<SeatLevel | null>(null);
   const [note, setNote] = useState("");
   const [seatBought, setSeatBought] = useState(false);
+  /** Today's charge for the seat, to confirm. */
+  const [quote, setQuote] = useState<number | null>(null);
 
   async function move(to: SeatLevel) {
     if (busy) return;
@@ -29,6 +31,7 @@ export default function SeatPicker({ userId, level, label, onChanged }: {
       return;
     }
     setBusy(true);
+    setQuote(null);
     setProblem(null);
     setNote("");
     setWanted(to);
@@ -54,15 +57,15 @@ export default function SeatPicker({ userId, level, label, onChanged }: {
       const target = wanted;
       const { bought, outcome } = await buySeatThenInvite(
         target,
-        (lvl) => plansApi.addSeats(lvl, 1),
+        (lvl) => plansApi.addSeats(lvl, 1, quote ?? undefined),
         async () => {
           await teamApi.setSeat(userId, target);
         },
       );
       if (bought) setSeatBought(true);
-      if (outcome.kind === "checkout") {
-        if (!followBillingUrl(outcome.url)) setNote("Billing is unavailable right now");
-      } else if (outcome.kind === "sent") {
+      setQuote(outcome.kind === "confirm" ? outcome.charge_cents : null);
+      if (outcome.kind === "confirm") return;
+      if (outcome.kind === "sent") {
         setProblem(null);
         setWanted(null);
         onChanged();
@@ -101,7 +104,7 @@ export default function SeatPicker({ userId, level, label, onChanged }: {
               onClick={addSeatAndMove}
               className="rounded-lg border border-[var(--border)] px-2 py-0.5 font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-60"
             >
-              Add a seat{problem.price_month_cents != null ? <> (<span className="aa-amount">{usd(problem.price_month_cents, "month")}</span>, prorated)</> : " (prorated)"}
+              {quote === null ? "Add a seat" : <>Pay <span className="aa-amount">{usd(quote)}</span> now and add a seat</>}
             </button>
           )}
         </div>

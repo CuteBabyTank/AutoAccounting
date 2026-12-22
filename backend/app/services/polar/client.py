@@ -106,9 +106,12 @@ class PolarClient:
     async def get_subscription(self, subscription_id: str) -> dict:
         return await self._call("GET", f"/subscriptions/{_safe(subscription_id)}")
 
-    async def update_seats(self, subscription_id: str, seats: int) -> dict:
+    async def update_seats(self, subscription_id: str, seats: int, charge_now: bool = False) -> dict:
+        """Change the seat count: the difference for the days left is charged now (402 = card declined) or goes on
+        the next bill. A scheduled product change stays."""
         return await self._call("PATCH", f"/subscriptions/{_safe(subscription_id)}",
-                                {"seats": int(seats), "proration_behavior": "prorate"})
+                                {"seats": int(seats), "proration_behavior": "invoice" if charge_now else "prorate"},
+                                CHARGE_TIMEOUT_SECONDS)
 
     async def cancel_at_period_end(self, subscription_id: str, flag: bool) -> dict:
         return await self._call("PATCH", f"/subscriptions/{_safe(subscription_id)}",

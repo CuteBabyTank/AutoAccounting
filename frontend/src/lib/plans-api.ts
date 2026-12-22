@@ -8,16 +8,24 @@ export const plansApi = {
   usage: () => api.get<UsageReport>("/billing/usage").then((r) => r.data),
   checkout: (plan: "pro" | "max" | "company", interval: Interval, seats?: { pro: number; max: number }) =>
     api.post<CheckoutAnswer>("/billing/checkout", { plan, interval, ...(seats ? { seats } : {}) }).then((r) => r.data),
-  addSeats: (level: SeatLevel, add: number) =>
-    api.post<{ url?: string; level?: SeatLevel; seats?: number }>("/billing/seats", { level, add }).then((r) => r.data),
+  /** Answers `confirm` and charges nothing until it is sent back as `chargeCents`. */
+  addSeats: (level: SeatLevel, add: number, chargeCents?: number) =>
+    api
+      .post<{ confirm?: { charge_cents: number }; level?: SeatLevel; seats?: number }>("/billing/seats", {
+        level,
+        add,
+        ...(chargeCents === undefined ? {} : { charge_cents: chargeCents }),
+      })
+      .then((r) => r.data),
   removeSeats: (level: SeatLevel, remove: number) =>
     api.post<{ level: SeatLevel; seats: number }>("/billing/seats", { level, remove }).then((r) => r.data),
   /** An upgrade answers `confirm` and charges nothing until it is sent back as `chargeCents`. */
-  change: (plan: "pro" | "max" | "company", interval: Interval, seats?: { pro: number; max: number }, chargeCents?: number) =>
+  change: (plan: "pro" | "max" | "company", interval: Interval, seats?: { pro: number; max: number }, chargeCents?: number, level?: SeatLevel) =>
     api
       .post<ChangeAnswer>("/billing/change", {
         plan,
         interval,
+        ...(level ? { level } : {}),
         ...(seats ? { seats } : {}),
         ...(chargeCents === undefined ? {} : { charge_cents: chargeCents }),
       })

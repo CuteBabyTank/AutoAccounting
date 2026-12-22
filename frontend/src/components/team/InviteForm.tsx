@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { Copy, CheckCircle, PaperPlaneTilt } from "@phosphor-icons/react";
 import { teamApi } from "@/lib/api";
 import { apiErrorMessage } from "@/lib/accounting-format";
-import { followBillingUrl, plansApi, PLANS_PATH, usd } from "@/lib/plans-api";
+import { plansApi, PLANS_PATH, usd } from "@/lib/plans-api";
 import type { Invite } from "@/types";
 import type { BillingStatus, SeatLevel } from "@/types/plans";
 import { buySeatThenInvite, SEAT_PENDING, seatOffer, seatProblem, type SeatProblem } from "@/components/team/invite-seats";
@@ -24,6 +24,8 @@ export default function InviteForm({ isOwner, onInvited }: { isOwner: boolean; o
   const [problem, setProblem] = useState<SeatProblem | null>(null);
   // A seat was bought here: never offer to buy another before a reload (the first may still be on its way).
   const [seatBought, setSeatBought] = useState(false);
+  /** Today's charge for the seat, to confirm. */
+  const [quote, setQuote] = useState<number | null>(null);
 
   useEffect(() => {
     plansApi.status().then(setPlan).catch(() => undefined);
@@ -42,6 +44,7 @@ export default function InviteForm({ isOwner, onInvited }: { isOwner: boolean; o
     setNotice("");
     setLink("");
     setProblem(null);
+    setQuote(null);
     setBusy(true);
     try {
       await send(value);
@@ -63,7 +66,7 @@ export default function InviteForm({ isOwner, onInvited }: { isOwner: boolean; o
     onInvited();
   }
 
-  /** Owner, no free seat: buy one (prorated), then send the invite once more. A new level opens a Polar checkout. */
+  /** Owner, no free seat: confirm the charge, buy one, then send the invite once more. */
   async function addSeatAndRetry() {
     if (busy || seatOffer(problem, buysSeats, seatBought, company) !== "add_seat" || !problem) return;
     const value = email.trim();
@@ -73,13 +76,13 @@ export default function InviteForm({ isOwner, onInvited }: { isOwner: boolean; o
     try {
       const { bought, outcome } = await buySeatThenInvite(
         problem.level ?? seatLevel,
-        (level) => plansApi.addSeats(level, 1),
+        (level) => plansApi.addSeats(level, 1, quote ?? undefined),
         () => (value ? send(value) : Promise.resolve()),
       );
       if (bought) setSeatBought(true);
-      if (outcome.kind === "checkout") {
-        if (!followBillingUrl(outcome.url)) setError("Billing is unavailable right now");
-      } else if (outcome.kind === "sent") {
+      setQuote(outcome.kind === "confirm" ? outcome.charge_cents : null);
+      if (outcome.kind === "confirm") return;
+      if (outcome.kind === "sent") {
         setProblem(null);
       } else if (outcome.kind === "pending") {
         setProblem(null);
@@ -168,7 +171,7 @@ export default function InviteForm({ isOwner, onInvited }: { isOwner: boolean; o
               onClick={addSeatAndRetry}
               className="rounded-lg border border-[var(--border)] px-2.5 py-1 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-60"
             >
-              Add a seat{problem.price_month_cents != null ? <> (<span className="aa-amount">{usd(problem.price_month_cents, "month")}</span>, prorated)</> : " (prorated)"}
+              {quote === null ? "Add a seat" : <>Pay <span className="aa-amount">{usd(quote)}</span> now and add a seat</>}
             </button>
           )}
         </div>

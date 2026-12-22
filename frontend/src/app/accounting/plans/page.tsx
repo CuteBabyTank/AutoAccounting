@@ -14,9 +14,11 @@ const BEFORE_KEY = "aa:plans:before";
 const POLL_MS = 2000;
 const POLL_FOR_MS = 30_000;
 
+const KIND: Record<SeatLevel, string> = { pro: "Pro", max: "Max" };
+
 type PaidPlan = "pro" | "max" | "company";
 /** An upgrade as it was asked for, with the charge to confirm. */
-type Upgrade = { plan: PaidPlan; interval: Interval; seats?: { pro: number; max: number }; quote?: UpgradeQuote };
+type Upgrade = { plan: PaidPlan; interval: Interval; level?: SeatLevel; seats?: { pro: number; max: number }; quote?: UpgradeQuote };
 
 function snapshot(s: BillingStatus, pool: number): string {
   return JSON.stringify([s.plan_key, s.status, s.seats, s.interval, s.period_end, s.cancel_at_period_end, s.scheduled ?? null, pool]);
@@ -44,6 +46,10 @@ export default function PlansPage() {
   const owner = ownsSpace(user);
   const [status, setStatus] = useState<BillingStatus | null>(null);
   const [upgrade, setUpgrade] = useState<Upgrade | null>(null);
+  /** A seat to add, with its charge to confirm. */
+  const [seatQuote, setSeatQuote] = useState<{ level: SeatLevel; charge_cents: number } | null>(null);
+  /** The kind of seat picked on the Company card by a firm already on Company (none = the one it has). */
+  const [kind, setKind] = useState<SeatLevel | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [updating, setUpdating] = useState<"polling" | "slow" | null>(null);
@@ -146,12 +152,13 @@ export default function PlansPage() {
     }, "Couldn't start the checkout");
 
   /** Change the plan. An upgrade first comes back with today's charge, shown for the owner to confirm. */
-  const change = (plan: PaidPlan, asked?: Upgrade, interval: Interval = period) =>
+  const change = (plan: PaidPlan, asked?: Upgrade, interval: Interval = period, level?: SeatLevel) =>
     run(async () => {
-      const wanted = asked ?? { plan, interval, seats: plan === "company" && status?.plan_key !== "company" ? seats : undefined };
+      const wanted: Upgrade = asked ?? { plan, interval, level, seats: plan === "company" && status?.plan_key !== "company" ? seats : undefined };
       const before = (await current()).seen;
       setUpgrade(null);
-      const answer = await plansApi.change(wanted.plan, wanted.interval, wanted.seats, asked?.quote?.charge_cents);
+      setSeatQuote(null);
+      const answer = await plansApi.change(wanted.plan, wanted.interval, wanted.seats, asked?.quote?.charge_cents, wanted.level);
       if (answer.confirm) {
         setUpgrade({ ...wanted, quote: answer.confirm });
         return;
@@ -168,10 +175,14 @@ export default function PlansPage() {
       pollUntilChanged(before);
     }, "Couldn't change the plan");
 
-  const addSeat = (level: SeatLevel) =>
+  /** Add a seat: first asks for today's charge, then takes the confirmed one. */
+  const addSeat = (level: SeatLevel, charge?: number) =>
     run(async () => {
-      await plansApi.addSeats(level, 1);
-      await load();
+      setUpgrade(null);
+      setSeatQuote(null);
+      const answer = await plansApi.addSeats(level, 1, charge);
+      if (answer.confirm) setSeatQuote({ level, charge_cents: answer.confirm.charge_cents });
+      else await load();
     }, "Couldn't add a seat");
 
   const pack = () => run(async () => goPay(await plansApi.pack()), "Couldn't start the checkout");
@@ -191,6 +202,11 @@ export default function PlansPage() {
   const configured = !!status?.billing_configured;
   const oldPlan = (status?.orphans ?? 0) > 0;
   const scheduled = live ? status?.scheduled : null;
+  /** The kind of seat a Company firm has. */
+  const seatLevel: SeatLevel | null = live && status?.plan_key === "company" ? ((status.seats.max ?? 0) > 0 ? "max" : "pro") : null;
+  /** What a change leads to, in words. */
+  const target = (plan: PaidPlan, interval: Interval, level?: SeatLevel) =>
+    !level ? price(plan)?.name : level !== seatLevel ? `${KIND[level]} seats` : `${interval === "year" ? "yearly" : "monthly"} billing`;
   const changesAt = status ? pendingChangeAt(status) : null;
 
   return (
@@ -247,7 +263,7 @@ export default function PlansPage() {
                 {status.state === "trial" && status.trial_ends_at && <p>Trial ends {manilaDate(status.trial_ends_at)}</p>}
                 {scheduled && (
                   <p>
-                    Changes to {scheduled.plan_name}
+                    Changes to {scheduled.level ? `${KIND[scheduled.level]} seats` : scheduled.plan_name}
                     {scheduled.at ? ` on ${manilaDate(scheduled.at)}` : " on your next billing date"} · billed {scheduled.interval === "year" ? "yearly" : "monthly"} from then
                   </p>
                 )}
@@ -265,7 +281,7 @@ export default function PlansPage() {
               <div className="mt-4 flex flex-wrap gap-2">
                 {scheduled && (
                   <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={() => change(status.plan_key as PaidPlan, undefined, status.interval ?? "month")}>
-                    Keep {status.plan_name}
+                    Keep {status.plan_key === "company" && seatLevel ? `${KIND[seatLevel]} seats${scheduled.level === seatLevel ? `, billed ${status.interval === "year" ? "yearly" : "monthly"}` : ""}` : status.plan_name}
                   </button>
                 )}
                 {live &&
@@ -283,6 +299,25 @@ export default function PlansPage() {
                 {live && (
                   <button type="button" className={BTN} disabled={busy} onClick={manage}>Manage billing</button>
                 )}
+              </div>
+            )}
+            {seatQuote && (
+              <div role="status" className="mt-3 rounded-lg border border-[var(--accent)] p-3 text-sm text-[var(--text-secondary)]">
+                <p className="text-[var(--text-primary)]">
+                  Add 1 {KIND[seatQuote.level]} seat and pay <span className="aa-amount font-semibold">{usd(seatQuote.charge_cents)}</span> now?
+                </p>
+                <p className="mt-1">
+                  That covers the days left until {status.period_end ? manilaDate(status.period_end) : "your next billing date"}. After that the seat is{" "}
+                  <span className="aa-amount">{seatPrice(seatQuote.level)}</span> on your normal bill.
+                </p>
+                <div className="mt-3 flex gap-2">
+                  <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={() => addSeat(seatQuote.level, seatQuote.charge_cents)}>
+                    Pay and add seat
+                  </button>
+                  <button type="button" className={BTN} disabled={busy} onClick={() => setSeatQuote(null)}>
+                    Not now
+                  </button>
+                </div>
               </div>
             )}
             {owner && !configured && <p className="mt-4 text-sm text-[var(--text-secondary)]">{NOT_SET_UP}</p>}
@@ -317,7 +352,7 @@ export default function PlansPage() {
             {upgrade?.quote && (
               <div role="status" className="mb-3 rounded-xl border border-[var(--accent)] bg-[var(--bg-secondary)] p-4 text-sm text-[var(--text-secondary)]">
                 <p className="text-[var(--text-primary)]">
-                  Switch to {price(upgrade.plan)?.name} and pay <span className="aa-amount font-semibold">{usd(upgrade.quote.charge_cents)}</span> now?
+                  Switch to {target(upgrade.plan, upgrade.interval, upgrade.level)} and pay <span className="aa-amount font-semibold">{usd(upgrade.quote.charge_cents)}</span> now?
                 </p>
                 <p className="mt-1">
                   {upgrade.quote.credit_cents > 0 && (
@@ -325,7 +360,6 @@ export default function PlansPage() {
                       <span className="aa-amount">{usd(upgrade.quote.credit_cents)}</span> is off for the unused days on your current plan.{" "}
                     </>
                   )}
-                  {status.plan_key === "company" && "Seats you added since your last bill are charged with it. "}
                   We charge your saved card. After that it renews automatically every {upgrade.interval} from today.
                 </p>
                 <div className="mt-3 flex gap-2">
@@ -342,19 +376,24 @@ export default function PlansPage() {
               {(["pro", "max", "company"] as const).map((key) => {
                 const p = price(key);
                 if (!p) return null;
-                const current = live && status.plan_key === key && status.interval === period;
+                const wanted = key === "company" && seatLevel ? (kind ?? seatLevel) : undefined;
+                const same = (s: { plan_key: string | null; interval: Interval | null; level?: SeatLevel | null }) =>
+                  s.plan_key === key && s.interval === period && (!wanted || s.level === wanted);
+                const current = live && same({ ...status, level: seatLevel });
                 return (
                   <PlanCard
                     key={key}
                     plan={p}
                     interval={period}
-                    note={current ? "Your plan" : scheduled?.plan_key === key && scheduled.interval === period ? "Starts on your next billing date" : null}
+                    note={current ? "Your plan" : scheduled && same(scheduled) ? "Starts on your next billing date" : null}
                     current={current}
                     seats={key === "company" && !(live && status.plan_key === "company") ? seats : null}
                     onSeats={setSeats}
-                    action={live ? `Switch to ${p.name}` : key === "company" ? "Choose Company" : `Choose ${p.name}`}
+                    kind={wanted ?? null}
+                    onKind={setKind}
+                    action={live ? `Switch to ${target(key, period, wanted)}` : key === "company" ? "Choose Company" : `Choose ${p.name}`}
                     disabled={busy}
-                    onChoose={() => (live ? change(key) : checkout(key))}
+                    onChoose={() => (live ? change(key, undefined, period, wanted) : checkout(key))}
                   />
                 );
               })}
@@ -373,6 +412,8 @@ function PlanCard({
   note,
   seats,
   onSeats,
+  kind,
+  onKind,
   action,
   disabled,
   onChoose,
@@ -384,6 +425,9 @@ function PlanCard({
   note: string | null;
   seats: { pro: number; max: number } | null;
   onSeats: (s: { pro: number; max: number }) => void;
+  /** On Company already: only the kind of seat to change to. */
+  kind: SeatLevel | null;
+  onKind: (level: SeatLevel) => void;
   action: string;
   disabled: boolean;
   onChoose: () => void;
@@ -432,6 +476,12 @@ function PlanCard({
             <option value="max">Max seats</option>
           </select>
         </div>
+      )}
+      {kind && (
+        <select value={kind} onChange={(e) => onKind(e.target.value as SeatLevel)} className={`${INPUT} mt-3 w-fit text-sm`} aria-label="Kind of seat">
+          <option value="pro">Pro seats</option>
+          <option value="max">Max seats</option>
+        </select>
       )}
       <div className="mt-auto pt-4">
         {note ? (

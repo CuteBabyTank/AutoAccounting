@@ -35,12 +35,24 @@ class SeatsUnpaid(Exception):
         self.credit = credit
 
 
-def is_upgrade(plan: str, interval: str | None, new_plan: str, new_interval: str) -> bool:
-    """A higher plan, or from monthly to yearly on the same kind of plan (more is due, so it is paid today and the
-    next credit rests on money already collected)."""
+def is_upgrade(plan: str, interval: str | None, new_plan: str, new_interval: str, level: str | None = None,
+               new_level: str | None = None) -> bool:
+    """A higher plan, Company from Pro to Max seats, or from monthly to yearly on the same kind of plan (more is due,
+    so it is paid today and the next credit rests on money already collected)."""
     if (plan == "company") == (new_plan == "company") and interval == "month" and new_interval == "year":
         return True
+    if plan == new_plan:
+        return RANK.get(new_level or "", 0) > RANK.get(level or "", 0)
     return RANK.get(new_plan, 0) > RANK.get(plan, 0)
+
+
+def rest_of_period(fresh: dict, cents: int, now: datetime) -> int:
+    """`cents` a period, for the part of the current one still ahead (what Polar charges for a seat added now)."""
+    start, end = parse_time(fresh.get("current_period_start")), parse_time(fresh.get("current_period_end"))
+    if start is None or end is None or end <= start:
+        return cents
+    left = min(max((end - now).total_seconds(), 0), (end - start).total_seconds())
+    return round(cents * left / (end - start).total_seconds())
 
 
 def paid_value(fresh: dict) -> int:
@@ -90,7 +102,7 @@ async def run(c: PolarClient, fresh: dict, product_id: str, unit_cents: int, sea
     try:
         await c.upgrade_product(sub_id, product_id, first_id)
     except PolarUnavailable as e:
-        if not await _went_through(c, sub_id, e, "product_id", product_id):
+        if not await went_through(c, sub_id, e, "product_id", product_id):
             if cancelling:
                 await _quietly(c.cancel_at_period_end(sub_id, True), "recancel", sub_id)
             raise
@@ -103,7 +115,7 @@ async def run(c: PolarClient, fresh: dict, product_id: str, unit_cents: int, sea
             try:
                 await c.reset_seats(sub_id, seats)
             except PolarUnavailable as e:
-                if not await _went_through(c, sub_id, e, "seats", seats):
+                if not await went_through(c, sub_id, e, "seats", seats):
                     refused = isinstance(e, PolarRejected)
                     raise _unpaid(sub_id, seats, credit - first if refused else None) from e
     finally:
@@ -116,7 +128,7 @@ def _unpaid(sub_id: str, seats: int, credit: int | None) -> SeatsUnpaid:
     return SeatsUnpaid(credit)
 
 
-async def _went_through(c: PolarClient, sub_id: str, error: PolarUnavailable, field: str, wanted) -> bool:
+async def went_through(c: PolarClient, sub_id: str, error: PolarUnavailable, field: str, wanted) -> bool:
     """After a charge that failed without a refusal (a timeout, a 5xx): whether Polar made the change anyway."""
     if isinstance(error, PolarRejected):
         return False

@@ -55,6 +55,13 @@ def test_what_counts_as_an_upgrade(a, b, up):
     assert upgrade.is_upgrade(*a, *b) is up
 
 
+@pytest.mark.parametrize("interval, level, new_interval, new_level, up", [
+    ("month", "pro", "month", "max", True), ("year", "pro", "month", "max", True), ("month", "max", "year", "pro", True),
+    ("month", "max", "month", "pro", False), ("year", "max", "year", "pro", False), ("year", "max", "month", "max", False)])
+def test_what_counts_as_an_upgrade_of_seats(interval, level, new_interval, new_level, up):
+    assert upgrade.is_upgrade("company", interval, "company", new_interval, level, new_level) is up
+
+
 class Polar:
     """`fail` = {n: status}: the n-th PATCH (from 1) answers that status."""
 
@@ -174,6 +181,39 @@ async def test_company_to_yearly_is_confirmed_and_paid_in_one_charge(monkeypatch
     assert quote["charge_cents"] in (62700, 62701) and out == {"ok": True}  # 3 x $220 less half of 3 x $22
     assert polar.patches == [{"product_id": "prod_cp_y", "proration_behavior": "reset", "discount_id": "disc_1"},
                              {"discount_id": None}]
+
+
+async def test_pro_seats_to_max_seats_are_paid_today_and_back_waits(monkeypatch, firm):
+    polar = Polar(monkeypatch, running(6600) | {"seats": 3, "product_id": "prod_cp_m"})
+    kw = {"plan": "company", "interval": "month"}
+    quote, out = await confirmed(firm("company", ids={"pro": "s1"}), **kw, level="max")
+    assert quote["charge_cents"] in (23700, 23701) and out == {"ok": True}  # 3 x $90 less half of 3 x $22
+    assert polar.patches[0]["product_id"] == "prod_cm_m"
+    polar = Polar(monkeypatch, running(27000) | {"seats": 3, "product_id": "prod_cm_m"})
+    u = firm("company", ids={"max": "s1"})
+    assert await billing.change_plan(billing.ChangeIn(**kw, level="pro"), user=u, db=db()) == {"ok": True}
+    assert polar.patches == [{"product_id": "prod_cp_m", "proration_behavior": "next_period"}]
+    assert await billing.change_plan(billing.ChangeIn(**kw, level="max"), user=u, db=db()) == {"ok": True}
+    assert len(polar.patches) == 1  # what it has already
+
+
+async def test_nothing_changes_while_a_renewal_is_unpaid(monkeypatch, firm):
+    """Polar drops the renewal's charge when the plan changes first, and the credit would be for money never paid."""
+    sub = running(2500, left=30)
+    u = firm("pro")
+    row = await billing._subscription(None, None)
+    ended = {"period_start": "2026-01-01T00:00:00Z", "period_end": sub["current_period_start"]}
+    waiting = {"period_start": sub["current_period_start"], "period_end": sub["current_period_end"],
+               "unpaid_since": sub["current_period_start"]}
+    for entry in (waiting, ended):  # known from the event, or renewed before it arrived
+        polar = Polar(monkeypatch, sub)
+        row.polar_state = {"personal": {"id": "s1", **entry}}
+        for plan, interval in (("max", "month"), ("max", "year")):
+            with pytest.raises(HTTPException) as e:
+                await billing.change_plan(billing.ChangeIn(plan=plan, interval=interval), user=u, db=db())
+            assert e.value.status_code == 409 and e.value.detail["code"] == "renewing" and not polar.patches
+    row.polar_state = {"personal": {"id": "s1", **waiting, "unpaid_since": None}}
+    assert "confirm" in await billing.change_plan(billing.ChangeIn(plan="max", interval="month"), user=u, db=db())
 
 
 async def test_company_seats_that_fail_to_charge_are_reported(monkeypatch, firm):

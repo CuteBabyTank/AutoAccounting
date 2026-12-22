@@ -52,6 +52,7 @@ SUBSCRIPTION_EVENTS = frozenset({
 PERIOD_ORDERS = frozenset({"subscription_create", "subscription_cycle"})
 UPGRADE_SLACK = timedelta(seconds=1)  # an upgrade's charge starts the period it pays for
 ORDER_SLACK = timedelta(days=1)  # an order may be created a little before the period it pays for starts
+RENEWAL_WAIT = timedelta(days=1)  # how long a renewal's payment may take before changes are allowed anyway
 LEVELS = ("pro", "max")
 FOLLOWED_KEYS = ("personal", *LEVELS)
 ORPHANS = "orphans"  # polar_state key: dropped / superseded Polar subscriptions not yet seen cancelled
@@ -236,8 +237,29 @@ def _entry(sub_id: str, fresh: dict, product: Product, status: str, modified: da
         "period_end": end.isoformat() if end else None,
         "cancel_at_period_end": bool(fresh.get("cancel_at_period_end")),
         "created_at": previous.get("created_at") or created.isoformat(), "modified_at": modified.isoformat(),
-        "anchor": bool(previous.get("anchor")), "next": scheduled(fresh),
+        "anchor": bool(previous.get("anchor")), "next": scheduled(fresh), "unpaid_since": _unpaid_since(previous, start),
     }
+
+
+def _unpaid_since(previous: dict, start: datetime | None) -> str | None:
+    """When the period began by a renewal whose payment we haven't seen (`order.paid` clears it)."""
+    if start is None or not previous.get("period_start"):
+        return None
+    if start == _when(previous, "period_start"):
+        return previous.get("unpaid_since")
+    return start.isoformat() if start >= _when(previous, "period_end") else None
+
+
+def renewing(entry: dict, fresh: dict, now: datetime) -> bool:
+    """Whether the current period is a renewal Polar hasn't charged yet. It does so about 15 minutes after the
+    period starts (sandbox, 2026-12-23), and a change made before then drops that charge: an upgrade would credit
+    money never paid. Given up after a day, so a lost event can't block the firm for good (a failed payment makes
+    the subscription past due, which earns no credit)."""
+    since = parse_time(entry.get("unpaid_since"))
+    start = parse_time(fresh.get("current_period_start"))
+    if start is not None and entry.get("period_end") and start >= _when(entry, "period_end"):
+        since = start  # renewed a moment ago: the event isn't here yet
+    return since is not None and now < since + RENEWAL_WAIT
 
 
 def scheduled(fresh: dict) -> dict | None:
@@ -445,7 +467,9 @@ async def _order_paid(db: AsyncSession, event: dict, now: datetime) -> str:
         # error (Platform admin → Plans "Billing events with errors") so paid pages aren't lost unseen.
         raise Unapplied("unknown_product")
     if product.key != "pack":
-        return "ignored"  # subscription renewals are orders too
+        if order.get("billing_reason") == "subscription_cycle":
+            return await _renewal_paid(db, order)
+        return "ignored"
     order_id = order.get("id")
     if not isinstance(order_id, str) or not order_id or len(order_id) > 100:
         raise Unapplied("bad_event")
@@ -470,6 +494,22 @@ async def _order_paid(db: AsyncSession, event: dict, now: datetime) -> str:
                  always=True)
     await db.flush()
     logger.info("polar.page_pack firm=%s order=%s pages=%d", owner.id, order_id, pages)
+    return "applied"
+
+
+async def _renewal_paid(db: AsyncSession, order: dict) -> str:
+    """The renewal is paid: the plan may be changed again (`renewing`)."""
+    owner = await _firm_owner(db, (order.get("customer") or {}).get("external_id"))
+    await _bind_and_lock(db, owner)
+    row = await _subscription_row(db, owner.id)
+    state = followed(row.polar_state) if row is not None else {}
+    entry = next((v for v in state.values() if v.get("id") == order.get("subscription_id")), None)
+    if entry is None or not entry.get("unpaid_since"):
+        return "ignored"
+    entry["unpaid_since"] = None
+    row.polar_state = with_orphans(state, orphan_ids(row.polar_state))
+    await db.flush()
+    logger.info("polar.renewal_paid firm=%s subscription=%s", owner.id, entry["id"])
     return "applied"
 
 

@@ -30,27 +30,27 @@ export function seatOffer(problem: SeatProblem | null, owner: boolean, seatBough
 
 export type SeatOutcome =
   | { kind: "sent" }
-  | { kind: "checkout"; url: string }
+  | { kind: "confirm"; charge_cents: number }
   | { kind: "pending" }
   | { kind: "problem"; problem: SeatProblem }
   | { kind: "error"; error: unknown };
 
-/** Buy one seat at `level`, then send the invite once more. A level with no subscription answers a Polar checkout
- * URL (nothing bought yet). The seat is bought once the seat call succeeds, whatever the retry says; a retry still
+/** Buy one seat at `level`, then send the invite once more. The first call only answers today's charge to
+ * confirm (nothing bought yet). The seat is bought once the seat call succeeds, whatever the retry says; a retry still
  * refused `no_seat` means the seat isn't visible yet (`pending`). */
 export async function buySeatThenInvite(
   level: SeatLevel,
-  buySeat: (level: SeatLevel) => Promise<{ url?: string }>,
+  buySeat: (level: SeatLevel) => Promise<{ confirm?: { charge_cents: number } }>,
   invite: () => Promise<void>,
 ): Promise<{ bought: boolean; outcome: SeatOutcome }> {
-  let answer: { url?: string };
+  let answer: { confirm?: { charge_cents: number } };
   try {
     answer = await buySeat(level);
   } catch (error) {
     const problem = seatProblem(error);
     return { bought: false, outcome: problem ? { kind: "problem", problem } : { kind: "error", error } };
   }
-  if (answer.url) return { bought: false, outcome: { kind: "checkout", url: answer.url } };
+  if (answer.confirm) return { bought: false, outcome: { kind: "confirm", charge_cents: answer.confirm.charge_cents } };
   try {
     await invite();
     return { bought: true, outcome: { kind: "sent" } };

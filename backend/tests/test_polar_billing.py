@@ -2,7 +2,7 @@
 
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -59,7 +59,9 @@ class Polar:
 
 @pytest.fixture
 def catalogue(monkeypatch):
-    monkeypatch.setattr(billing, "_plans", AsyncMock(return_value={p.key: p for p in plans()}))
+    found = {p.key: p for p in plans()}
+    found["company"].seat_levels = {"pro": {"price_month_cents": 2200}, "max": {"price_month_cents": 9000}}
+    monkeypatch.setattr(billing, "_plans", AsyncMock(return_value=found))
     monkeypatch.setattr(settings, "frontend_url", "https://app.example.test,http://localhost:3001")
 
 
@@ -208,7 +210,7 @@ async def test_seat_remove_below_occupied_is_409(monkeypatch, catalogue):
     assert [r[0] for r in polar.requests] == ["GET"]  # nothing changed at Polar
 
 
-async def test_seat_add_updates_the_level_subscription_prorated(monkeypatch, catalogue):
+async def test_a_seat_is_charged_now_once_confirmed(monkeypatch, catalogue):
     polar = Polar(body={"id": "sub_p", "seats": 3})
     polar.install(monkeypatch)
     u = owner()
@@ -217,9 +219,15 @@ async def test_seat_add_updates_the_level_subscription_prorated(monkeypatch, cat
     row.polar_state = {"pro": {"id": "sub_p", "seats": 3}}
     monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=row))
     session = db()
-    assert await billing.change_seats(billing.SeatsIn(level="pro", add=1), user=u, db=session) == \
+    now = datetime.now(timezone.utc)
+    polar.body |= {"current_period_start": (now - timedelta(days=15)).isoformat(),
+                   "current_period_end": (now + timedelta(days=15)).isoformat()}
+    quote = await billing.change_seats(billing.SeatsIn(level="pro", add=1), user=u, db=session)
+    assert quote == {"confirm": {"charge_cents": 1100}}  # half of the month left
+    assert {m for m, _, _ in polar.requests} == {"GET"} and row.seats == {"pro": 3}
+    assert await billing.change_seats(billing.SeatsIn(level="pro", add=1, charge_cents=1100), user=u, db=session) == \
         {"level": "pro", "seats": 4}
-    assert polar.requests[-1] == ("PATCH", "/v1/subscriptions/sub_p", {"seats": 4, "proration_behavior": "prorate"})
+    assert polar.requests[-1] == ("PATCH", "/v1/subscriptions/sub_p", {"seats": 4, "proration_behavior": "invoice"})
     session.commit.assert_awaited()
     # Written at once (the webhook confirms later), so the invite right after finds the new seat.
     assert row.seats == {"pro": 4} and row.polar_state["pro"]["seats"] == 4
@@ -284,19 +292,19 @@ async def test_a_downgrade_waits_for_the_billing_date_and_can_be_dropped(monkeyp
     u = owner()
     row = on_max(monkeypatch, u)
     assert await billing.change_plan(billing.ChangeIn(plan="pro", interval="month"), user=u, db=db()) == {"ok": True}
-    assert polar.requests == [("PATCH", "/v1/subscriptions/s1",
-                               {"product_id": "prod_pro_m", "proration_behavior": "next_period"})]
+    assert polar.requests[1:] == [("PATCH", "/v1/subscriptions/s1",
+                                   {"product_id": "prod_pro_m", "proration_behavior": "next_period"})]
     found = await billing._plans(None)
     assert row.plan_key == "max"  # until then
     assert billing._scheduled(row, found) == {"plan_key": "pro", "plan_name": found["pro"].name, "interval": "month",
-                                              "at": at}
+                                              "at": at, "level": None}
     row.cancel_at_period_end = True  # cancelled in the portal meanwhile: the plan ends instead
     assert billing._scheduled(row, found) is None
     row.cancel_at_period_end = False
     assert await billing.change_plan(billing.ChangeIn(plan="max", interval="month"), user=u, db=db()) == {"ok": True}
-    assert polar.requests[1][2] == {"pending_update": None} and billing._scheduled(row, found) is None
+    assert polar.requests[2][2] == {"pending_update": None} and billing._scheduled(row, found) is None
     await billing.change_plan(billing.ChangeIn(plan="max", interval="month"), user=u, db=db())
-    assert len(polar.requests) == 2  # nothing left to drop
+    assert len(polar.requests) == 3  # nothing left to drop
 
 
 async def test_a_downgrade_never_restarts_a_cancelled_plan(monkeypatch, catalogue):
@@ -306,7 +314,8 @@ async def test_a_downgrade_never_restarts_a_cancelled_plan(monkeypatch, catalogu
     on_max(monkeypatch, u, cancel_at_period_end=True)
     with pytest.raises(HTTPException) as e:
         await billing.change_plan(billing.ChangeIn(plan="pro", interval="month"), user=u, db=db())
-    assert e.value.status_code == 409 and e.value.detail["code"] == "cancelling" and polar.requests == []
+    assert e.value.status_code == 409 and e.value.detail["code"] == "cancelling"
+    assert [m for m, _, _ in polar.requests] == ["GET"]
 
 
 async def test_dropping_a_change_polar_no_longer_has_is_fine():
@@ -412,7 +421,6 @@ async def test_checkout_while_a_cancelled_plan_still_runs_is_409(monkeypatch, ca
     Polar().install(monkeypatch)
     u = owner()
     people(monkeypatch, u.id)
-    from datetime import timedelta
     row = sub_row(enterprise_id=u.id, plan_key="pro", status="canceled", polar_subscription_ids={"personal": "s"},
                   current_period_end=datetime.now(timezone.utc) + timedelta(days=days_left))
     monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=row))
@@ -439,3 +447,17 @@ async def test_seat_changes_lock_the_owner_row_first(monkeypatch, catalogue):
     monkeypatch.setattr(billing, "_subscription", sub)
     await billing.change_seats(billing.SeatsIn(level="pro", add=1), user=u, db=session)
     assert "FOR UPDATE" in order[0] and "users" in order[0] and order[1] == "subscription"
+
+
+async def test_a_declined_seat_adds_nothing(monkeypatch, catalogue):
+    def answer(request):
+        return httpx.Response(200 if request.method == "GET" else 402, json={"id": "sub_p", "seats": 3})
+    monkeypatch.setattr(polar_client, "configured", lambda: True)
+    monkeypatch.setattr(polar_client, "get_client",
+                        lambda: PolarClient("tok", "sandbox", transport=httpx.MockTransport(answer)))
+    u = owner()
+    row = company_row(u.id)
+    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=row))
+    with pytest.raises(HTTPException) as e:
+        await billing.change_seats(billing.SeatsIn(level="pro", add=1, charge_cents=2200), user=u, db=db())
+    assert e.value.status_code == 409 and e.value.detail["code"] == "payment_failed" and row.seats == {"pro": 3}

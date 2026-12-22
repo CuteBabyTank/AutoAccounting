@@ -36,7 +36,7 @@ export interface BillingStatus {
   below_min_seats?: boolean;
   min_seats?: number | null;
   /** Owner only: a downgrade waiting for the next billing date. */
-  scheduled?: { plan_key: string; plan_name: string; interval: Interval; at: string | null } | null;
+  scheduled?: { plan_key: string; plan_name: string; interval: Interval; at: string | null; level?: SeatLevel | null } | null;
   /** Owner only. */
   prices?: PlanPrice[];
 }

@@ -192,12 +192,14 @@ class SeatsIn(BaseModel):
     level: Literal["pro", "max"]
     add: int | None = Field(None, ge=1, le=1000)
     remove: int | None = Field(None, ge=1, le=1000)
+    charge_cents: int | None = Field(None, ge=0)  # adding: today's charge as the owner confirmed it
 
 
 class ChangeIn(BaseModel):
     plan: Literal["pro", "max", "company"]
     interval: Literal["month", "year"]
     seats: SeatCounts | None = None  # moving up to Company
+    level: Literal["pro", "max"] | None = None  # on Company: the kind of seat to have (none = as it is)
     charge_cents: int | None = Field(None, ge=0)  # an upgrade: today's charge as the owner confirmed it
 
 
@@ -247,7 +249,9 @@ async def checkout(body: CheckoutIn, user: User = Depends(get_current_user), db:
 
 @router.post("/seats")
 async def change_seats(body: SeatsIn, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    """Add or remove Company seats of the level the firm has (409 `one_level` for the other one)."""
+    """Add or remove Company seats of the level the firm has (409 `one_level` for the other one). Added seats are
+    charged now for the days left: the first call answers `{confirm: {charge_cents}}` and charges nothing until the
+    owner sends that `charge_cents` back."""
     firm = _owner_firm(user)
     if (body.add is None) == (body.remove is None):
         raise _invalid("add_or_remove", "Add or remove seats, one at a time.")
@@ -263,16 +267,29 @@ async def change_seats(body: SeatsIn, user: User = Depends(get_current_user), db
         if body.add is not None:
             if not sub_id:
                 raise _conflict("one_level", "Your firm has one kind of seat. Add more of the same kind.")
-            current = _seat_count(await c.get_subscription(sub_id))
-            seats = current + body.add
-            await c.update_seats(sub_id, seats)
+            fresh = await _changeable(c, row, sub_id)
+            if fresh.get("cancel_at_period_end"):
+                raise _conflict("cancelling", "Your plan is set to end. Resume it in Manage billing first.")
+            seats = _seat_count(fresh) + body.add
+            unit = ((plans["company"].seat_levels or {}).get(body.level) or {}).get(f"price_{row.interval}_cents")
+            if not unit:
+                raise HTTPException(503, NOT_SET_UP)
+            charge = polar_upgrade.rest_of_period(fresh, unit * body.add, datetime.now(timezone.utc))
+            if body.charge_cents is None or charge - body.charge_cents > CONFIRM_DRIFT_CENTS:
+                return {"confirm": {"charge_cents": charge}}
+            try:  # cards refuse near-zero charges: those go on the next bill
+                await c.update_seats(sub_id, seats, charge_now=charge >= polar_upgrade.MIN_CHARGE_CENTS)
+            except PolarUnavailable as e:
+                if isinstance(e, PolarRejected) and e.status == 402:
+                    raise _declined() from None
+                if not await polar_upgrade.went_through(c, sub_id, e, "seats", seats):
+                    raise
             _record_seats(row, body.level, seats)
             action = "seats_add"
         else:
             if not sub_id:
                 raise _conflict("no_seats", f"There are no {body.level.capitalize()} seats to remove.")
-            current = _seat_count(await c.get_subscription(sub_id))
-            seats = current - body.remove
+            seats = _seat_count(await _changeable(c, row, sub_id)) - body.remove
             levels = await allowance.seat_levels(db, firm)
             only = set(row.seats or {}) == {body.level}  # then everyone sits on it (`compute.only_level`)
             occupied = sum(1 for lvl in levels.values() if only or (lvl or "pro") == body.level)
@@ -295,6 +312,21 @@ async def change_seats(body: SeatsIn, user: User = Depends(get_current_user), db
     await db.commit()
     billing_log.info("polar.seats firm=%s level=%s seats=%d", firm, body.level, seats)
     return {"level": body.level, "seats": seats}
+
+
+async def _changeable(c: polar_client.PolarClient, row: AASubscription, sub_id: str) -> dict:
+    """Polar's state of the subscription; 409 while its renewal isn't paid yet (`apply.renewing`)."""
+    fresh = await c.get_subscription(sub_id)
+    entry = next((v for v in polar_apply.followed(row.polar_state).values() if v.get("id") == sub_id), {})
+    if polar_apply.renewing(entry, fresh, datetime.now(timezone.utc)):
+        raise _conflict("renewing", "Your plan just renewed and the payment is still going through. Try again in "
+                        "about 20 minutes.")
+    return fresh
+
+
+def _declined() -> HTTPException:
+    return _conflict("payment_failed", "Your card was declined, so your plan hasn't changed. In Manage billing, "
+                     "add a new card and delete the old one, then try again.")
 
 
 def _record_seats(row: AASubscription, level: str, seats: int) -> None:
@@ -329,7 +361,9 @@ async def change_plan(body: ChangeIn, user: User = Depends(get_current_user), db
     if row is None or not ids or row.status not in ("active", "past_due", "canceled"):
         raise _conflict("no_subscription", "Choose a plan first.")
     current_company = row.plan_key == "company"
-    if row.plan_key == body.plan and row.interval == body.interval:
+    level = next((lvl for lvl in ("pro", "max") if ids.get(lvl)), None) if current_company else None
+    new_level = (body.level or level) if current_company else None
+    if row.plan_key == body.plan and row.interval == body.interval and level == new_level:
         return await _keep_plan(c, db, user, firm, row)
     if current_company and body.plan != "company":
         people = len(await allowance.seat_levels(db, firm))
@@ -341,23 +375,23 @@ async def change_plan(body: ChangeIn, user: User = Depends(get_current_user), db
     if not current_company and not ids.get("personal"):
         raise _conflict("no_subscription", "Choose a plan first.")
     try:
-        if polar_upgrade.is_upgrade(row.plan_key, row.interval, body.plan, body.interval):
-            return await _upgrade(c, db, user, firm, row, plans, body)
-        plan = plans.get(body.plan)
-        if current_company:
-            targets = [(ids[lvl], product_id(plan, body.interval, lvl)) for lvl in ("pro", "max") if ids.get(lvl)]
-        else:
-            targets = [(ids["personal"], product_id(plan, body.interval))]
+        if current_company and (level is None or len(ids) > 1):  # a firm with both kinds of seat (none sold now)
+            raise _conflict("two_levels", "Contact AutoAccounting to change this plan.")
+        sub_id = ids[level or "personal"]
+        fresh = await _changeable(c, row, sub_id)
+        if polar_upgrade.is_upgrade(row.plan_key, row.interval, body.plan, body.interval, level, new_level):
+            return await _upgrade(c, db, user, firm, row, plans, body, fresh, new_level)
         if row.cancel_at_period_end:  # Polar refuses, and a cancel shouldn't turn into renewals unasked
             raise _conflict("cancelling", "Your plan is set to end. Resume it in Manage billing first, or choose a "
                             "new plan when it ends.")
-        for sub_id, pid in targets:
-            _record_next(row, sub_id, polar_apply.scheduled(await c.schedule_product(sub_id, pid)))
+        pid = product_id(plans.get(body.plan), body.interval, new_level)
+        _record_next(row, sub_id, polar_apply.scheduled(await c.schedule_product(sub_id, pid)))
     except PolarUnavailable as e:
         raise _unavailable(e, firm, "change") from None
-    _audit(db, user, row, "change_request", {"plan_key": body.plan, "interval": body.interval})
+    _audit(db, user, row, "change_request", {"plan_key": body.plan, "interval": body.interval,
+                                             **({"level": new_level} if new_level else {})})
     await db.commit()
-    billing_log.info("polar.change firm=%s plan=%s interval=%s", firm, body.plan, body.interval)
+    billing_log.info("polar.change firm=%s plan=%s interval=%s level=%s", firm, body.plan, body.interval, new_level)
     return {"ok": True}
 
 
@@ -398,7 +432,8 @@ def _scheduled(row: AASubscription | None, plans: dict[str, Plan]) -> dict | Non
         product = products.get(str(change.get("product_id")))
         if product is not None:
             return {"plan_key": product.plan_key, "plan_name": plans[product.plan_key].name,
-                    "interval": product.interval, "at": change.get("at")}
+                    "interval": product.interval, "at": change.get("at"),
+                    "level": product.key if product.plan_key == "company" else None}
     return None
 
 
@@ -406,19 +441,15 @@ CONFIRM_DRIFT_CENTS = 100  # the credit shrinks by the second: past this the own
 
 
 async def _upgrade(c: polar_client.PolarClient, db: AsyncSession, user: User, firm: uuid.UUID, row: AASubscription,
-                   plans: dict[str, Plan], body: ChangeIn) -> dict:
-    """Quote or run an upgrade (`polar.upgrade`). The credit comes from Polar's own state of the current plan."""
+                   plans: dict[str, Plan], body: ChangeIn, fresh: dict, level: str | None) -> dict:
+    """Quote or run an upgrade (`polar.upgrade`). The credit comes from `fresh`, Polar's own state of the current
+    plan; `level` is the kind of seat wanted by a firm already on Company."""
     now = datetime.now(timezone.utc)
     plan = plans.get(body.plan)
     seats = 1  # charged after the first one (`upgrade.run`): only a move up to Company changes the seat count
-    sub_id = row.polar_subscription_ids.get("personal")
-    if row.plan_key == "company":  # monthly to yearly: the seats stay, so it is one charge for all of them
-        level = next((lvl for lvl in ("pro", "max") if row.polar_subscription_ids.get(lvl)), None)
-        if level is None or len(row.polar_subscription_ids) > 1:
-            raise _conflict("two_levels", "Contact AutoAccounting to move this plan to yearly billing.")
-        sub_id = row.polar_subscription_ids[level]
+    if row.plan_key == "company":  # the seats stay, so it is one charge for all of them
         pid = product_id(plan, body.interval, level)
-        unit = ((plan.seat_levels or {}).get(level) or {}).get(f"price_{body.interval}_cents")
+        unit = (((plan.seat_levels or {}).get(level) or {}).get(f"price_{body.interval}_cents") or 0) * _seat_count(fresh)
     elif body.plan == "company":
         people = len(await allowance.seat_levels(db, firm))
         pid, seats, level = _company_order(plan, body.interval, body.seats or SeatCounts(), people)
@@ -428,9 +459,6 @@ async def _upgrade(c: polar_client.PolarClient, db: AsyncSession, user: User, fi
         unit = getattr(plan, f"price_{body.interval}_cents")
     if not unit:
         raise HTTPException(503, NOT_SET_UP)
-    fresh = await c.get_subscription(sub_id)
-    if row.plan_key == "company":
-        unit *= _seat_count(fresh)
     if fresh.get("product_id") == pid:
         return {"ok": True}  # already upgraded; the webhook is on its way
     credit = polar_upgrade.unused_credit(fresh, now)
@@ -449,10 +477,9 @@ async def _upgrade(c: polar_client.PolarClient, db: AsyncSession, user: User, fi
         if e.status != 402:
             raise
         billing_log.info("polar.upgrade_declined firm=%s plan=%s", firm, body.plan)
-        raise _conflict("payment_failed", "Your card was declined, so your plan hasn't changed. In Manage billing, "
-                        "add a new card and delete the old one, then try again.") from None
+        raise _declined() from None
     _audit(db, user, row, "change_request", {"plan_key": body.plan, "interval": body.interval,
-                                             "charge_cents": charge, "credit_cents": credit, **unpaid})
+                                             **({"level": level} if level else {}), "charge_cents": charge, "credit_cents": credit, **unpaid})
     await db.commit()
     billing_log.info("polar.upgrade firm=%s plan=%s interval=%s seats=%d credit=%d seats_unpaid=%s", firm, body.plan,
                      body.interval, seats, credit, bool(unpaid))

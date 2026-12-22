@@ -47,10 +47,10 @@ describe("buySeatThenInvite", () => {
     expect(invite).toHaveBeenCalledTimes(1);
     expect(seatOffer(seatProblem(refusal(NO_SEAT)), true, out.bought, true)).toBeNull();
   });
-  it("a level with no subscription goes to checkout without retrying", async () => {
+  it("the first call only asks to confirm the charge", async () => {
     const invite = vi.fn();
-    const out = await buySeatThenInvite("max", vi.fn().mockResolvedValue({ url: "https://polar.test/c" }), invite);
-    expect(out).toEqual({ bought: false, outcome: { kind: "checkout", url: "https://polar.test/c" } });
+    const out = await buySeatThenInvite("max", vi.fn().mockResolvedValue({ confirm: { charge_cents: 1100 } }), invite);
+    expect(out).toEqual({ bought: false, outcome: { kind: "confirm", charge_cents: 1100 } });
     expect(invite).not.toHaveBeenCalled();
   });
   it("a failed seat call buys nothing", async () => {

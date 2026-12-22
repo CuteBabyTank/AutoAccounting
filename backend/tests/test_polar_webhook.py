@@ -346,6 +346,31 @@ def sub_event(etype="subscription.updated", sid="sub_1"):
     return {"type": etype, "timestamp": NOW.isoformat(), "data": {"id": sid}}
 
 
+async def test_a_renewal_is_unpaid_until_its_order(bound):
+    db = FakeDb(owner(), sub_row())
+    state = {"sub_1": polar_sub()}
+    client = mock_client(state)
+    await polar_apply.handle(db, sub_event(), client, NOW)
+    assert db.row.polar_state["personal"]["unpaid_since"] is None  # paid at checkout
+    later = NOW + timedelta(days=31)
+    state["sub_1"] = polar_sub(start=later, modified=later)
+    await polar_apply.handle(db, sub_event(), client, later)
+    state["sub_1"] = polar_sub(start=later, modified=later + timedelta(minutes=1))
+    await polar_apply.handle(db, sub_event(), client, later)  # another event in the same period keeps it
+    entry = db.row.polar_state["personal"]
+    assert entry["unpaid_since"] and polar_apply.renewing(entry, state["sub_1"], later + timedelta(minutes=5))
+    assert not polar_apply.renewing(entry, state["sub_1"], later + timedelta(days=2))  # a lost event isn't forever
+    paid = {"type": "order.paid", "data": {"id": "o1", "product_id": "prod_pro_m", "subscription_id": "sub_1",
+                                           "billing_reason": "subscription_cycle",
+                                           "customer": {"external_id": str(FIRM)}}}
+    assert await polar_apply.handle(db, paid, client, later) == "applied"
+    assert db.row.polar_state["personal"]["unpaid_since"] is None
+    restart = later + timedelta(days=3)
+    state["sub_1"] = polar_sub(product="prod_max_m", start=restart, modified=restart)
+    await polar_apply.handle(db, sub_event(), client, restart)  # an upgrade is charged on the spot
+    assert db.row.polar_state["personal"]["unpaid_since"] is None
+
+
 async def test_the_state_applied_is_the_one_after_the_lock(bound):
     """A Company upgrade pays one seat, then the rest, under the owner lock: an event read in between waits, and
     must not show the firm one seat (the page would offer to buy another)."""

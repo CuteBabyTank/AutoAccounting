@@ -386,6 +386,27 @@ async def test_the_owner_can_change_their_own_seat(monkeypatch, seat_db, audits)
     assert (await change(seat_db, firm, firm.id, "max")).seat_level == "max"
 
 
+async def test_with_one_kind_of_seat_there_is_nothing_to_choose(monkeypatch, seat_db, audits):
+    """Everyone sits on the firm's kind of seat, whatever level their membership holds."""
+    firm = owner_of(uuid.uuid4())
+    plan_is(monkeypatch, company(max=2), COMPANY)
+    row = held(firm.id)
+    membership_is(monkeypatch, row)
+    with pytest.raises(HTTPException) as e:
+        await change(seat_db, firm, row.user_id, "pro")
+    assert e.value.status_code == 409 and e.value.detail["code"] == "one_level" and not audits
+    seat_db.member(firm.id)  # stored as a Pro seat, takes one of the two Max seats
+    assert await invites._check_seat(seat_db, firm, "pro", [], NOW) == "max"
+    seat_db.member(firm.id)
+    with pytest.raises(HTTPException) as e:
+        await invites._check_seat(seat_db, firm, "pro", [], NOW)
+    assert e.value.detail["code"] == "no_seat" and e.value.detail["level"] == "max"
+    levels = {firm.id: "pro", uuid.uuid4(): "max", uuid.uuid4(): "pro"}
+    limits = allowance.seat_table(company(max=2), COMPANY, levels, NOW)
+    top = SEATS["max"]["pages"]
+    assert list(limits.values()) == [top, top, 0]
+
+
 async def test_the_same_level_changes_nothing(monkeypatch, seat_db, audits):
     firm = owner_of(uuid.uuid4())
     plan_is(monkeypatch, company(pro=1), COMPANY)

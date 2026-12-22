@@ -36,9 +36,9 @@ class SeatsUnpaid(Exception):
 
 
 def is_upgrade(plan: str, interval: str | None, new_plan: str, new_interval: str) -> bool:
-    """A higher plan, or a personal plan from monthly to yearly (whichever plan: more is due, so it is paid today
-    and the next credit rests on money already collected)."""
-    if "company" not in (plan, new_plan) and interval == "month" and new_interval == "year":
+    """A higher plan, or from monthly to yearly on the same kind of plan (more is due, so it is paid today and the
+    next credit rests on money already collected)."""
+    if (plan == "company") == (new_plan == "company") and interval == "month" and new_interval == "year":
         return True
     return RANK.get(new_plan, 0) > RANK.get(plan, 0)
 

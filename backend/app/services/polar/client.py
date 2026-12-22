@@ -125,9 +125,19 @@ class PolarClient:
             if e.status != 403:
                 raise
 
-    async def change_product(self, subscription_id: str, product_id: str) -> dict:
+    async def schedule_product(self, subscription_id: str, product_id: str) -> dict:
+        """Change the product when the current period ends; nothing is charged or credited now. Polar answers with
+        `pending_update`, replaces an earlier one, and leaves `modified_at` as it was."""
         return await self._call("PATCH", f"/subscriptions/{_safe(subscription_id)}",
-                                {"product_id": product_id, "proration_behavior": "prorate"})
+                                {"product_id": product_id, "proration_behavior": "next_period"})
+
+    async def clear_scheduled(self, subscription_id: str) -> None:
+        """Drop a scheduled change. 422 = there is none any more."""
+        try:
+            await self._call("PATCH", f"/subscriptions/{_safe(subscription_id)}", {"pending_update": None})
+        except PolarRejected as e:
+            if e.status != 422:
+                raise
 
     async def upgrade_product(self, subscription_id: str, product_id: str, discount_id: str | None) -> dict:
         """Charge the full new price now (less the discount) and restart the billing date. 402 = card declined."""

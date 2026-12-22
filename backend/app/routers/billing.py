@@ -42,7 +42,7 @@ from app.services import memberships
 from app.services.accounting import audit
 from app.services.accounting.assistant import usage as casper_usage
 from app.services.plans import allowance, trials
-from app.services.plans.compute import below_min_seats, plan_state, used_pct
+from app.services.plans.compute import below_min_seats, only_level, plan_state, used_pct
 from app.services.polar import apply as polar_apply
 from app.services.polar import client as polar_client
 from app.services.polar import upgrade as polar_upgrade
@@ -201,47 +201,34 @@ class ChangeIn(BaseModel):
     charge_cents: int | None = Field(None, ge=0)  # an upgrade: today's charge as the owner confirmed it
 
 
-def _company_order(plan: Plan | None, interval: str, seats: SeatCounts,
-                   levels: dict) -> tuple[str, int, str, dict | None]:
-    """(product id, seats, level, the level still to buy after) for a new Company plan; 422 when the seats don't fit
-    the plan or the people. One seat level per checkout (one Polar subscription per level), Pro seats first."""
-    people = len(levels)
-    total = seats.pro + seats.max
+def _company_order(plan: Plan | None, interval: str, seats: SeatCounts, people: int) -> tuple[str, int, str]:
+    """(product id, seats, level) for a new Company plan; 422 when the seats don't fit the plan or the people. One
+    seat level per firm: a second level would be a second Polar subscription."""
+    if seats.pro and seats.max:
+        raise _invalid("one_level", "Choose Pro seats or Max seats, not both.")
+    level = "max" if seats.max else "pro"
+    count = seats.pro + seats.max
     need = max(plan.min_seats if plan else 2, 1)
-    if total < need:
+    if count < need:
         raise _invalid("min_seats", f"Company needs at least {need} seats.")
-    if total < people:
+    if count < people:
         raise _invalid("seats_short", f"Company needs a seat for each of your {people} people.")
-    for lvl, bought in (("pro", seats.pro), ("max", seats.max)):
-        sitting = sum(1 for v in levels.values() if (v or "pro") == lvl)
-        if bought < sitting:
-            raise _invalid("seats_short", f"{sitting} people in your space are on {lvl.capitalize()} seats: "
-                           f"buy at least {sitting} {lvl.capitalize()} seats.")
-    level = "pro" if seats.pro > 0 else "max"
-    count = seats.pro if level == "pro" else seats.max
-    if count < need:  # this checkout is the only one sure to be paid: it alone must reach the minimum
-        raise _invalid("min_seats", f"Company starts with at least {need} seats of one level. "
-                       "Add the other level after.")
-    then = {"level": "max", "seats": seats.max} if level == "pro" and seats.max > 0 else None
-    return product_id(plan, interval, level), count, level, then
+    return product_id(plan, interval, level), count, level
 
 
 @router.post("/checkout")
 async def checkout(body: CheckoutIn, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    """A Polar checkout for a new plan. Company buys one seat level per checkout (one Polar subscription per level):
-    Pro seats first when both are asked for; `then` names the level still to buy (POST /seats after this one)."""
+    """A Polar checkout for a new plan."""
     firm = _owner_firm(user)
     c = _client(firm)
     plans = await _plans(db)
     row = await _subscription(db, firm)
     if _paid(row, datetime.now(timezone.utc)):
         raise _conflict("has_plan", "You already have a plan. Change it on the Plans page.")
-    levels = await allowance.seat_levels(db, firm)
-    people = len(levels)
+    people = len(await allowance.seat_levels(db, firm))
     plan = plans.get(body.plan)
-    then = None
     if body.plan == "company":
-        pid, seat_count, level, then = _company_order(plan, body.interval, body.seats or SeatCounts(), levels)
+        pid, seat_count, level = _company_order(plan, body.interval, body.seats or SeatCounts(), people)
         products = [pid]
         meta = {"firm_id": str(firm), "plan_key": "company", "level": level}
     else:
@@ -255,15 +242,12 @@ async def checkout(body: CheckoutIn, user: User = Depends(get_current_user), db:
         raise _unavailable(e, firm, "checkout") from None
     billing_log.info("polar.checkout firm=%s plan=%s interval=%s seats=%s", firm, body.plan, body.interval,
                      seat_count)
-    out: dict = {"url": url}
-    if then:
-        out["then"] = then
-    return out
+    return {"url": url}
 
 
 @router.post("/seats")
 async def change_seats(body: SeatsIn, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    """Add or remove Company seats of one level. Adding to a level with no subscription opens a checkout for it."""
+    """Add or remove Company seats of the level the firm has (409 `one_level` for the other one)."""
     firm = _owner_firm(user)
     if (body.add is None) == (body.remove is None):
         raise _invalid("add_or_remove", "Add or remove seats, one at a time.")
@@ -278,13 +262,7 @@ async def change_seats(body: SeatsIn, user: User = Depends(get_current_user), db
     try:
         if body.add is not None:
             if not sub_id:
-                plan = plans.get("company")
-                url = await c.create_checkout(
-                    [product_id(plan, row.interval or "month", body.level)], str(firm),
-                    {"firm_id": str(firm), "plan_key": "company", "level": body.level}, _success_url(), body.add,
-                    user.email or None)
-                billing_log.info("polar.seat_checkout firm=%s level=%s seats=%d", firm, body.level, body.add)
-                return {"url": url}
+                raise _conflict("one_level", "Your firm has one kind of seat. Add more of the same kind.")
             current = _seat_count(await c.get_subscription(sub_id))
             seats = current + body.add
             await c.update_seats(sub_id, seats)
@@ -296,7 +274,8 @@ async def change_seats(body: SeatsIn, user: User = Depends(get_current_user), db
             current = _seat_count(await c.get_subscription(sub_id))
             seats = current - body.remove
             levels = await allowance.seat_levels(db, firm)
-            occupied = sum(1 for lvl in levels.values() if (lvl or "pro") == body.level)
+            only = set(row.seats or {}) == {body.level}  # then everyone sits on it (`compute.only_level`)
+            occupied = sum(1 for lvl in levels.values() if only or (lvl or "pro") == body.level)
             if seats < occupied:
                 raise _conflict("seats_in_use", f"{occupied} {body.level.capitalize()} seats are in use. Remove "
                                 "someone or move them to another level first.")
@@ -338,8 +317,8 @@ def _seat_count(fresh: dict) -> int:
 async def change_plan(body: ChangeIn, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
     """Change a live plan. An upgrade (`upgrade.is_upgrade`) charges the card today, less the unused time of the
     current plan, and bills from today on; it answers `{confirm: {charge_cents, credit_cents}}` and charges nothing
-    until the owner sends that `charge_cents` back. Other changes go through Polar's product
-    change, prorated on the next bill (`{ok}`). Company can't become a personal plan while it runs (409)."""
+    until the owner sends that `charge_cents` back. A downgrade waits for the end of the paid period (Polar's
+    `next_period`), and asking for the current plan again drops it. Company can't become a personal plan while it runs (409)."""
     firm = _owner_firm(user)
     c = _client(firm)
     # The firm owner's row first (as every plan write): a double click upgrades once, and a webhook waits for the end.
@@ -351,7 +330,7 @@ async def change_plan(body: ChangeIn, user: User = Depends(get_current_user), db
         raise _conflict("no_subscription", "Choose a plan first.")
     current_company = row.plan_key == "company"
     if row.plan_key == body.plan and row.interval == body.interval:
-        return {"ok": True}
+        return await _keep_plan(c, db, user, firm, row)
     if current_company and body.plan != "company":
         people = len(await allowance.seat_levels(db, firm))
         if people > 1:
@@ -369,14 +348,58 @@ async def change_plan(body: ChangeIn, user: User = Depends(get_current_user), db
             targets = [(ids[lvl], product_id(plan, body.interval, lvl)) for lvl in ("pro", "max") if ids.get(lvl)]
         else:
             targets = [(ids["personal"], product_id(plan, body.interval))]
+        if row.cancel_at_period_end:  # Polar refuses, and a cancel shouldn't turn into renewals unasked
+            raise _conflict("cancelling", "Your plan is set to end. Resume it in Manage billing first, or choose a "
+                            "new plan when it ends.")
         for sub_id, pid in targets:
-            await c.change_product(sub_id, pid)
+            _record_next(row, sub_id, polar_apply.scheduled(await c.schedule_product(sub_id, pid)))
     except PolarUnavailable as e:
         raise _unavailable(e, firm, "change") from None
     _audit(db, user, row, "change_request", {"plan_key": body.plan, "interval": body.interval})
     await db.commit()
     billing_log.info("polar.change firm=%s plan=%s interval=%s", firm, body.plan, body.interval)
     return {"ok": True}
+
+
+async def _keep_plan(c: polar_client.PolarClient, db: AsyncSession, user: User, firm: uuid.UUID,
+                     row: AASubscription) -> dict:
+    """Stay on the current plan: drop a scheduled downgrade, if there is one."""
+    waiting = [v["id"] for v in polar_apply.followed(row.polar_state).values() if v.get("next")]
+    if not waiting:
+        return {"ok": True}
+    try:
+        for sub_id in waiting:
+            await c.clear_scheduled(sub_id)
+            _record_next(row, sub_id, None)
+    except PolarUnavailable as e:
+        raise _unavailable(e, firm, "keep_plan") from None
+    _audit(db, user, row, "change_request", {"plan_key": row.plan_key, "interval": row.interval})
+    await db.commit()
+    billing_log.info("polar.keep_plan firm=%s plan=%s", firm, row.plan_key)
+    return {"ok": True}
+
+
+def _record_next(row: AASubscription, sub_id: str, change: dict | None) -> None:
+    """Write a scheduled change (or none) on the followed subscription: no webhook would (`apply.scheduled`)."""
+    state = polar_apply.followed(row.polar_state)
+    for entry in state.values():
+        if entry.get("id") == sub_id:
+            entry["next"] = change
+    row.polar_state = polar_apply.with_orphans(state, polar_apply.orphan_ids(row.polar_state))
+
+
+def _scheduled(row: AASubscription | None, plans: dict[str, Plan]) -> dict | None:
+    """The downgrade waiting for the end of the period, for the Plans page. A cancelled plan ends instead."""
+    if row is None or row.cancel_at_period_end or row.status not in ("active", "past_due"):
+        return None
+    products = polar_apply.product_map(plans.values())
+    for entry in polar_apply.followed(row.polar_state).values():
+        change = entry.get("next") or {}
+        product = products.get(str(change.get("product_id")))
+        if product is not None:
+            return {"plan_key": product.plan_key, "plan_name": plans[product.plan_key].name,
+                    "interval": product.interval, "at": change.get("at")}
+    return None
 
 
 CONFIRM_DRIFT_CENTS = 100  # the credit shrinks by the second: past this the owner confirms the new amount
@@ -387,17 +410,27 @@ async def _upgrade(c: polar_client.PolarClient, db: AsyncSession, user: User, fi
     """Quote or run an upgrade (`polar.upgrade`). The credit comes from Polar's own state of the current plan."""
     now = datetime.now(timezone.utc)
     plan = plans.get(body.plan)
-    seats, then = 1, None
-    if body.plan == "company":
-        levels = await allowance.seat_levels(db, firm)
-        pid, seats, level, then = _company_order(plan, body.interval, body.seats or SeatCounts(), levels)
+    seats = 1  # charged after the first one (`upgrade.run`): only a move up to Company changes the seat count
+    sub_id = row.polar_subscription_ids.get("personal")
+    if row.plan_key == "company":  # monthly to yearly: the seats stay, so it is one charge for all of them
+        level = next((lvl for lvl in ("pro", "max") if row.polar_subscription_ids.get(lvl)), None)
+        if level is None or len(row.polar_subscription_ids) > 1:
+            raise _conflict("two_levels", "Contact AutoAccounting to move this plan to yearly billing.")
+        sub_id = row.polar_subscription_ids[level]
+        pid = product_id(plan, body.interval, level)
+        unit = ((plan.seat_levels or {}).get(level) or {}).get(f"price_{body.interval}_cents")
+    elif body.plan == "company":
+        people = len(await allowance.seat_levels(db, firm))
+        pid, seats, level = _company_order(plan, body.interval, body.seats or SeatCounts(), people)
         unit = ((plan.seat_levels or {}).get(level) or {}).get(f"price_{body.interval}_cents")
     else:
         pid = product_id(plan, body.interval)
         unit = getattr(plan, f"price_{body.interval}_cents")
     if not unit:
         raise HTTPException(503, NOT_SET_UP)
-    fresh = await c.get_subscription(row.polar_subscription_ids["personal"])
+    fresh = await c.get_subscription(sub_id)
+    if row.plan_key == "company":
+        unit *= _seat_count(fresh)
     if fresh.get("product_id") == pid:
         return {"ok": True}  # already upgraded; the webhook is on its way
     credit = polar_upgrade.unused_credit(fresh, now)
@@ -423,7 +456,7 @@ async def _upgrade(c: polar_client.PolarClient, db: AsyncSession, user: User, fi
     await db.commit()
     billing_log.info("polar.upgrade firm=%s plan=%s interval=%s seats=%d credit=%d seats_unpaid=%s", firm, body.plan,
                      body.interval, seats, credit, bool(unpaid))
-    return {"ok": True, **unpaid, **({"then": then} if then else {})}
+    return {"ok": True, **unpaid}
 
 
 @router.get("/portal")
@@ -482,6 +515,7 @@ async def status(user: User = Depends(get_current_user), db: AsyncSession = Depe
     }
     if owner:
         row = await _subscription(db, firm)
+        out["scheduled"] = _scheduled(row, plans)
         out["orphans"] = len(polar_apply.orphan_ids(row.polar_state)) if row is not None else 0
         if out["orphans"] and polar_client.configured_for(firm) and orphan_kick_due(firm, now):
             spawn_orphan_cancels([firm])  # resumes cancels a lost task or a failed Polar call left behind
@@ -542,9 +576,10 @@ async def usage(user: User = Depends(get_current_user), db: AsyncSession = Depen
     }
     if user.role in MANAGER_ROLES:
         levels = await allowance.seat_levels(db, firm)
+        only = only_level(*await allowance.load(db, firm), now)
         names = await _names(db, list(seats))
         out["seats"] = [
-            {"user_id": str(p), "name": names.get(p, "Someone"), "level": levels.get(p, "pro"),
+            {"user_id": str(p), "name": names.get(p, "Someone"), "level": only or levels.get(p, "pro"),
              "pages": {"used": s.used, "limit": s.limit, "used_pct": used_pct(s.used, s.limit)},
              "casper": {"used_pct": used_pct(tokens.get(p, 0), casper.get(p, 0))}}
             for p, s in seats.items()]

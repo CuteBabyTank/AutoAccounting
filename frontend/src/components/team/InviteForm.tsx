@@ -125,7 +125,7 @@ export default function InviteForm({ isOwner, onInvited }: { isOwner: boolean; o
         <option value="employee">Employee</option>
         {isOwner && <option value="manager">Manager</option>}
       </select>
-      {company && (
+      {company && (plan?.seats.pro ?? 0) > 0 && (plan?.seats.max ?? 0) > 0 && (
         <select
           value={seatLevel}
           onChange={(e) => setSeatLevel(e.target.value as SeatLevel)}

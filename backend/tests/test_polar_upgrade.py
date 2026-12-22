@@ -49,7 +49,8 @@ def test_only_paid_value_is_credited():
     (("pro", "month"), ("max", "month"), True), (("pro", "month"), ("pro", "year"), True),
     (("max", "month"), ("company", "month"), True), (("pro", "year"), ("max", "month"), True),
     (("max", "month"), ("pro", "month"), False), (("pro", "year"), ("pro", "month"), False),
-    (("max", "month"), ("pro", "year"), True), (("max", "year"), ("pro", "year"), False), (("company", "month"), ("company", "year"), False)])
+    (("max", "month"), ("pro", "year"), True), (("max", "year"), ("pro", "year"), False), (("company", "month"), ("company", "year"), True),
+    (("company", "year"), ("company", "month"), False)])
 def test_what_counts_as_an_upgrade(a, b, up):
     assert upgrade.is_upgrade(*a, *b) is up
 
@@ -159,12 +160,20 @@ async def test_max_to_company_pays_all_seats_less_the_whole_credit(monkeypatch, 
     with pytest.raises(HTTPException) as e:
         await billing.change_plan(billing.ChangeIn(plan="company", interval="month"), user=u, db=db())
     assert e.value.detail["code"] == "min_seats"
-    quote, out = await confirmed(u, plan="company", interval="month", seats={"pro": 3, "max": 1})
-    assert quote["charge_cents"] in (3600, 3601) and out["then"] == {"level": "max", "seats": 1}
+    quote, out = await confirmed(u, plan="company", interval="month", seats={"pro": 3})
+    assert quote["charge_cents"] in (3600, 3601) and out == {"ok": True}
     first, rest = (r[2]["amounts"]["usd"] for r in polar.requests if r[1] == "/v1/discounts/")
     assert (2200 - first) + (3 * 2200 - rest) in (3600, 3601)  # the two charges
     assert polar.patches[1:] == [{"discount_id": "disc_2"}, {"seats": 3, "proration_behavior": "reset"},
                                  {"discount_id": None}]
+
+
+async def test_company_to_yearly_is_confirmed_and_paid_in_one_charge(monkeypatch, firm):
+    polar = Polar(monkeypatch, running(6600) | {"seats": 3, "product_id": "prod_cp_m"})
+    quote, out = await confirmed(firm("company", ids={"pro": "s1"}), plan="company", interval="year")
+    assert quote["charge_cents"] in (62700, 62701) and out == {"ok": True}  # 3 x $220 less half of 3 x $22
+    assert polar.patches == [{"product_id": "prod_cp_y", "proration_behavior": "reset", "discount_id": "disc_1"},
+                             {"discount_id": None}]
 
 
 async def test_company_seats_that_fail_to_charge_are_reported(monkeypatch, firm):

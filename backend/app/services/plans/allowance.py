@@ -38,7 +38,7 @@ from app.models.membership import Membership
 from app.models.plans import Plan
 from app.models.user import User, UserRole
 from app.services.plans.compute import (
-    PlanView, SeatUse, SubView, old_custom_applies, admission_ok, cycle_window, lapse_reason, paid_capacity,
+    PlanView, SeatUse, SubView, old_custom_applies, admission_ok, cycle_window, lapse_reason, only_level, paid_capacity,
     plan_state, seat_capacity, seat_limits, split_debit,
 )
 
@@ -143,9 +143,11 @@ def seat_limit_table(sub: SubView, plan: PlanView, levels: dict[uuid.UUID, str],
     Custom plans (and the notice after leaving Custom) have one kind of seat, so levels don't matter there."""
     capacity = seat_capacity(sub, plan, now)
     per_level = plan.kind == "seats" and not old_custom_applies(sub, plan, now)
+    only = only_level(sub, plan, now)
     taken: dict[str, int] = {}
     out: dict[uuid.UUID, tuple[int, int]] = {}
     for person, level in levels.items():
+        level = only or level
         key = level if per_level else "pro"
         if taken.get(key, 0) < capacity.get(key, 0):
             taken[key] = taken.get(key, 0) + 1

@@ -204,6 +204,15 @@ def seat_capacity(sub: SubView, plan: PlanView, now: datetime) -> dict[str, int]
     return {"pro": 1}
 
 
+def only_level(sub: SubView | None, plan: PlanView | None, now: datetime) -> str | None:
+    """The one seat level a Company firm pays for: everyone sits on it, whatever level their membership holds. None
+    off Company, and for a firm that has both levels."""
+    if sub is None or plan is None or plan.kind != "seats" or old_custom_applies(sub, plan, now):
+        return None
+    levels = [k for k, v in (sub.seats or {}).items() if int(v) > 0]
+    return levels[0] if len(levels) == 1 else None
+
+
 def used_pct(used: int, limit: int) -> int:
     """Percent of a limit used, for every meter: rounded half up, at most 100; a limit of 0 reads as used up."""
     if limit <= 0:

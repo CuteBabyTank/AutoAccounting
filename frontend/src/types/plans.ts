@@ -35,6 +35,8 @@ export interface BillingStatus {
   /** A seats plan below its minimum: no seat limits until a seat is added. */
   below_min_seats?: boolean;
   min_seats?: number | null;
+  /** Owner only: a downgrade waiting for the next billing date. */
+  scheduled?: { plan_key: string; plan_name: string; interval: Interval; at: string | null } | null;
   /** Owner only. */
   prices?: PlanPrice[];
 }
@@ -68,10 +70,9 @@ export interface UsageReport {
   seats?: SeatUsage[];
 }
 
-/** POST /billing/checkout: Polar's URL, and for a Company buy of both levels the level still to buy. */
+/** POST /billing/checkout: Polar's URL. */
 export interface CheckoutAnswer {
   url: string;
-  then?: { level: SeatLevel; seats: number };
 }
 
 /** An upgrade's charge today, for the owner to confirm. */
@@ -87,5 +88,4 @@ export interface ChangeAnswer {
   seats_unpaid?: boolean;
   /** Credit left over when that happened: we settle it by hand. Null = Polar never confirmed the charge. */
   unused_credit_cents?: number | null;
-  then?: CheckoutAnswer["then"];
 }

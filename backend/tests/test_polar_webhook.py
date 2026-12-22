@@ -346,6 +346,19 @@ def sub_event(etype="subscription.updated", sid="sub_1"):
     return {"type": etype, "timestamp": NOW.isoformat(), "data": {"id": sid}}
 
 
+async def test_the_state_applied_is_the_one_after_the_lock(bound):
+    """A Company upgrade pays one seat, then the rest, under the owner lock: an event read in between waits, and
+    must not show the firm one seat (the page would offer to buy another)."""
+    db = FakeDb(owner(), sub_row())
+    state = {"sub_1": polar_sub(product="prod_cm_m", seats=1)}
+
+    async def locked(*a, **k):
+        state["sub_1"] = polar_sub(product="prod_cm_m", seats=2)
+    db.refresh = AsyncMock(side_effect=locked)
+    assert await polar_apply.handle(db, sub_event(), mock_client(state), NOW) == "applied"
+    assert db.row.seats == {"max": 2}
+
+
 async def test_subscription_event_applies_the_refetched_state_bound_to_the_owner(bound):
     db = FakeDb(owner(), sub_row())
     state = {"sub_1": polar_sub(product="prod_max_y")}

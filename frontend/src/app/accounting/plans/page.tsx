@@ -9,8 +9,6 @@ import type { BillingStatus, Interval, PlanPrice, SeatLevel, UpgradeQuote } from
 
 const NOT_SET_UP = "Billing isn't set up yet";
 const STATE_LABEL: Record<BillingStatus["state"], string> = { active: "Active", trial: "Trial", custom: "Custom", lapsed: "Ended" };
-// Kept across the trip to Polar and back: the Company level still to buy.
-const THEN_KEY = "aa:plans:then";
 // The plan and extra pages as they were before going to Polar: the webhook may land before the person is back.
 const BEFORE_KEY = "aa:plans:before";
 const POLL_MS = 2000;
@@ -21,7 +19,7 @@ type PaidPlan = "pro" | "max" | "company";
 type Upgrade = { plan: PaidPlan; interval: Interval; seats?: { pro: number; max: number }; quote?: UpgradeQuote };
 
 function snapshot(s: BillingStatus, pool: number): string {
-  return JSON.stringify([s.plan_key, s.status, s.seats, s.interval, s.period_end, s.cancel_at_period_end, pool]);
+  return JSON.stringify([s.plan_key, s.status, s.seats, s.interval, s.period_end, s.cancel_at_period_end, s.scheduled ?? null, pool]);
 }
 
 function readSession(key: string): string | null {
@@ -49,7 +47,6 @@ export default function PlansPage() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [updating, setUpdating] = useState<"polling" | "slow" | null>(null);
-  const [then, setThen] = useState<{ level: SeatLevel; seats: number } | null>(null);
   const [period, setPeriod] = useState<Interval>("month");
   const [seats, setSeats] = useState({ pro: 2, max: 0 });
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -105,12 +102,6 @@ export default function PlansPage() {
   useEffect(() => {
     let stopped = false;
     const back = new URLSearchParams(window.location.search).has("checkout");
-    try {
-      const pending = JSON.parse(readSession(THEN_KEY) ?? "null");
-      if (pending && (pending.level === "pro" || pending.level === "max") && Number.isInteger(pending.seats)) setThen(pending);
-    } catch {
-      writeSession(THEN_KEY, null);
-    }
     load()
       .then(() => {
         if (!back || stopped) return;
@@ -151,24 +142,19 @@ export default function PlansPage() {
   const checkout = (plan: PaidPlan) =>
     run(async () => {
       const answer = await plansApi.checkout(plan, period, plan === "company" ? seats : undefined);
-      writeSession(THEN_KEY, answer.then ? JSON.stringify(answer.then) : null);
       await goPay(answer.url);
     }, "Couldn't start the checkout");
 
   /** Change the plan. An upgrade first comes back with today's charge, shown for the owner to confirm. */
-  const change = (plan: PaidPlan, asked?: Upgrade) =>
+  const change = (plan: PaidPlan, asked?: Upgrade, interval: Interval = period) =>
     run(async () => {
-      const wanted = asked ?? { plan, interval: period, seats: plan === "company" && status?.plan_key !== "company" ? seats : undefined };
+      const wanted = asked ?? { plan, interval, seats: plan === "company" && status?.plan_key !== "company" ? seats : undefined };
       const before = (await current()).seen;
       setUpgrade(null);
       const answer = await plansApi.change(wanted.plan, wanted.interval, wanted.seats, asked?.quote?.charge_cents);
       if (answer.confirm) {
         setUpgrade({ ...wanted, quote: answer.confirm });
         return;
-      }
-      if (answer.then) {
-        writeSession(THEN_KEY, JSON.stringify(answer.then));
-        setThen(answer.then);
       }
       if (answer.seats_unpaid) {
         const left = answer.unused_credit_cents;
@@ -182,26 +168,11 @@ export default function PlansPage() {
       pollUntilChanged(before);
     }, "Couldn't change the plan");
 
-  const addSeat = (level: SeatLevel, count = 1) =>
+  const addSeat = (level: SeatLevel) =>
     run(async () => {
-      const answer = await plansApi.addSeats(level, count);
-      if (answer.url) {
-        await goPay(answer.url);
-        return;
-      }
+      await plansApi.addSeats(level, 1);
       await load();
     }, "Couldn't add a seat");
-
-  const buyThen = () =>
-    run(async () => {
-      if (!then) return;
-      const answer = await plansApi.addSeats(then.level, then.seats);
-      // Cleared only once the seat call worked, so a failure keeps the button to try again.
-      writeSession(THEN_KEY, null);
-      setThen(null);
-      if (answer.url) await goPay(answer.url);
-      else await load();
-    }, "Couldn't add the seats");
 
   const pack = () => run(async () => goPay(await plansApi.pack()), "Couldn't start the checkout");
 
@@ -219,6 +190,7 @@ export default function PlansPage() {
   const live = status ? livePolarPlan(status) : false;
   const configured = !!status?.billing_configured;
   const oldPlan = (status?.orphans ?? 0) > 0;
+  const scheduled = live ? status?.scheduled : null;
   const changesAt = status ? pendingChangeAt(status) : null;
 
   return (
@@ -265,11 +237,21 @@ export default function PlansPage() {
               <div className="mt-2 space-y-1 text-sm text-[var(--text-secondary)]">
                 {status.plan_key === "company" && (
                   <p>
-                    Seats: {status.seats.pro ?? 0} Pro · {status.seats.max ?? 0} Max
+                    Seats:{" "}
+                    {(["pro", "max"] as const)
+                      .filter((level) => (status.seats[level] ?? 0) > 0)
+                      .map((level) => `${status.seats[level]} ${level === "max" ? "Max" : "Pro"}`)
+                      .join(" · ")}
                   </p>
                 )}
                 {status.state === "trial" && status.trial_ends_at && <p>Trial ends {manilaDate(status.trial_ends_at)}</p>}
-                {status.state !== "trial" && status.state !== "lapsed" && status.period_end && (
+                {scheduled && (
+                  <p>
+                    Changes to {scheduled.plan_name}
+                    {scheduled.at ? ` on ${manilaDate(scheduled.at)}` : " on your next billing date"} · billed {scheduled.interval === "year" ? "yearly" : "monthly"} from then
+                  </p>
+                )}
+                {!scheduled && status.state !== "trial" && status.state !== "lapsed" && status.period_end && (
                   <p>
                     {status.cancel_at_period_end ? "Ends" : live ? "Renews automatically on" : "Renews"} {manilaDate(status.period_end)}
                     {status.interval ? ` · billed ${status.interval === "year" ? "yearly" : "monthly"}` : ""}
@@ -281,21 +263,20 @@ export default function PlansPage() {
             )}
             {owner && configured && (
               <div className="mt-4 flex flex-wrap gap-2">
-                {then && (
-                  <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={buyThen}>
-                    Buy your {then.seats} {then.level === "max" ? "Max" : "Pro"} {then.seats === 1 ? "seat" : "seats"}
+                {scheduled && (
+                  <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={() => change(status.plan_key as PaidPlan, undefined, status.interval ?? "month")}>
+                    Keep {status.plan_name}
                   </button>
                 )}
-                {live && status.plan_key === "company" && (
-                  <>
-                    <button type="button" className={BTN} disabled={busy} onClick={() => addSeat("pro")}>
-                      Add a Pro seat (<span className="aa-amount">{seatPrice("pro")}</span>)
-                    </button>
-                    <button type="button" className={BTN} disabled={busy} onClick={() => addSeat("max")}>
-                      Add a Max seat (<span className="aa-amount">{seatPrice("max")}</span>)
-                    </button>
-                  </>
-                )}
+                {live &&
+                  status.plan_key === "company" &&
+                  (["pro", "max"] as const)
+                    .filter((level) => (status.seats[level] ?? 0) > 0)
+                    .map((level) => (
+                      <button key={level} type="button" className={BTN} disabled={busy} onClick={() => addSeat(level)}>
+                        Add a {level === "max" ? "Max" : "Pro"} seat (<span className="aa-amount">{seatPrice(level)}</span>)
+                      </button>
+                    ))}
                 <button type="button" className={BTN} disabled={busy} onClick={pack}>
                   Buy a page pack (<span className="aa-amount">{usd(price("pack")?.price_month_cents)}</span> for {(price("pack")?.pages ?? 500).toLocaleString("en-US")} pages)
                 </button>
@@ -328,9 +309,9 @@ export default function PlansPage() {
                 ))}
               </div>
             </div>
-            {live && status.plan_key !== "company" && (
+            {live && (
               <p className="mb-3 text-sm text-[var(--text-secondary)]">
-                Upgrades are charged today, less the unused days on your current plan. Your billing date moves to today.
+                Upgrades are charged today, less the unused days on your current plan, and your billing date moves to today. Downgrades start on your next billing date.
               </p>
             )}
             {upgrade?.quote && (
@@ -344,6 +325,7 @@ export default function PlansPage() {
                       <span className="aa-amount">{usd(upgrade.quote.credit_cents)}</span> is off for the unused days on your current plan.{" "}
                     </>
                   )}
+                  {status.plan_key === "company" && "Seats you added since your last bill are charged with it. "}
                   We charge your saved card. After that it renews automatically every {upgrade.interval} from today.
                 </p>
                 <div className="mt-3 flex gap-2">
@@ -366,10 +348,11 @@ export default function PlansPage() {
                     key={key}
                     plan={p}
                     interval={period}
+                    note={current ? "Your plan" : scheduled?.plan_key === key && scheduled.interval === period ? "Starts on your next billing date" : null}
                     current={current}
                     seats={key === "company" && !(live && status.plan_key === "company") ? seats : null}
                     onSeats={setSeats}
-                    action={current ? null : live ? `Switch to ${p.name}` : key === "company" ? "Choose Company" : `Choose ${p.name}`}
+                    action={live ? `Switch to ${p.name}` : key === "company" ? "Choose Company" : `Choose ${p.name}`}
                     disabled={busy}
                     onChoose={() => (live ? change(key) : checkout(key))}
                   />
@@ -387,6 +370,7 @@ function PlanCard({
   plan,
   interval,
   current,
+  note,
   seats,
   onSeats,
   action,
@@ -396,9 +380,11 @@ function PlanCard({
   plan: PlanPrice;
   interval: Interval;
   current: boolean;
+  /** Shown instead of the button. */
+  note: string | null;
   seats: { pro: number; max: number } | null;
   onSeats: (s: { pro: number; max: number }) => void;
-  action: string | null;
+  action: string;
   disabled: boolean;
   onChoose: () => void;
 }) {
@@ -406,20 +392,23 @@ function PlanCard({
   const cents = (row: { price_month_cents?: number | null; price_year_cents?: number | null } | undefined) =>
     interval === "year" ? row?.price_year_cents : row?.price_month_cents;
   const min = plan.min_seats ?? 2;
-  const total = seats ? seats.pro + seats.max : 0;
-  // Each seat level is its own Polar checkout, Pro first: the first one alone must reach the minimum.
-  const first = seats ? (seats.pro > 0 ? seats.pro : seats.max) : 0;
-  const short = !!seats && (total < min || first < min);
+  // One kind of seat per firm: the other count stays 0.
+  const [level, setLevel] = useState<SeatLevel>("pro");
+  const count = seats ? seats[level] : 0;
+  const choose = (to: SeatLevel, n: number) => {
+    setLevel(to);
+    onSeats({ pro: 0, max: 0, [to]: n });
+  };
   return (
     <div className={`flex flex-col rounded-xl border bg-[var(--bg-secondary)] p-4 ${current ? "border-[var(--accent)]" : "border-[var(--border)]"}`}>
       <h3 className="text-base font-semibold text-[var(--text-primary)]">{plan.name}</h3>
       {plan.kind === "seats" ? (
         <div className="mt-1 space-y-0.5 text-sm text-[var(--text-secondary)]">
           <p>
-            Pro seat <span className="aa-amount">{usd(cents(levels.pro), interval)}</span>, Max seat{" "}
+            Pro seat <span className="aa-amount">{usd(cents(levels.pro), interval)}</span> or Max seat{" "}
             <span className="aa-amount">{usd(cents(levels.max), interval)}</span>
           </p>
-          <p>At least {min} seats of one level to start</p>
+          <p>From {min} seats, all Pro or all Max</p>
         </div>
       ) : (
         <div className="mt-1 space-y-0.5 text-sm text-[var(--text-secondary)]">
@@ -428,32 +417,29 @@ function PlanCard({
         </div>
       )}
       {seats && (
-        <div className="mt-3 flex gap-3 text-sm">
-          {(["pro", "max"] as const).map((level) => (
-            <label key={level} className="flex items-center gap-1.5 text-[var(--text-secondary)]">
-              {level === "pro" ? "Pro" : "Max"}
-              <input
-                type="number"
-                min={0}
-                max={1000}
-                value={seats[level]}
-                onChange={(e) => onSeats({ ...seats, [level]: Math.max(0, Math.min(1000, Number(e.target.value) || 0)) })}
-                className={`${INPUT} w-16`}
-                aria-label={`${level === "pro" ? "Pro" : "Max"} seats`}
-              />
-            </label>
-          ))}
+        <div className="mt-3 flex gap-2 text-sm">
+          <input
+            type="number"
+            min={min}
+            max={1000}
+            value={count || ""}
+            onChange={(e) => choose(level, Math.max(0, Math.min(1000, Math.trunc(Number(e.target.value)) || 0)))}
+            className={`${INPUT} w-16`}
+            aria-label="Seats"
+          />
+          <select value={level} onChange={(e) => choose(e.target.value as SeatLevel, count)} className={INPUT} aria-label="Kind of seat">
+            <option value="pro">Pro seats</option>
+            <option value="max">Max seats</option>
+          </select>
         </div>
       )}
       <div className="mt-auto pt-4">
-        {current ? (
-          <p className="text-sm font-medium text-[var(--accent)]">Your plan</p>
+        {note ? (
+          <p className="text-sm font-medium text-[var(--accent)]">{note}</p>
         ) : (
-          action && (
-            <button type="button" className={BTN_PRIMARY} disabled={disabled || short} onClick={onChoose}>
-              {action}
-            </button>
-          )
+          <button type="button" className={BTN_PRIMARY} disabled={disabled || (!!seats && count < min)} onClick={onChoose}>
+            {action}
+          </button>
         )}
       </div>
     </div>

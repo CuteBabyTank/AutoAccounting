@@ -84,8 +84,9 @@ export default function TeamPage() {
 
   // Managers can't act on other managers; only the owner promotes/demotes.
   const canEdit = (m: Member) => isOwner || m.role === "employee";
-  // Seat levels: the space's owner, on a Company plan (Custom has one kind of seat, set by AutoAccounting).
-  const picksSeats = user?.role === "enterprise" && plan?.plan_key === "company" && plan.status !== "custom";
+  // Seat levels: the space's owner, on a Company plan that has both kinds (a firm normally has one kind of seat).
+  const picksSeats =
+    user?.role === "enterprise" && plan?.plan_key === "company" && plan.status !== "custom" && (plan.seats.pro ?? 0) > 0 && (plan.seats.max ?? 0) > 0;
 
   return (
     <div className="lp relative min-h-screen">

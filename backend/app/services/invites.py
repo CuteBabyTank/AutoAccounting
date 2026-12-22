@@ -39,7 +39,7 @@ from app.models.user import User, UserRole
 from app.services import email_service, memberships
 from app.services.accounting import audit
 from app.services.plans import allowance
-from app.services.plans.compute import PlanView, SubView, old_custom_applies, seat_capacity
+from app.services.plans.compute import PlanView, SubView, old_custom_applies, only_level, seat_capacity
 
 logger = logging.getLogger("auth.audit")
 
@@ -282,10 +282,14 @@ async def _seats_taken(db, firm_id: uuid.UUID, level: str | None, replacing: lis
     return int((await db.execute(members)).scalar_one() or 0) + int((await db.execute(pending)).scalar_one() or 0)
 
 
-async def _check_seat(db, firm: User, level: str, replacing: list[Invite], now: datetime) -> None:
-    """409 ``upgrade`` / ``no_seat`` (see ``seat_refusal``). The caller holds the firm owner's row lock."""
+async def _check_seat(db, firm: User, level: str, replacing: list[Invite], now: datetime) -> str:
+    """409 ``upgrade`` / ``no_seat`` (see ``seat_refusal``), else the seat level the person takes: the firm's own
+    one when it pays for a single level. The caller holds the firm owner's row lock."""
     sub, plan = await allowance.load(db, firm.id)
-    per_level = sub is not None and plan is not None and plan.kind == "seats" and not old_custom_applies(sub, plan, now)
+    only = only_level(sub, plan, now)
+    level = only or level
+    per_level = (only is None and sub is not None and plan is not None and plan.kind == "seats"
+                 and not old_custom_applies(sub, plan, now))
     taken = 0
     if sub is not None and plan is not None:
         taken = await _seats_taken(db, firm.id, level if per_level else None, [r.id for r in replacing], now)
@@ -293,6 +297,7 @@ async def _check_seat(db, firm: User, level: str, replacing: list[Invite], now: 
     if problem:
         logger.info("invite.no_seat firm=%s code=%s level=%s", firm.id, problem["code"], level)
         raise HTTPException(409, problem)
+    return level
 
 
 async def _live_membership(db, firm_id: uuid.UUID, user_id: uuid.UUID) -> Membership | None:
@@ -321,6 +326,9 @@ async def set_seat_level(db, *, firm: User, caller: User, member_id: uuid.UUID, 
                                   "custom": True})
     if sub is None or plan is None or plan.kind != "seats":
         raise HTTPException(409, {"code": "upgrade", "message": UPGRADE})
+    only = only_level(sub, plan, now)
+    if only is not None and level != only:
+        raise HTTPException(409, {"code": "one_level", "message": f"Your plan has {SEAT_NAMES[only]} seats only."})
     current = membership.seat_level or "pro"
     if current == level:
         return membership
@@ -383,7 +391,7 @@ async def create_invite(db, *, firm: User, caller: User, email: str, role: Membe
     # The firm owner's row first (as every plan check), so two invites can't both take the last seat.
     await db.execute(select(User.id).where(User.id == firm.id).with_for_update())
     earlier = await _pending_for(db, firm, caller, email, now)
-    await _check_seat(db, firm, seat_level, earlier, now)  # like _pending_for: refused before the quota is spent
+    seat_level = await _check_seat(db, firm, seat_level, earlier, now)  # like _pending_for: refused before the quota is spent
     _limit(firm.id, email)
     await _revoke_earlier(db, firm, caller, earlier, now)
     raw, digest = new_token()
@@ -407,7 +415,7 @@ async def resend_invite(db, *, firm: User, caller: User, invite_id: uuid.UUID, n
         raise HTTPException(403, "You can't invite someone with that role.")
     if row.accepted_at is not None or row.revoked_at is not None:
         raise HTTPException(409, "This invite was already accepted or cancelled.")
-    await _check_seat(db, firm, row.seat_level or "pro", [row], now)
+    row.seat_level = await _check_seat(db, firm, row.seat_level or "pro", [row], now)
     _limit(firm.id, row.email)
     before = audit.snapshot(row, AUDIT_FIELDS)
     raw, row.token_hash = new_token()

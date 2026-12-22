@@ -104,22 +104,21 @@ async def test_company_checkout_with_one_seat_is_422(monkeypatch, catalogue):
     assert e.value.status_code == 422 and e.value.detail["code"] == "min_seats"
 
 
-async def test_company_first_checkout_alone_must_reach_the_minimum(monkeypatch, catalogue):
-    """{pro: 1, max: 1} adds up to 2, but only the Pro checkout is sure to be paid: one Pro seat would be Pro at
-    the Company price."""
+async def test_company_has_one_kind_of_seat(monkeypatch, catalogue):
+    """A second kind would be a second Polar subscription."""
     polar = Polar()
     polar.install(monkeypatch)
     u = owner()
     people(monkeypatch, u.id)
     monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=None))
-    for seats in ({"pro": 1, "max": 1}, {"pro": 1, "max": 5}, {"max": 1}):
+    for seats, code in (({"pro": 2, "max": 2}, "one_level"), ({"max": 1}, "min_seats"), ({}, "min_seats")):
         with pytest.raises(HTTPException) as e:
             await billing.checkout(billing.CheckoutIn(plan="company", interval="month", seats=seats), user=u, db=db())
-        assert e.value.status_code == 422 and e.value.detail["code"] == "min_seats"
+        assert e.value.status_code == 422 and e.value.detail["code"] == code
     assert polar.requests == []
-    out = await billing.checkout(billing.CheckoutIn(plan="company", interval="month", seats={"pro": 2}), user=u,
-                                 db=db())
-    assert "then" not in out and polar.requests[0][2]["seats"] == 2
+    # All Max works whatever level people's memberships hold: they all sit on the firm's kind of seat.
+    await billing.checkout(billing.CheckoutIn(plan="company", interval="month", seats={"max": 2}), user=u, db=db())
+    assert polar.requests[0][2]["products"] == ["prod_cm_m"] and polar.requests[0][2]["seats"] == 2
 
 
 async def test_company_checkout_needs_a_seat_per_person(monkeypatch, catalogue):
@@ -156,9 +155,9 @@ async def test_checkout_sends_products_list_firm_and_success_url(monkeypatch, ca
     u = owner()
     people(monkeypatch, u.id, "pro")
     monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=sub_row(enterprise_id=u.id)))
-    body = billing.CheckoutIn(plan="company", interval="year", seats={"pro": 2, "max": 1})
+    body = billing.CheckoutIn(plan="company", interval="year", seats={"pro": 2})
     out = await billing.checkout(body, user=u, db=db())
-    assert out == {"url": "https://polar.test/checkout/1", "then": {"level": "max", "seats": 1}}
+    assert out == {"url": "https://polar.test/checkout/1"}
     method, path, sent = polar.requests[0]
     assert (method, path) == ("POST", "/v1/checkouts/")
     assert sent["products"] == ["prod_cp_y"] and sent["seats"] == 2
@@ -239,17 +238,14 @@ async def test_seat_remove_writes_the_new_count(monkeypatch, catalogue):
     assert row.seats == {"pro": 3}
 
 
-async def test_seat_add_for_a_new_level_opens_a_checkout(monkeypatch, catalogue):
+async def test_seats_of_the_other_kind_are_refused(monkeypatch, catalogue):
     polar = Polar()
     polar.install(monkeypatch)
     u = owner()
-    people(monkeypatch, u.id, "pro")
-    row = company_row(u.id)
-    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=row))
-    out = await billing.change_seats(billing.SeatsIn(level="max", add=1), user=u, db=db())
-    assert out == {"url": "https://polar.test/checkout/1"}
-    assert row.seats == {"pro": 3}  # nothing local until Polar says the checkout is paid
-    assert polar.requests[0][2]["products"] == ["prod_cm_m"] and polar.requests[0][2]["seats"] == 1
+    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=company_row(u.id)))
+    with pytest.raises(HTTPException) as e:
+        await billing.change_seats(billing.SeatsIn(level="max", add=1), user=u, db=db())
+    assert e.value.status_code == 409 and e.value.detail["code"] == "one_level" and polar.requests == []
 
 
 async def test_seats_need_company(monkeypatch, catalogue):
@@ -273,16 +269,49 @@ async def test_company_to_personal_with_members_is_409(monkeypatch, catalogue):
     assert e.value.status_code == 409 and e.value.detail["code"] == "has_members"
 
 
-async def test_a_downgrade_changes_the_product(monkeypatch, catalogue):
-    polar = Polar(body={"id": "s1"})
+def on_max(monkeypatch, u, **kw):
+    state = {"personal": {"id": "s1", "plan_key": "max", "interval": "month", "status": "active", "seats": 1}}
+    row = sub_row(enterprise_id=u.id, plan_key="max", status="active", interval="month",
+                  polar_subscription_ids={"personal": "s1"}, polar_state=state, **kw)
+    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=row))
+    return row
+
+
+async def test_a_downgrade_waits_for_the_billing_date_and_can_be_dropped(monkeypatch, catalogue):
+    at = "2027-01-22T17:53:07Z"
+    polar = Polar(body={"id": "s1", "pending_update": {"product_id": "prod_pro_m", "applies_at": at}})
     polar.install(monkeypatch)
     u = owner()
-    row = sub_row(enterprise_id=u.id, plan_key="max", status="active", interval="month",
-                  polar_subscription_ids={"personal": "s1"})
-    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=row))
+    row = on_max(monkeypatch, u)
     assert await billing.change_plan(billing.ChangeIn(plan="pro", interval="month"), user=u, db=db()) == {"ok": True}
     assert polar.requests == [("PATCH", "/v1/subscriptions/s1",
-                               {"product_id": "prod_pro_m", "proration_behavior": "prorate"})]
+                               {"product_id": "prod_pro_m", "proration_behavior": "next_period"})]
+    found = await billing._plans(None)
+    assert row.plan_key == "max"  # until then
+    assert billing._scheduled(row, found) == {"plan_key": "pro", "plan_name": found["pro"].name, "interval": "month",
+                                              "at": at}
+    row.cancel_at_period_end = True  # cancelled in the portal meanwhile: the plan ends instead
+    assert billing._scheduled(row, found) is None
+    row.cancel_at_period_end = False
+    assert await billing.change_plan(billing.ChangeIn(plan="max", interval="month"), user=u, db=db()) == {"ok": True}
+    assert polar.requests[1][2] == {"pending_update": None} and billing._scheduled(row, found) is None
+    await billing.change_plan(billing.ChangeIn(plan="max", interval="month"), user=u, db=db())
+    assert len(polar.requests) == 2  # nothing left to drop
+
+
+async def test_a_downgrade_never_restarts_a_cancelled_plan(monkeypatch, catalogue):
+    polar = Polar()
+    polar.install(monkeypatch)
+    u = owner()
+    on_max(monkeypatch, u, cancel_at_period_end=True)
+    with pytest.raises(HTTPException) as e:
+        await billing.change_plan(billing.ChangeIn(plan="pro", interval="month"), user=u, db=db())
+    assert e.value.status_code == 409 and e.value.detail["code"] == "cancelling" and polar.requests == []
+
+
+async def test_dropping_a_change_polar_no_longer_has_is_fine():
+    c = PolarClient("tok", "sandbox", transport=httpx.MockTransport(lambda r: httpx.Response(422, json={})))
+    await c.clear_scheduled("s1")
 
 
 async def test_portal_returns_the_session_url(monkeypatch, catalogue):
@@ -394,17 +423,6 @@ async def test_checkout_while_a_cancelled_plan_still_runs_is_409(monkeypatch, ca
             "code": "has_plan", "message": "You already have a plan. Change it on the Plans page."}
     else:
         assert "url" in await billing.checkout(billing.CheckoutIn(plan="max", interval="month"), user=u, db=db())
-
-
-async def test_company_checkout_needs_seats_at_each_level_people_sit_on(monkeypatch, catalogue):
-    Polar().install(monkeypatch)
-    u = owner()
-    people(monkeypatch, u.id, "max", "max")  # owner on Pro, two people on Max
-    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=None))
-    body = billing.CheckoutIn(plan="company", interval="month", seats={"pro": 2, "max": 1})
-    with pytest.raises(HTTPException) as e:
-        await billing.checkout(body, user=u, db=db())
-    assert e.value.status_code == 422 and "Max" in e.value.detail["message"]
 
 
 async def test_seat_changes_lock_the_owner_row_first(monkeypatch, catalogue):

@@ -236,8 +236,17 @@ def _entry(sub_id: str, fresh: dict, product: Product, status: str, modified: da
         "period_end": end.isoformat() if end else None,
         "cancel_at_period_end": bool(fresh.get("cancel_at_period_end")),
         "created_at": previous.get("created_at") or created.isoformat(), "modified_at": modified.isoformat(),
-        "anchor": bool(previous.get("anchor")),
+        "anchor": bool(previous.get("anchor")), "next": scheduled(fresh),
     }
+
+
+def scheduled(fresh: dict) -> dict | None:
+    """The product change Polar will make when the period ends (`pending_update`). Scheduling one doesn't move
+    Polar's `modified_at`, so the change route writes it into the row itself; later events keep it in step."""
+    pending = fresh.get("pending_update")
+    if not isinstance(pending, dict) or not pending.get("product_id"):
+        return None
+    return {"product_id": str(pending["product_id"]), "at": pending.get("applies_at")}
 
 
 def followed(polar_state: dict | None) -> dict[str, dict]:
@@ -359,7 +368,14 @@ async def _subscription_event(db: AsyncSession, event: dict, client: PolarClient
         raise Unapplied("bad_event")
     fresh = await client.get_subscription(sub_id)
     owner = await _firm_owner(db, (fresh.get("customer") or {}).get("external_id"))
-    product = product_map(await _plans(db)).get(str(fresh.get("product_id")))
+    products = product_map(await _plans(db))
+    if products.get(str(fresh.get("product_id"))) is None:
+        raise Unapplied("unknown_product")
+    await _bind_and_lock(db, owner)
+    # Read again now that it is our turn: a plan change holds the lock through several Polar calls, and the first
+    # read may be from the middle of it (Company with one of its seats paid).
+    fresh = await client.get_subscription(sub_id)
+    product = products.get(str(fresh.get("product_id")))
     if product is None or product.key == "pack":
         raise Unapplied("unknown_product")
     status = map_status(str(event.get("type")), fresh)
@@ -367,7 +383,6 @@ async def _subscription_event(db: AsyncSession, event: dict, client: PolarClient
         logger.info("polar.not_yet firm=%s subscription=%s", owner.id, sub_id)
         return "not_yet"
     modified = parse_time(fresh.get("modified_at")) or parse_time(event.get("timestamp")) or now
-    await _bind_and_lock(db, owner)
     row = await _subscription_row(db, owner.id)
     created = row is None
     if created:

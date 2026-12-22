@@ -73,3 +73,17 @@ export interface CheckoutAnswer {
   url: string;
   then?: { level: SeatLevel; seats: number };
 }
+
+/** An upgrade's charge today, for the owner to confirm. */
+export interface UpgradeQuote {
+  charge_cents: number;
+  credit_cents: number;
+}
+
+export interface ChangeAnswer {
+  ok?: boolean;
+  confirm?: UpgradeQuote;
+  /** Company started, but the charge for the seats after the first failed. */
+  seats_unpaid?: boolean;
+  then?: CheckoutAnswer["then"];
+}

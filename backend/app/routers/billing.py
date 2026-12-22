@@ -45,6 +45,7 @@ from app.services.plans import allowance, trials
 from app.services.plans.compute import below_min_seats, plan_state, used_pct
 from app.services.polar import apply as polar_apply
 from app.services.polar import client as polar_client
+from app.services.polar import upgrade as polar_upgrade
 from app.services.polar import webhook as polar_webhook
 from app.services.polar.client import PolarRejected, PolarUnavailable
 
@@ -196,6 +197,33 @@ class SeatsIn(BaseModel):
 class ChangeIn(BaseModel):
     plan: Literal["pro", "max", "company"]
     interval: Literal["month", "year"]
+    seats: SeatCounts | None = None  # moving up to Company
+    charge_cents: int | None = Field(None, ge=0)  # an upgrade: today's charge as the owner confirmed it
+
+
+def _company_order(plan: Plan | None, interval: str, seats: SeatCounts,
+                   levels: dict) -> tuple[str, int, str, dict | None]:
+    """(product id, seats, level, the level still to buy after) for a new Company plan; 422 when the seats don't fit
+    the plan or the people. One seat level per checkout (one Polar subscription per level), Pro seats first."""
+    people = len(levels)
+    total = seats.pro + seats.max
+    need = max(plan.min_seats if plan else 2, 1)
+    if total < need:
+        raise _invalid("min_seats", f"Company needs at least {need} seats.")
+    if total < people:
+        raise _invalid("seats_short", f"Company needs a seat for each of your {people} people.")
+    for lvl, bought in (("pro", seats.pro), ("max", seats.max)):
+        sitting = sum(1 for v in levels.values() if (v or "pro") == lvl)
+        if bought < sitting:
+            raise _invalid("seats_short", f"{sitting} people in your space are on {lvl.capitalize()} seats: "
+                           f"buy at least {sitting} {lvl.capitalize()} seats.")
+    level = "pro" if seats.pro > 0 else "max"
+    count = seats.pro if level == "pro" else seats.max
+    if count < need:  # this checkout is the only one sure to be paid: it alone must reach the minimum
+        raise _invalid("min_seats", f"Company starts with at least {need} seats of one level. "
+                       "Add the other level after.")
+    then = {"level": "max", "seats": seats.max} if level == "pro" and seats.max > 0 else None
+    return product_id(plan, interval, level), count, level, then
 
 
 @router.post("/checkout")
@@ -213,26 +241,8 @@ async def checkout(body: CheckoutIn, user: User = Depends(get_current_user), db:
     plan = plans.get(body.plan)
     then = None
     if body.plan == "company":
-        seats = body.seats or SeatCounts()
-        total = seats.pro + seats.max
-        need = max(plan.min_seats if plan else 2, 1)
-        if total < need:
-            raise _invalid("min_seats", f"Company needs at least {need} seats.")
-        if total < people:
-            raise _invalid("seats_short", f"Company needs a seat for each of your {people} people.")
-        for lvl, bought in (("pro", seats.pro), ("max", seats.max)):
-            sitting = sum(1 for v in levels.values() if (v or "pro") == lvl)
-            if bought < sitting:
-                raise _invalid("seats_short", f"{sitting} people in your space are on {lvl.capitalize()} seats: "
-                               f"buy at least {sitting} {lvl.capitalize()} seats.")
-        level = "pro" if seats.pro > 0 else "max"
-        count = seats.pro if level == "pro" else seats.max
-        if count < need:  # this checkout is the only one sure to be paid: it alone must reach the minimum
-            raise _invalid("min_seats", f"Company starts with at least {need} seats of one level. "
-                           "Add the other level after.")
-        if level == "pro" and seats.max > 0:
-            then = {"level": "max", "seats": seats.max}
-        products, seat_count = [product_id(plan, body.interval, level)], count
+        pid, seat_count, level, then = _company_order(plan, body.interval, body.seats or SeatCounts(), levels)
+        products = [pid]
         meta = {"firm_id": str(firm), "plan_key": "company", "level": level}
     else:
         if people > 1:
@@ -326,34 +336,38 @@ def _seat_count(fresh: dict) -> int:
 
 @router.post("/change")
 async def change_plan(body: ChangeIn, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    """Pro <-> Max and monthly <-> yearly through Polar's product change (prorated). Moving between a personal plan
-    and Company goes through the Polar portal (`{portal}`); Company -> personal is refused while others are in the
-    space."""
+    """Change a live plan. An upgrade (`upgrade.is_upgrade`) charges the card today, less the unused time of the
+    current plan, and bills from today on; it answers `{confirm: {charge_cents, credit_cents}}` and charges nothing
+    until the owner sends that `charge_cents` back. Other changes go through Polar's product
+    change, prorated on the next bill (`{ok}`). Company can't become a personal plan while it runs (409)."""
     firm = _owner_firm(user)
     c = _client(firm)
+    # The firm owner's row first (as every plan write): a double click upgrades once, and a webhook waits for the end.
+    await db.execute(select(User.id).where(User.id == firm).with_for_update())
     plans = await _plans(db)
     row = await _subscription(db, firm)
     ids = (row.polar_subscription_ids if row else None) or {}
     if row is None or not ids or row.status not in ("active", "past_due", "canceled"):
         raise _conflict("no_subscription", "Choose a plan first.")
     current_company = row.plan_key == "company"
+    if row.plan_key == body.plan and row.interval == body.interval:
+        return {"ok": True}
     if current_company and body.plan != "company":
         people = len(await allowance.seat_levels(db, firm))
         if people > 1:
             raise _conflict("has_members", f"Your space has {people} people. Remove them before moving to a "
                             "personal plan.")
+        raise _conflict("company_running", "Cancel Company in Manage billing first. You can choose a personal plan "
+                        "when it ends.")
+    if not current_company and not ids.get("personal"):
+        raise _conflict("no_subscription", "Choose a plan first.")
     try:
-        if current_company != (body.plan == "company"):
-            url = await c.customer_portal(str(firm), _return_url())
-            return {"portal": url}
-        if row.plan_key == body.plan and row.interval == body.interval:
-            return {"ok": True}
+        if polar_upgrade.is_upgrade(row.plan_key, row.interval, body.plan, body.interval):
+            return await _upgrade(c, db, user, firm, row, plans, body)
         plan = plans.get(body.plan)
         if current_company:
             targets = [(ids[lvl], product_id(plan, body.interval, lvl)) for lvl in ("pro", "max") if ids.get(lvl)]
         else:
-            if not ids.get("personal"):
-                raise _conflict("no_subscription", "Choose a plan first.")
             targets = [(ids["personal"], product_id(plan, body.interval))]
         for sub_id, pid in targets:
             await c.change_product(sub_id, pid)
@@ -363,6 +377,53 @@ async def change_plan(body: ChangeIn, user: User = Depends(get_current_user), db
     await db.commit()
     billing_log.info("polar.change firm=%s plan=%s interval=%s", firm, body.plan, body.interval)
     return {"ok": True}
+
+
+CONFIRM_DRIFT_CENTS = 100  # the credit shrinks by the second: past this the owner confirms the new amount
+
+
+async def _upgrade(c: polar_client.PolarClient, db: AsyncSession, user: User, firm: uuid.UUID, row: AASubscription,
+                   plans: dict[str, Plan], body: ChangeIn) -> dict:
+    """Quote or run an upgrade (`polar.upgrade`). The credit comes from Polar's own state of the current plan."""
+    now = datetime.now(timezone.utc)
+    plan = plans.get(body.plan)
+    seats, then = 1, None
+    if body.plan == "company":
+        levels = await allowance.seat_levels(db, firm)
+        pid, seats, level, then = _company_order(plan, body.interval, body.seats or SeatCounts(), levels)
+        unit = ((plan.seat_levels or {}).get(level) or {}).get(f"price_{body.interval}_cents")
+    else:
+        pid = product_id(plan, body.interval)
+        unit = getattr(plan, f"price_{body.interval}_cents")
+    if not unit:
+        raise HTTPException(503, NOT_SET_UP)
+    fresh = await c.get_subscription(row.polar_subscription_ids["personal"])
+    if fresh.get("product_id") == pid:
+        return {"ok": True}  # already upgraded; the webhook is on its way
+    credit = polar_upgrade.unused_credit(fresh, now)
+    if not polar_upgrade.fits(credit, unit, seats):
+        raise _conflict("credit_exceeds", "The unused time on your current plan is worth more than this one. Choose "
+                        "yearly billing or more seats, or switch when your plan ends.")
+    charge = unit * seats - credit
+    if body.charge_cents is None or charge - body.charge_cents > CONFIRM_DRIFT_CENTS:
+        return {"confirm": {"charge_cents": charge, "credit_cents": credit}}
+    seats_unpaid = False
+    try:
+        await polar_upgrade.run(c, fresh, pid, unit, seats, credit, now)
+    except polar_upgrade.SeatsUnpaid:
+        seats_unpaid = True
+    except PolarRejected as e:
+        if e.status != 402:
+            raise
+        billing_log.info("polar.upgrade_declined firm=%s plan=%s", firm, body.plan)
+        raise _conflict("payment_failed", "Your card was declined, so your plan hasn't changed. In Manage billing, "
+                        "add a new card and delete the old one, then try again.") from None
+    _audit(db, user, row, "change_request", {"plan_key": body.plan, "interval": body.interval,
+                                             "charge_cents": charge, "credit_cents": credit})
+    await db.commit()
+    billing_log.info("polar.upgrade firm=%s plan=%s interval=%s seats=%d credit=%d seats_unpaid=%s", firm, body.plan,
+                     body.interval, seats, credit, seats_unpaid)
+    return {"ok": True, **({"seats_unpaid": True} if seats_unpaid else {}), **({"then": then} if then else {})}
 
 
 @router.get("/portal")
@@ -503,7 +564,8 @@ def stored_payload(event: dict) -> dict:
     """What `polar_apply.handle` reads from an event, and nothing else (no customer email, name or address): kept
     on the event row so the platform admin can replay it."""
     data = event.get("data") if isinstance(event.get("data"), dict) else {}
-    keep = {k: data[k] for k in ("id", "product_id", "units", "seats", "quantity") if k in data}
+    keep = {k: data[k] for k in ("id", "product_id", "units", "seats", "quantity", "status", "subscription_id",
+                                 "billing_reason", "created_at") if k in data}
     customer = data.get("customer")
     if isinstance(customer, dict) and "external_id" in customer:
         keep["customer"] = {"external_id": customer["external_id"]}

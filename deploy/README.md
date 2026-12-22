@@ -231,7 +231,13 @@ Do sandbox first, in order:
    `https://api.autoaccounting.ph/api/polar/webhook` (the api host: the Worker routes `/api` only there; format:
    Standard Webhooks) with the events `subscription.created`,
    `subscription.active`, `subscription.updated`, `subscription.canceled`, `subscription.uncanceled`,
-   `subscription.revoked` and `order.paid`. Polar shows the endpoint's secret once.
+   `subscription.revoked`, `order.paid` and `order.refunded` (without it a refunded customer keeps the plan and is
+   billed again: Polar doesn't end a subscription on a refund, we do). API version `2026-10`. Token scopes:
+   `products:write`, `checkouts:write`, `customer_sessions:write`, `subscriptions:read`, `subscriptions:write`,
+   `discounts:write` (the credit for unused days on an upgrade). Polar shows the endpoint's secret once.
+   Two settings: **preview access** on (sandbox: Settings → Billing; production: a paid Polar plan), since upgrades use
+   the `reset` proration, which is in preview, and without it upgrades fail; and **Allow plan changes** off (Settings →
+   Customer Portal), since a change made there skips the charge today.
 2. **Secrets.** Store them in Secret Manager (use `versions add` if the secret already exists):
    ```bash
    printf '%s' '<token>'  | gcloud secrets create AA_POLAR_ACCESS_TOKEN  --project $PROJECT_ID --replication-policy automatic --data-file=-

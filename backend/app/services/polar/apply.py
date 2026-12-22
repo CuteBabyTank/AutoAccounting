@@ -12,6 +12,9 @@ firm has one Polar subscription per seat level) and derives its status, period a
 it doesn't follow changes nothing unless it is active and newer than all of them (`apply_state`). A paid Polar
 subscription ends Custom at once (`derive` clears `pending_change`). A subscription the row drops or never follows
 is stored in `polar_state["orphans"]` and cancelled at its period end after the response (`cancel_orphans`). `order.paid` for the page pack adds its pages to the pool once per order.
+A refund (`order.refunded`) doesn't end anything in Polar by itself: a full refund of the current period's payment
+revokes the subscription here (the `subscription.revoked` that follows lapses the row), and a fully refunded pack
+takes back what is left of its pages.
 Changes are audited as system events (`SYSTEM`).
 """
 
@@ -21,7 +24,7 @@ import logging
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from sqlalchemy import select
@@ -34,7 +37,7 @@ from app.models.user import User, UserRole
 from app.services import memberships
 from app.services.accounting import audit
 from app.services.polar import client as polar_client
-from app.services.polar.client import PolarClient, PolarRejected, PolarUnavailable
+from app.services.polar.client import PolarClient, PolarRejected, PolarUnavailable, has_credit
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +46,11 @@ SUBSCRIPTION_EVENTS = frozenset({
     "subscription.created", "subscription.active", "subscription.updated", "subscription.canceled",
     "subscription.uncanceled", "subscription.revoked",
 })
+# Orders that pay for a period; `subscription_update` does only when it started
+# the period (an upgrade); otherwise it is a part of one (prorated seats).
+PERIOD_ORDERS = frozenset({"subscription_create", "subscription_cycle"})
+UPGRADE_SLACK = timedelta(seconds=1)  # an upgrade's charge starts the period it pays for
+ORDER_SLACK = timedelta(days=1)  # an order may be created a little before the period it pays for starts
 LEVELS = ("pro", "max")
 FOLLOWED_KEYS = ("personal", *LEVELS)
 ORPHANS = "orphans"  # polar_state key: dropped / superseded Polar subscriptions not yet seen cancelled
@@ -148,6 +156,7 @@ def apply_state(row: AASubscription, sub_id: str, fresh: dict, product: Product,
     one; else it changes nothing (an old plan still billing, its scheduled cancel, its end, a losing parallel
     checkout). The row's own fields are then derived from what is followed (`derive`)."""
     state = followed(row.polar_state)
+    restarted = False
     first = not state  # nothing followed before this event: this subscription sets the page cycle
     key = next((k for k, v in state.items() if v.get("id") == sub_id), None)
     if key is None:
@@ -165,7 +174,7 @@ def apply_state(row: AASubscription, sub_id: str, fresh: dict, product: Product,
                 logger.warning("polar.replaced firm=%s dropped=%s by=%s", row.enterprise_id,
                                ",".join(state[k]["id"] for k in others), sub_id)
             _drop(state, others, dropped)
-            state.pop(key)
+            state[product.key] = state.pop(key)  # the same subscription: its creation date and page cycle go along
     else:
         if status == "lapsed":
             return "superseded"
@@ -181,12 +190,18 @@ def apply_state(row: AASubscription, sub_id: str, fresh: dict, product: Product,
     if status == "lapsed":
         state.pop(product.key, None)
     else:
-        state[product.key] = _entry(sub_id, fresh, product, status, modified, state.get(product.key) or {})
+        previous = state.get(product.key) or {}
+        entry = state[product.key] = _entry(sub_id, fresh, product, status, modified, previous)
+        # An upgrade restarts the billing date in the middle of a period: the page cycle restarts with it.
+        restarted = bool(previous.get("anchor")) and _when(previous, "period_start") < _when(
+            entry, "period_start") < _when(previous, "period_end")
         if isinstance(fresh.get("customer_id"), str):
             row.polar_customer_id = fresh["customer_id"][:100]
     follow_ids = {v["id"] for v in state.values()}
     row.polar_state = with_orphans(state, [i for i in orphan_ids(row.polar_state) if i not in follow_ids])
     derive(row, first, now)
+    if restarted and row.current_period_start is not None:
+        row.cycle_anchor = row.current_period_start
     if row.updated_from_event_at is None or modified > row.updated_from_event_at:
         row.updated_from_event_at = modified
     return "applied"
@@ -276,6 +291,7 @@ def derive(row: AASubscription, first: bool = False, now: datetime | None = None
     if anchor is None and first:
         anchor = earliest
         anchor["anchor"] = True
+        row.polar_state = with_orphans(state, orphan_ids(row.polar_state))  # `state` is a copy: store the mark
     lead = anchor or earliest
     row.plan_key = lead["plan_key"]
     row.interval = lead["interval"]
@@ -370,6 +386,13 @@ async def _subscription_event(db: AsyncSession, event: dict, client: PolarClient
         logger.info("polar.orphan_candidates firm=%s count=%d", owner.id, len(dropped))
     if orphan_ids(row.polar_state):
         orphans.append((owner.id, bool(dropped)))
+    if has_credit(fresh) and still_billing(fresh):
+        # An upgrade that died after its charge: left on, Polar would take the credit off every renewal. (While an
+        # upgrade runs it holds the owner lock, so this waits for it.)
+        try:
+            await client.set_discount(sub_id, None)
+        except PolarRejected as e:
+            logger.error("polar.credit_not_cleared firm=%s subscription=%s status=%s", owner.id, sub_id, e.status)
     if outcome == "applied":
         audit.record(db, ent=owner.id, company_id=None, user=SYSTEM, entity="subscription", entity_id=row.id,
                      action="create" if created else "polar_sync", before=before,
@@ -424,6 +447,79 @@ async def _order_paid(db: AsyncSession, event: dict, now: datetime) -> str:
     return "applied"
 
 
+async def _order_refunded(db: AsyncSession, event: dict, client: PolarClient, now: datetime) -> str:
+    order = event.get("data") or {}
+    order_id = order.get("id")
+    if not isinstance(order_id, str) or not order_id or len(order_id) > 90:
+        raise Unapplied("bad_event")
+    if order.get("status") != "refunded":
+        return "partial_refund"  # goodwill: the plan / pages stay
+    if order.get("subscription_id"):
+        return await _subscription_refunded(db, order, client)
+    return await _pack_refunded(db, order, order_id, now)
+
+
+async def _subscription_refunded(db: AsyncSession, order: dict, client: PolarClient) -> str:
+    """Revoke the subscription whose current period was refunded in full. No row is written and no lock is held:
+    Polar answers with `subscription.revoked`, which lapses the plan like any other end."""
+    reason = order.get("billing_reason")
+    if reason not in PERIOD_ORDERS and reason != "subscription_update":
+        return "ignored"
+    created = parse_time(order.get("created_at"))
+    if created is None:
+        raise Unapplied("bad_event")
+    sub_id = str(order["subscription_id"])
+    fresh = await client.get_subscription(sub_id)
+    owner = await _firm_owner(db, (fresh.get("customer") or {}).get("external_id"))
+    product = product_map(await _plans(db)).get(str(fresh.get("product_id")))
+    if product is None or product.key == "pack":
+        raise Unapplied("unknown_product")
+    if fresh.get("ended_at"):
+        return "already_ended"
+    start = parse_time(fresh.get("current_period_start"))
+    if start is not None and created < start - ORDER_SLACK:
+        return "earlier_period"  # an old payment refunded: this period is still paid for
+    if reason == "subscription_update" and (start is None or not start - UPGRADE_SLACK <= created <= start
+                                            + timedelta(minutes=5)):
+        return "ignored"  # prorated seats, or the first of a Company upgrade's two charges
+    if start is not None and created < start - UPGRADE_SLACK and order.get("product_id") != fresh.get("product_id"):
+        return "earlier_plan"  # the plan before today's upgrade
+    await client.revoke(sub_id)
+    logger.info("polar.refund_revoked firm=%s subscription=%s", owner.id, sub_id)
+    return "revoked"
+
+
+async def _pack_refunded(db: AsyncSession, order: dict, order_id: str, now: datetime) -> str:
+    """Take a refunded pack's pages back, down to 0 (pages already read are not owed), once per order."""
+    product = product_map(await _plans(db)).get(str(order.get("product_id")))
+    if product is None or product.key != "pack":
+        raise Unapplied("unknown_product")
+    owner = await _firm_owner(db, (order.get("customer") or {}).get("external_id"))
+    await _bind_and_lock(db, owner)  # the owner row first, then the pool (plans.allowance lock order)
+    refund_id = f"refund:{order_id}"
+    seen = (await db.execute(select(AAPagePoolEntry.id).where(
+        AAPagePoolEntry.enterprise_id == owner.id, AAPagePoolEntry.order_id == refund_id))).scalar_one_or_none()
+    if seen is not None:
+        return "duplicate_order"
+    bought = (await db.execute(select(AAPagePoolEntry.pages).where(
+        AAPagePoolEntry.enterprise_id == owner.id, AAPagePoolEntry.order_id == order_id))).scalar_one_or_none()
+    if bought is None:  # refunded before its `order.paid` arrived: hold the order id so that adds nothing
+        refund_id, bought = order_id, 0
+    pool = (await db.execute(select(AAPagePool).where(AAPagePool.enterprise_id == owner.id)
+                             .with_for_update().execution_options(populate_existing=True))).scalar_one_or_none()
+    pages = min(bought, max(pool.pages or 0, 0)) if pool is not None else 0
+    if pages:
+        pool.pages -= pages
+    db.add(AAPagePoolEntry(id=uuid.uuid4(), enterprise_id=owner.id, pages=-pages, reason="refund",
+                           order_id=refund_id, created_by=None, created_at=now))
+    audit.record(db, ent=owner.id, company_id=None, user=SYSTEM, entity="subscription", entity_id=order_id,
+                 action="page_pack_refund", before={"pages": None}, after={"pages": -pages}, label="Page pack",
+                 always=True)
+    await db.flush()
+    logger.info("polar.page_pack_refund firm=%s order=%s pages=%d", owner.id, order_id, pages)
+    return "applied"
+
+
 async def handle(db: AsyncSession, event: dict, client: PolarClient, now: datetime,
                  orphans: list | None = None) -> str:
     """Apply one verified event; the caller commits. Raises `Unapplied` for events naming nothing of ours.
@@ -434,6 +530,8 @@ async def handle(db: AsyncSession, event: dict, client: PolarClient, now: dateti
         return await _subscription_event(db, event, client, now, orphans if orphans is not None else [])
     if etype == "order.paid":
         return await _order_paid(db, event, now)
+    if etype == "order.refunded":
+        return await _order_refunded(db, event, client, now)
     return "ignored"
 
 

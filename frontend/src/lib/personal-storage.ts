@@ -5,7 +5,7 @@ import { clearPageWords } from "@/lib/page-words";
 /** An invite link opened while signed out; kept so the person returns to it after signing in. */
 export const PENDING_INVITE_KEY = "aa_pending_invite";
 
-const PREFIXES = ["aa:assistant:messages", "aa:quick:", "aa:plans:then"];
+const PREFIXES = ["aa:assistant:messages", "aa:quick:", "aa:plans:"];
 
 /** Pass an owned field key to quick-picks; never adopt phrases saved before user namespacing. */
 export function quickPickKind(userId: string, kind: string): string {

@@ -87,7 +87,7 @@
       for (const store of [sessionStorage, localStorage]) {
         for (let i = store.length - 1; i >= 0; i--) {
           const key = store.key(i);
-          if (key && (key.startsWith("aa:assistant:messages") || key.startsWith("aa:quick:") || key.startsWith("aa:plans:then"))) store.removeItem(key);
+          if (key && (key.startsWith("aa:assistant:messages") || key.startsWith("aa:quick:") || key.startsWith("aa:plans:"))) store.removeItem(key);
         }
         store.removeItem("aa_pending_invite");  // an invite link opened before signing in (lib/personal-storage.ts)
       }

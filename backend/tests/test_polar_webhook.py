@@ -683,3 +683,29 @@ async def test_order_for_an_unknown_product_is_kept_as_an_error(bound):
     with pytest.raises(polar_apply.Unapplied) as e:
         await polar_apply.handle(db, order(product="prod_nobody_knows"), None, NOW)
     assert e.value.code == "unknown_product"
+
+
+async def test_the_row_keeps_polars_period_after_later_events(bound):
+    """The first plan's `anchor` mark is stored, so later events (a cancel, its undo, a renewal) keep Polar's period."""
+    db = FakeDb(owner(), sub_row())
+    await polar_apply.handle(db, sub_event(), mock_client({"sub_1": polar_sub()}), NOW)
+    assert db.row.polar_state["personal"]["anchor"] is True and db.row.current_period_start == NOW
+    for minutes, cancel in ((1, True), (2, False)):
+        state = {"sub_1": polar_sub(modified=NOW + timedelta(minutes=minutes), cancel_at_period_end=cancel)}
+        await polar_apply.handle(db, sub_event(), mock_client(state), NOW)
+        assert db.row.current_period_start == NOW
+    moved = NOW + timedelta(days=33)  # Polar's next period, not simply a month after the first
+    await polar_apply.handle(db, sub_event(), mock_client({"sub_1": polar_sub(start=moved, modified=moved)}), moved)
+    assert db.row.current_period_start == moved
+    assert compute.cycle_window(view(db.row), moved)[0] == moved
+
+
+async def test_moving_the_same_subscription_to_company_keeps_the_period(bound):
+    db = FakeDb(owner(), sub_row())
+    await polar_apply.handle(db, sub_event(), mock_client({"sub_1": polar_sub()}), NOW)
+    later = NOW + timedelta(days=3)
+    moved = {"sub_1": polar_sub(product="prod_cp_m", seats=2, modified=later)}
+    await polar_apply.handle(db, sub_event(), mock_client(moved), later)
+    r = db.row
+    assert (r.plan_key, r.seats, set(polar_apply.followed(r.polar_state))) == ("company", {"pro": 2}, {"pro"})
+    assert r.current_period_start == NOW and r.polar_state["pro"]["anchor"] is True

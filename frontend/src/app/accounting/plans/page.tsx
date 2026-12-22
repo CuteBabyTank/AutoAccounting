@@ -4,20 +4,24 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { BTN, BTN_PRIMARY, INPUT } from "@/components/work/ui";
 import { useAuth } from "@/lib/auth";
 import { apiErrorMessage } from "@/lib/accounting-format";
-import { followBillingUrl, livePolarPlan, manilaDate, OLD_PLAN_NOTICE, ownsSpace, pendingChangeAt, plansApi, usd } from "@/lib/plans-api";
-import type { BillingStatus, Interval, PlanPrice, SeatLevel } from "@/types/plans";
+import { followBillingUrl, livePolarPlan, manilaDate, OLD_PLAN_NOTICE, ownsSpace, pendingChangeAt, PLAN_STATUS_EVENT, plansApi, usd } from "@/lib/plans-api";
+import type { BillingStatus, Interval, PlanPrice, SeatLevel, UpgradeQuote } from "@/types/plans";
 
 const NOT_SET_UP = "Billing isn't set up yet";
 const STATE_LABEL: Record<BillingStatus["state"], string> = { active: "Active", trial: "Trial", custom: "Custom", lapsed: "Ended" };
 // Kept across the trip to Polar and back: the Company level still to buy.
 const THEN_KEY = "aa:plans:then";
+// The plan and extra pages as they were before going to Polar: the webhook may land before the person is back.
+const BEFORE_KEY = "aa:plans:before";
 const POLL_MS = 2000;
 const POLL_FOR_MS = 30_000;
 
 type PaidPlan = "pro" | "max" | "company";
+/** An upgrade as it was asked for, with the charge to confirm. */
+type Upgrade = { plan: PaidPlan; interval: Interval; seats?: { pro: number; max: number }; quote?: UpgradeQuote };
 
-function snapshot(s: BillingStatus): string {
-  return JSON.stringify([s.plan_key, s.status, s.seats, s.interval, s.period_end, s.cancel_at_period_end]);
+function snapshot(s: BillingStatus, pool: number): string {
+  return JSON.stringify([s.plan_key, s.status, s.seats, s.interval, s.period_end, s.cancel_at_period_end, pool]);
 }
 
 function readSession(key: string): string | null {
@@ -41,6 +45,7 @@ export default function PlansPage() {
   const { user } = useAuth();
   const owner = ownsSpace(user);
   const [status, setStatus] = useState<BillingStatus | null>(null);
+  const [upgrade, setUpgrade] = useState<Upgrade | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [updating, setUpdating] = useState<"polling" | "slow" | null>(null);
@@ -48,13 +53,54 @@ export default function PlansPage() {
   const [period, setPeriod] = useState<Interval>("month");
   const [seats, setSeats] = useState({ pro: 2, max: 0 });
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const poll = useRef(0); // the running poll's number: a newer poll or leaving the page stops older ones
+
+  const show = useCallback((s: BillingStatus) => {
+    setStatus(s);
+    window.dispatchEvent(new CustomEvent(PLAN_STATUS_EVENT, { detail: s }));
+  }, []);
 
   const load = useCallback(async () => {
     const s = await plansApi.status();
-    setStatus(s);
+    show(s);
     if (s.interval) setPeriod(s.interval);
-    return s;
+  }, [show]);
+
+  const stopPolling = useCallback(() => {
+    poll.current += 1;
+    if (timer.current) clearTimeout(timer.current);
   }, []);
+
+  /** The plan and extra pages now, to compare with after a payment or change. */
+  const current = useCallback(async () => {
+    const [s, usage] = await Promise.all([plansApi.status(), plansApi.usage()]);
+    return { status: s, seen: snapshot(s, usage.pool ?? 0) };
+  }, []);
+
+  /** Polar's webhook updates the plan within seconds of a payment or change: read until it differs, 30 s at most. */
+  const pollUntilChanged = useCallback((before: string) => {
+    stopPolling();
+    const mine = poll.current;
+    setUpdating("polling");
+    const started = Date.now();
+    const tick = async () => {
+      try {
+        const next = await current();
+        if (poll.current !== mine) return;
+        show(next.status);
+        if (next.seen !== before) {
+          setUpdating(null);
+          return;
+        }
+      } catch {
+        /* try again on the next tick */
+      }
+      if (poll.current !== mine) return;
+      if (Date.now() - started >= POLL_FOR_MS) setUpdating("slow");
+      else timer.current = setTimeout(tick, POLL_MS);
+    };
+    void tick();
+  }, [current, show, stopPolling]);
 
   useEffect(() => {
     let stopped = false;
@@ -66,35 +112,19 @@ export default function PlansPage() {
       writeSession(THEN_KEY, null);
     }
     load()
-      .then((first) => {
+      .then(() => {
         if (!back || stopped) return;
-        // Back from Polar: the webhook updates the plan within seconds. Poll until it changes, 30 s at most.
         window.history.replaceState(null, "", window.location.pathname);
-        setUpdating("polling");
-        const started = Date.now();
-        const tick = async () => {
-          if (stopped) return;
-          try {
-            const next = await plansApi.status();
-            setStatus(next);
-            if (snapshot(next) !== snapshot(first)) {
-              setUpdating(null);
-              return;
-            }
-          } catch {
-            /* try again on the next tick */
-          }
-          if (Date.now() - started >= POLL_FOR_MS) setUpdating("slow");
-          else timer.current = setTimeout(tick, POLL_MS);
-        };
-        timer.current = setTimeout(tick, POLL_MS);
+        const before = readSession(BEFORE_KEY);
+        writeSession(BEFORE_KEY, null);
+        if (before) pollUntilChanged(before);
       })
       .catch((e) => setError(apiErrorMessage(e, "Couldn't load your plan")));
     return () => {
       stopped = true;
-      if (timer.current) clearTimeout(timer.current);
+      stopPolling();
     };
-  }, [load]);
+  }, [load, pollUntilChanged, stopPolling]);
 
   async function run(action: () => Promise<void>, fallback: string) {
     setError("");
@@ -112,30 +142,43 @@ export default function PlansPage() {
     if (!followBillingUrl(url)) throw new Error("Billing is unavailable right now");
   };
 
+  /** Go to a checkout, remembering what it should change. */
+  const goPay = async (url: unknown) => {
+    writeSession(BEFORE_KEY, (await current()).seen);
+    go(url);
+  };
+
   const checkout = (plan: PaidPlan) =>
     run(async () => {
       const answer = await plansApi.checkout(plan, period, plan === "company" ? seats : undefined);
       writeSession(THEN_KEY, answer.then ? JSON.stringify(answer.then) : null);
-      go(answer.url);
+      await goPay(answer.url);
     }, "Couldn't start the checkout");
 
-  const change = (plan: PaidPlan) =>
+  /** Change the plan. An upgrade first comes back with today's charge, shown for the owner to confirm. */
+  const change = (plan: PaidPlan, asked?: Upgrade) =>
     run(async () => {
-      const answer = await plansApi.change(plan, period);
-      if (answer.portal) {
-        // A move between a personal plan and Company is finished in Polar. The server cancels the old plan once the
-        // new one lands, and the page says so (`orphans`) if Polar refused.
-        go(answer.portal);
+      const wanted = asked ?? { plan, interval: period, seats: plan === "company" && status?.plan_key !== "company" ? seats : undefined };
+      const before = (await current()).seen;
+      setUpgrade(null);
+      const answer = await plansApi.change(wanted.plan, wanted.interval, wanted.seats, asked?.quote?.charge_cents);
+      if (answer.confirm) {
+        setUpgrade({ ...wanted, quote: answer.confirm });
         return;
       }
-      await load();
+      if (answer.then) {
+        writeSession(THEN_KEY, JSON.stringify(answer.then));
+        setThen(answer.then);
+      }
+      if (answer.seats_unpaid) setError("Company started with 1 seat, but the charge for the other seats failed. In Manage billing, add a new card and delete the old one, then add the seats here.");
+      pollUntilChanged(before);
     }, "Couldn't change the plan");
 
   const addSeat = (level: SeatLevel, count = 1) =>
     run(async () => {
       const answer = await plansApi.addSeats(level, count);
       if (answer.url) {
-        go(answer.url);
+        await goPay(answer.url);
         return;
       }
       await load();
@@ -148,11 +191,11 @@ export default function PlansPage() {
       // Cleared only once the seat call worked, so a failure keeps the button to try again.
       writeSession(THEN_KEY, null);
       setThen(null);
-      if (answer.url) go(answer.url);
+      if (answer.url) await goPay(answer.url);
       else await load();
     }, "Couldn't add the seats");
 
-  const pack = () => run(async () => go(await plansApi.pack()), "Couldn't start the checkout");
+  const pack = () => run(async () => goPay(await plansApi.pack()), "Couldn't start the checkout");
 
   const manage = () =>
     run(async () => {
@@ -213,10 +256,11 @@ export default function PlansPage() {
                   </p>
                 )}
                 {status.state === "trial" && status.trial_ends_at && <p>Trial ends {manilaDate(status.trial_ends_at)}</p>}
-                {status.state !== "trial" && status.period_end && (
+                {status.state !== "trial" && status.state !== "lapsed" && status.period_end && (
                   <p>
-                    {status.cancel_at_period_end ? "Ends" : "Renews"} {manilaDate(status.period_end)}
+                    {status.cancel_at_period_end ? "Ends" : live ? "Renews automatically on" : "Renews"} {manilaDate(status.period_end)}
                     {status.interval ? ` · billed ${status.interval === "year" ? "yearly" : "monthly"}` : ""}
+                    {live && !status.cancel_at_period_end ? " · cancel any time in Manage billing" : ""}
                   </p>
                 )}
                 {changesAt && <p>Your plan changes on {manilaDate(changesAt)}: choose a plan.</p>}
@@ -271,6 +315,34 @@ export default function PlansPage() {
                 ))}
               </div>
             </div>
+            {live && status.plan_key !== "company" && (
+              <p className="mb-3 text-sm text-[var(--text-secondary)]">
+                Upgrades are charged today, less the unused days on your current plan. Your billing date moves to today.
+              </p>
+            )}
+            {upgrade?.quote && (
+              <div role="status" className="mb-3 rounded-xl border border-[var(--accent)] bg-[var(--bg-secondary)] p-4 text-sm text-[var(--text-secondary)]">
+                <p className="text-[var(--text-primary)]">
+                  Switch to {price(upgrade.plan)?.name} and pay <span className="aa-amount font-semibold">{usd(upgrade.quote.charge_cents)}</span> now?
+                </p>
+                <p className="mt-1">
+                  {upgrade.quote.credit_cents > 0 && (
+                    <>
+                      <span className="aa-amount">{usd(upgrade.quote.credit_cents)}</span> is off for the unused days on your current plan.{" "}
+                    </>
+                  )}
+                  We charge your saved card. After that it renews automatically every {upgrade.interval} from today.
+                </p>
+                <div className="mt-3 flex gap-2">
+                  <button type="button" className={BTN_PRIMARY} disabled={busy} onClick={() => change(upgrade.plan, upgrade)}>
+                    Pay and switch
+                  </button>
+                  <button type="button" className={BTN} disabled={busy} onClick={() => setUpgrade(null)}>
+                    Not now
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="grid gap-3 sm:grid-cols-3">
               {(["pro", "max", "company"] as const).map((key) => {
                 const p = price(key);
@@ -282,7 +354,7 @@ export default function PlansPage() {
                     plan={p}
                     interval={period}
                     current={current}
-                    seats={key === "company" && !live ? seats : null}
+                    seats={key === "company" && !(live && status.plan_key === "company") ? seats : null}
                     onSeats={setSeats}
                     action={current ? null : live ? `Switch to ${p.name}` : key === "company" ? "Choose Company" : `Choose ${p.name}`}
                     disabled={busy}

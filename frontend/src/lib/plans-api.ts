@@ -1,5 +1,5 @@
 import api from "@/lib/api";
-import type { BillingStatus, CheckoutAnswer, Interval, SeatLevel, UsageReport } from "@/types/plans";
+import type { BillingStatus, ChangeAnswer, CheckoutAnswer, Interval, SeatLevel, UsageReport } from "@/types/plans";
 import type { User } from "@/types";
 
 /** The firm's own plan with AutoAccounting (routes under /api/billing). */
@@ -12,12 +12,23 @@ export const plansApi = {
     api.post<{ url?: string; level?: SeatLevel; seats?: number }>("/billing/seats", { level, add }).then((r) => r.data),
   removeSeats: (level: SeatLevel, remove: number) =>
     api.post<{ level: SeatLevel; seats: number }>("/billing/seats", { level, remove }).then((r) => r.data),
-  change: (plan: "pro" | "max" | "company", interval: Interval) =>
-    api.post<{ ok?: boolean; portal?: string }>("/billing/change", { plan, interval }).then((r) => r.data),
+  /** An upgrade answers `confirm` and charges nothing until it is sent back as `chargeCents`. */
+  change: (plan: "pro" | "max" | "company", interval: Interval, seats?: { pro: number; max: number }, chargeCents?: number) =>
+    api
+      .post<ChangeAnswer>("/billing/change", {
+        plan,
+        interval,
+        ...(seats ? { seats } : {}),
+        ...(chargeCents === undefined ? {} : { charge_cents: chargeCents }),
+      })
+      .then((r) => r.data),
   portal: () => api.get<{ url: string }>("/billing/portal").then((r) => r.data.url),
   pack: () => api.post<{ url: string }>("/billing/pack").then((r) => r.data.url),
   trial: () => api.post<{ token: string; user: User }>("/billing/trial").then((r) => r.data),
 };
+
+/** Fired by the Plans page with each status it reads, so the banner above it never shows an older plan. */
+export const PLAN_STATUS_EVENT = "aa:plan-status";
 
 export const PLANS_PATH = "/accounting/plans";
 export const OLD_PLAN_NOTICE = "An old Polar plan is still billing. Manage billing to cancel it.";

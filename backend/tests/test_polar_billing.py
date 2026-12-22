@@ -273,16 +273,16 @@ async def test_company_to_personal_with_members_is_409(monkeypatch, catalogue):
     assert e.value.status_code == 409 and e.value.detail["code"] == "has_members"
 
 
-async def test_pro_to_max_changes_the_product(monkeypatch, catalogue):
+async def test_a_downgrade_changes_the_product(monkeypatch, catalogue):
     polar = Polar(body={"id": "s1"})
     polar.install(monkeypatch)
     u = owner()
-    row = sub_row(enterprise_id=u.id, plan_key="pro", status="active", interval="month",
+    row = sub_row(enterprise_id=u.id, plan_key="max", status="active", interval="month",
                   polar_subscription_ids={"personal": "s1"})
     monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=row))
-    assert await billing.change_plan(billing.ChangeIn(plan="max", interval="year"), user=u, db=db()) == {"ok": True}
+    assert await billing.change_plan(billing.ChangeIn(plan="pro", interval="month"), user=u, db=db()) == {"ok": True}
     assert polar.requests == [("PATCH", "/v1/subscriptions/s1",
-                               {"product_id": "prod_max_y", "proration_behavior": "prorate"})]
+                               {"product_id": "prod_pro_m", "proration_behavior": "prorate"})]
 
 
 async def test_portal_returns_the_session_url(monkeypatch, catalogue):

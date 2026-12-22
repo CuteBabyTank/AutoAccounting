@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { usePathname } from "next/navigation";
 import { useAuth } from "@/lib/auth";
-import { daysLeft, manilaDate, ownsSpace, pendingChangeAt, plansApi, PLANS_PATH } from "@/lib/plans-api";
+import { daysLeft, manilaDate, ownsSpace, pendingChangeAt, PLAN_STATUS_EVENT, plansApi, PLANS_PATH } from "@/lib/plans-api";
 import type { BillingStatus } from "@/types/plans";
 
 export const LAPSED_BANNER = "This space's plan has ended. Reading documents and Casper are paused.";
@@ -51,6 +51,12 @@ export default function PlanBanner() {
     };
     // Re-read on each page change, so a new plan shows without a reload.
   }, [admin, user, pathname]);
+
+  useEffect(() => {
+    const onStatus = (e: Event) => setStatus((e as CustomEvent<BillingStatus>).detail);
+    window.addEventListener(PLAN_STATUS_EVENT, onStatus);
+    return () => window.removeEventListener(PLAN_STATUS_EVENT, onStatus);
+  }, []);
 
   if (admin || !status) return null;
   const banner = bannerFor(status, ownsSpace(user));

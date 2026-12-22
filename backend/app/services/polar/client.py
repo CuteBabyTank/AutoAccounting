@@ -2,7 +2,8 @@
 
 Paths checked against https://polar.sh/docs/api-reference (2026-12): ``POST /checkouts/``, ``POST /customer-sessions/``,
 ``GET`` / ``PATCH /subscriptions/{id}`` (the update accepts ``seats`` + ``proration_behavior``,
-``cancel_at_period_end``, or ``product_id`` + ``proration_behavior`` for a plan change), ``POST /products/``.
+``cancel_at_period_end``, or ``product_id`` + ``proration_behavior`` for a plan change), ``DELETE
+/subscriptions/{id}`` (revoke: ends it at once), ``POST /products/``, ``POST /discounts/``.
 """
 
 from __future__ import annotations
@@ -17,6 +18,14 @@ logger = logging.getLogger(__name__)
 
 BASE_URLS = {"sandbox": "https://sandbox-api.polar.sh/v1", "production": "https://api.polar.sh/v1"}
 TIMEOUT_SECONDS = 15.0
+CHARGE_TIMEOUT_SECONDS = 40.0  # calls that charge a card before they answer
+CREDIT_KEY = "aa_upgrade_credit"  # discount metadata: the unused time of the plan an upgrade replaced
+
+
+def has_credit(fresh: dict) -> bool:
+    """Whether an upgrade credit of ours is (still) attached to this subscription."""
+    discount = fresh.get("discount")
+    return isinstance(discount, dict) and bool((discount.get("metadata") or {}).get(CREDIT_KEY))
 
 
 class PolarUnavailable(Exception):
@@ -41,9 +50,10 @@ class PolarClient:
             raise ValueError(f"Unknown Polar server {server!r}")
         self.token, self.base_url, self.transport = token, BASE_URLS[server], transport
 
-    async def _call(self, method: str, path: str, body: dict | None = None) -> dict:
+    async def _call(self, method: str, path: str, body: dict | None = None,
+                    timeout: float = TIMEOUT_SECONDS) -> dict:
         try:
-            async with httpx.AsyncClient(base_url=self.base_url, timeout=TIMEOUT_SECONDS, transport=self.transport,
+            async with httpx.AsyncClient(base_url=self.base_url, timeout=timeout, transport=self.transport,
                                          headers={"Authorization": f"Bearer {self.token}",
                                                   "Accept": "application/json"}) as http:
                 resp = await http.request(method, path, json=body)
@@ -81,6 +91,13 @@ class PolarClient:
             body["customer_email"] = customer_email
         return self._field(await self._call("POST", "/checkouts/", body), "url")
 
+    async def create_credit(self, cents: int, product_id: str, ends_at: str, metadata: dict) -> str:
+        """A one-time, single-use USD discount without a code (nobody can type it), for one product."""
+        return self._field(await self._call("POST", "/discounts/", {
+            "type": "fixed", "duration": "once", "name": "Unused time on your current plan",
+            "amounts": {"usd": int(cents)}, "products": [product_id], "max_redemptions": 1, "ends_at": ends_at,
+            "metadata": metadata}), "id")
+
     async def customer_portal(self, external_customer_id: str, return_url: str) -> str:
         data = await self._call("POST", "/customer-sessions/",
                                 {"external_customer_id": external_customer_id, "return_url": return_url})
@@ -97,9 +114,33 @@ class PolarClient:
         return await self._call("PATCH", f"/subscriptions/{_safe(subscription_id)}",
                                 {"cancel_at_period_end": bool(flag)})
 
+    async def revoke(self, subscription_id: str) -> None:
+        """End a subscription at once (`DELETE`). One already revoked (403) is done; one locked by a pending update
+        (409) is worth retrying."""
+        try:
+            await self._call("DELETE", f"/subscriptions/{_safe(subscription_id)}")
+        except PolarRejected as e:
+            if e.status == 409:
+                raise PolarUnavailable("Polar is still updating the subscription", 409) from e
+            if e.status != 403:
+                raise
+
     async def change_product(self, subscription_id: str, product_id: str) -> dict:
         return await self._call("PATCH", f"/subscriptions/{_safe(subscription_id)}",
                                 {"product_id": product_id, "proration_behavior": "prorate"})
+
+    async def upgrade_product(self, subscription_id: str, product_id: str, discount_id: str | None) -> dict:
+        """Charge the full new price now (less the discount) and restart the billing date. 402 = card declined."""
+        body = {"product_id": product_id, "proration_behavior": "reset", "discount_id": discount_id}
+        return await self._call("PATCH", f"/subscriptions/{_safe(subscription_id)}", body, CHARGE_TIMEOUT_SECONDS)
+
+    async def reset_seats(self, subscription_id: str, seats: int) -> dict:
+        """Charge all `seats` now (less the attached discount) and restart the billing date."""
+        return await self._call("PATCH", f"/subscriptions/{_safe(subscription_id)}",
+                                {"seats": int(seats), "proration_behavior": "reset"}, CHARGE_TIMEOUT_SECONDS)
+
+    async def set_discount(self, subscription_id: str, discount_id: str | None) -> dict:
+        return await self._call("PATCH", f"/subscriptions/{_safe(subscription_id)}", {"discount_id": discount_id})
 
     async def create_product(self, body: dict) -> dict:
         """Used only by ``scripts.polar_setup`` (run by a person)."""

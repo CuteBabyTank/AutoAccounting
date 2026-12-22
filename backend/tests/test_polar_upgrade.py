@@ -1,0 +1,230 @@
+"""Upgrades: charged today less the unused time of the current plan, billed from today on, the old plan cancelled."""
+
+import json
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from fastapi import HTTPException
+
+from app.routers import billing
+from app.services.plans import compute
+from app.services.polar import apply as polar_apply
+from app.services.polar import client as polar_client
+from app.services.polar import upgrade
+from app.services.polar.client import PolarClient
+from tests.test_polar_billing import company_row, db, owner, people
+from tests.test_polar_webhook import (  # noqa: F401 - bound: fixture
+    NOW, FakeDb, bound, mock_client, plans, polar_sub, sub_event, sub_row, view)
+
+START = datetime(2026, 11, 1, tzinfo=timezone.utc)
+
+
+def fresh(amount=2500, days=30, **kw):
+    return {"status": "active", "amount": amount, "currency": "usd", "current_period_start": START.isoformat(),
+            "current_period_end": (START + timedelta(days=days)).isoformat(), "ended_at": None, "discount": None, **kw}
+
+
+def test_half_the_month_unused_is_half_the_price():
+    assert upgrade.unused_credit(fresh(), START + timedelta(days=15)) == 1250
+    assert upgrade.unused_credit(fresh(), START) == 2500
+    assert upgrade.unused_credit(fresh(), START + timedelta(days=30)) == 0
+    assert upgrade.unused_credit(fresh(), START + timedelta(days=40)) == 0
+    assert upgrade.unused_credit(fresh(), START - timedelta(days=1)) == 2500  # never more than was paid
+
+
+def test_only_paid_value_is_credited():
+    mid = START + timedelta(days=15)
+    assert upgrade.unused_credit(fresh(status="past_due"), mid) == 0
+    assert upgrade.unused_credit(fresh(currency="eur"), mid) == 0
+    promo = {"type": "percentage", "basis_points": 5000, "metadata": {}}
+    assert upgrade.unused_credit(fresh(1250, discount=promo), mid) == 625  # Polar's amount is after the discount
+    ours = {"type": "fixed", "amounts": {"usd": 1250}, "metadata": {upgrade.CREDIT_KEY: "1"}}
+    assert upgrade.unused_credit(fresh(8750, discount=ours), mid) == 5000  # paid with the previous plan's days
+
+
+@pytest.mark.parametrize("a, b, up", [
+    (("pro", "month"), ("max", "month"), True), (("pro", "month"), ("pro", "year"), True),
+    (("max", "month"), ("company", "month"), True), (("pro", "year"), ("max", "month"), True),
+    (("max", "month"), ("pro", "month"), False), (("pro", "year"), ("pro", "month"), False),
+    (("max", "month"), ("pro", "year"), False), (("company", "month"), ("company", "year"), False)])
+def test_what_counts_as_an_upgrade(a, b, up):
+    assert upgrade.is_upgrade(*a, *b) is up
+
+
+class Polar:
+    """`fail` = {n: status}: the n-th PATCH (from 1) answers that status."""
+
+    def __init__(self, monkeypatch, sub, fail=None):
+        self.requests, patches, discounts = [], [0], [0]
+
+        def answer(request):
+            body = json.loads(request.content or b"null")
+            self.requests.append((request.method, request.url.path, body))
+            if request.method == "GET":
+                return httpx.Response(200, json={"id": "s1", "product_id": "prod_pro_m"} | sub)
+            if request.method == "PATCH":
+                patches[0] += 1
+                return httpx.Response((fail or {}).get(patches[0], 200), json={"id": "s1"})
+            discounts[0] += 1
+            return httpx.Response(201, json={"id": f"disc_{discounts[0]}"})
+        monkeypatch.setattr(polar_client, "configured", lambda: True)
+        monkeypatch.setattr(polar_client, "get_client",
+                            lambda: PolarClient("tok", "sandbox", transport=httpx.MockTransport(answer)))
+
+    @property
+    def patches(self):
+        return [r[2] for r in self.requests if r[0] == "PATCH"]
+
+
+async def confirmed(user, **kw):
+    """Quote, then send the quoted charge back."""
+    quote = (await billing.change_plan(billing.ChangeIn(**kw), user=user, db=db()))["confirm"]
+    return quote, await billing.change_plan(billing.ChangeIn(**kw, charge_cents=quote["charge_cents"]), user=user,
+                                            db=db())
+
+
+def priced():
+    found = {p.key: p for p in plans()}
+    found["pro"].price_month_cents, found["pro"].price_year_cents = 2500, 25000
+    found["max"].price_month_cents, found["max"].price_year_cents = 10000, 100000
+    found["company"].seat_levels = {"pro": {"price_month_cents": 2200, "price_year_cents": 22000},
+                                    "max": {"price_month_cents": 9000, "price_year_cents": 90000}}
+    return found
+
+
+@pytest.fixture
+def firm(monkeypatch):
+    u = owner()
+    people(monkeypatch, u.id)
+    monkeypatch.setattr(billing, "_plans", AsyncMock(return_value=priced()))
+
+    def on(plan, interval="month", ids=None):
+        row = sub_row(enterprise_id=u.id, plan_key=plan, status="active", interval=interval,
+                      polar_subscription_ids=ids or {"personal": "s1"})
+        monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=row))
+        return u
+    return on
+
+
+def running(amount, left=15, days=30):
+    now = datetime.now(timezone.utc)
+    return fresh(amount) | {"current_period_start": (now - timedelta(days=days - left)).isoformat(),
+                            "current_period_end": (now + timedelta(days=left)).isoformat()}
+
+
+async def test_nothing_is_charged_before_the_owner_confirms_the_amount(monkeypatch, firm):
+    polar = Polar(monkeypatch, running(2500))
+    u = firm("pro")
+    for sent in (None, 5000):  # not confirmed, or confirmed when it was cheaper
+        out = await billing.change_plan(billing.ChangeIn(plan="max", interval="month", charge_cents=sent), user=u,
+                                        db=db())
+        assert out["confirm"]["charge_cents"] in (8750, 8751)
+    assert {r[0] for r in polar.requests} == {"GET"}
+
+
+async def test_pro_to_max_mid_month_charges_now_less_the_unused_days(monkeypatch, firm):
+    polar = Polar(monkeypatch, running(2500))
+    quote, out = await confirmed(firm("pro"), plan="max", interval="month")
+    assert out == {"ok": True} and quote["credit_cents"] in (1249, 1250)
+    credit = next(r[2] for r in polar.requests if r[1] == "/v1/discounts/")
+    assert credit["amounts"]["usd"] in (1249, 1250) and "code" not in credit
+    assert (credit["duration"], credit["max_redemptions"], credit["products"]) == ("once", 1, ["prod_max_m"])
+    assert polar.patches == [
+        {"product_id": "prod_max_m", "proration_behavior": "reset", "discount_id": "disc_1"},
+        {"discount_id": None}]  # else Polar takes the credit off every renewal
+
+
+async def test_a_second_click_never_charges_twice(monkeypatch, firm):
+    polar = Polar(monkeypatch, running(10000) | {"product_id": "prod_max_m"})
+    out = await billing.change_plan(billing.ChangeIn(plan="max", interval="month", charge_cents=99999),
+                                    user=firm("pro"), db=db())
+    assert out == {"ok": True} and not polar.patches
+
+
+async def test_a_declined_card_changes_nothing(monkeypatch, firm):
+    polar = Polar(monkeypatch, running(2500) | {"cancel_at_period_end": True}, fail={2: 402})
+    with pytest.raises(HTTPException) as e:
+        await confirmed(firm("pro"), plan="max", interval="month")
+    assert e.value.status_code == 409 and e.value.detail["code"] == "payment_failed"
+    assert polar.patches[0] == {"cancel_at_period_end": False}  # Polar refuses to change a cancelling plan
+    assert polar.patches[2:] == [{"cancel_at_period_end": True}]  # and the person's cancel is put back
+
+
+async def test_max_to_company_pays_all_seats_less_the_whole_credit(monkeypatch, firm):
+    polar = Polar(monkeypatch, running(10000, left=9))  # $30 unused, more than one $22 seat
+    u = firm("max")
+    with pytest.raises(HTTPException) as e:
+        await billing.change_plan(billing.ChangeIn(plan="company", interval="month"), user=u, db=db())
+    assert e.value.detail["code"] == "min_seats"
+    quote, out = await confirmed(u, plan="company", interval="month", seats={"pro": 3, "max": 1})
+    assert quote["charge_cents"] in (3600, 3601) and out["then"] == {"level": "max", "seats": 1}
+    first, rest = (r[2]["amounts"]["usd"] for r in polar.requests if r[1] == "/v1/discounts/")
+    assert (2200 - first) + (3 * 2200 - rest) in (3600, 3601)  # the two charges
+    assert polar.patches[1:] == [{"discount_id": "disc_2"}, {"seats": 3, "proration_behavior": "reset"},
+                                 {"discount_id": None}]
+
+
+async def test_company_seats_that_fail_to_charge_are_reported(monkeypatch, firm):
+    polar = Polar(monkeypatch, running(2500), fail={3: 402})
+    _, out = await confirmed(firm("pro"), plan="company", interval="month", seats={"pro": 2, "max": 0})
+    assert out == {"ok": True, "seats_unpaid": True}
+    assert polar.patches[-1] == {"discount_id": None}
+
+
+async def test_a_credit_worth_more_than_the_new_plan_is_refused(monkeypatch, firm):
+    polar = Polar(monkeypatch, running(25000, left=300, days=365))
+    with pytest.raises(HTTPException) as e:
+        await billing.change_plan(billing.ChangeIn(plan="max", interval="month"), user=firm("pro", "year"), db=db())
+    assert e.value.status_code == 409 and e.value.detail["code"] == "credit_exceeds"
+    assert len(polar.requests) == 1  # nothing created
+
+
+async def test_an_unpaid_period_gives_no_credit(monkeypatch, firm):
+    polar = Polar(monkeypatch, running(2500) | {"status": "past_due"})
+    quote, _ = await confirmed(firm("pro"), plan="max", interval="month")
+    assert quote == {"charge_cents": 10000, "credit_cents": 0}
+    assert polar.patches[0]["discount_id"] is None
+
+
+async def test_company_to_personal_says_to_cancel_first(monkeypatch, firm):
+    polar = Polar(monkeypatch, {})
+    u = firm("pro")
+    monkeypatch.setattr(billing, "_subscription", AsyncMock(return_value=company_row(u.id)))
+    with pytest.raises(HTTPException) as e:
+        await billing.change_plan(billing.ChangeIn(plan="pro", interval="month"), user=u, db=db())
+    assert e.value.detail["code"] == "company_running" and not polar.requests
+
+
+@pytest.mark.parametrize("product, interval", [("prod_max_m", "month"), ("prod_pro_y", "year")])
+async def test_an_upgrade_moves_the_billing_date_and_the_page_cycle(bound, product, interval):  # noqa: F811
+    fdb = FakeDb(owner_of_firm(), sub_row())
+    await polar_apply.handle(fdb, sub_event(), mock_client({"sub_1": polar_sub()}), NOW)
+    day15 = NOW + timedelta(days=15)
+    sub = polar_sub("sub_1", product, created=NOW, start=day15, modified=day15)
+    await polar_apply.handle(fdb, sub_event(), mock_client({"sub_1": sub}), day15)
+    r = fdb.row
+    assert (r.interval, r.status, r.current_period_start, r.cycle_anchor) == (interval, "active", day15, day15)
+    assert compute.cycle_window(view(r), day15)[0] == day15
+    assert polar_apply.orphan_ids(r.polar_state) == []  # one subscription throughout
+
+
+async def test_a_credit_left_behind_is_cleared_by_the_webhook(bound):  # noqa: F811
+    sub = polar_sub() | {"discount": {"amounts": {"usd": 1250}, "metadata": {upgrade.CREDIT_KEY: "1"}}}
+    for status in (200, 403):  # Polar refusing must not lose the event itself
+        patches = []
+
+        def answer(request, status=status, patches=patches):
+            if request.method == "PATCH":
+                patches.append(json.loads(request.content))
+                return httpx.Response(status, json={})
+            return httpx.Response(200, json=sub)
+        client = PolarClient("tok", "sandbox", transport=httpx.MockTransport(answer))
+        assert await polar_apply.handle(FakeDb(owner_of_firm(), sub_row()), sub_event(), client, NOW) == "applied"
+        assert patches == [{"discount_id": None}]
+
+
+def owner_of_firm():
+    from tests.test_polar_webhook import owner as firm_owner
+    return firm_owner()
